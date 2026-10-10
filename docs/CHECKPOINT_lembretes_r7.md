@@ -1,7 +1,7 @@
 # CHECKPOINT — Lembretes R7: ações da clínica na agenda avisam o paciente (TASK-044)
 
-Spec: `docs/superpowers/specs/2026-10-09-acoes-clinica-avisos-paciente-design.md`.
-Plano: `docs/superpowers/plans/2026-10-09-lembretes-r7-avisos-acoes-clinica.md`.
+Spec versionada da execução: `docs/superpowers/archives/task-044-r7/2026-10-09-acoes-clinica-avisos-paciente-design.md`.
+Plano versionado da execução: `docs/superpowers/archives/task-044-r7/2026-10-09-lembretes-r7-avisos-acoes-clinica.md`.
 
 ## Estado
 
@@ -165,3 +165,8 @@ Todos os recortes considerados pelo revisor foram decididos explicitamente, com 
 **Rollback não é automaticamente simétrico:** o código antigo não lê a origem física das consultas novas criadas na agenda da clínica com médico vinculado, mesmo antes de remover a coluna. Validar essas consultas antes de qualquer reversão; não presumir que código antigo ou downgrade recuperam a agenda correta. Nenhuma reversão ou migração foi executada.
 
 M1 permanece adiado: fontes de plano/spec fora do snapshot Git, preservadas localmente. Antes de compartilhar/integrar, incluir essas fontes ou fixar a referência durável. Os snapshots duráveis de Graphify foram atualizados localmente e não commitados; caches/artefatos temporários não entraram nos commits.
+
+
+## Integração e publicação autorizadas (2026-10-10)
+
+O dono autorizou merge na main e push. M1 foi resolvido antes de publicar: plano e spec usados nesta execução foram arquivados, sem alteração de conteúdo, em docs/superpowers/archives/task-044-r7/. A especificação atual e o plano R8 no checkout principal contêm trabalho posterior e permanecem preservados fora deste snapshot. As decisões posteriores de console pertencem ao R8; não alteram o escopo implementado do R7. Código igual ao validado em fcf9c86; somente documentação foi alterada nesta preparação. Integração será validada com suíte completa antes do push. Deploy e migração em banco real continuam NOT AUTHORIZED.
