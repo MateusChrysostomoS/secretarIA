@@ -169,7 +169,10 @@ class MercadoPagoClient(_MpHttp):
         return order_id
 
     async def create_order(self, body: dict, idempotency_key: str) -> dict:
-        """POST /v1/orders with the caller's idempotency key (a retry returns the SAME order)."""
+        """POST /v1/orders with the caller's idempotency key (a retry returns the SAME order).
+        A blank key is refused BEFORE any request: an order is never sent without the header."""
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise MpError(400, "missing_idempotency_key")
         return await self._request(
             "POST", "/v1/orders", headers=self._headers(idempotency_key), json=body
         )

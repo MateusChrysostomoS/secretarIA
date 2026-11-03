@@ -90,6 +90,17 @@ _PII_KEYS = frozenset(
 # message, an f-string, a job argument. Key-name redaction cannot see that; the SHAPE can.
 _ASAAS_KEY = re.compile(r"\$aact_[A-Za-z0-9_\-:=+/.$]+")
 
+# A Mercado Pago access token (`APP_USR-...` / `TEST-...`; a test-environment token may carry
+# either prefix), refresh token or authorization code (`TG-...`) wherever it hides: an exception
+# message, an f-string, a job argument. Key-name redaction cannot see that; the SHAPE can. The
+# prefix is only a shape here: nothing (environment, account) is ever inferred from it.
+_MP_TOKEN = re.compile(r"\b(?:APP_USR|TEST|TG)-[A-Za-z0-9_\-]{10,}")
+
+
+def _scrub_key_shapes(text: str) -> str:
+    """Blank every credential recognised by its SHAPE (Asaas key, Mercado Pago token/code)."""
+    return _MP_TOKEN.sub(_REDACTED, _ASAAS_KEY.sub(_REDACTED, text))
+
 
 def wa_suffix(value: str | None, size: int = 4) -> str | None:
     """Last `size` DIGITS of a phone/wa_id — the only form allowed in a log.
@@ -124,7 +135,7 @@ def redact_secrets(
         ):
             event_dict[key] = _REDACTED
         elif isinstance(event_dict[key], str):
-            event_dict[key] = _ASAAS_KEY.sub(_REDACTED, event_dict[key])
+            event_dict[key] = _scrub_key_shapes(event_dict[key])
     return event_dict
 
 
@@ -178,7 +189,7 @@ def redact_free_text(text: str) -> str:
             return match.group(0)
         return f"{match.group('head')}'{_REDACTED}'"
 
-    return _ASAAS_KEY.sub(_REDACTED, _EMAIL.sub(_REDACTED, _KEYED_VALUE.sub(_sub, text)))
+    return _scrub_key_shapes(_EMAIL.sub(_REDACTED, _KEYED_VALUE.sub(_sub, text)))
 
 
 class ArqJobArgsRedactionFilter(logging.Filter):

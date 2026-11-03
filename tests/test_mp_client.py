@@ -263,3 +263,14 @@ async def test_a_missing_or_unparsable_retry_after_is_zero(raw, sleeps):
 
 def test_the_client_repr_never_shows_the_token():
     assert ACCESS not in repr(MercadoPagoClient(ACCESS, base_url="https://mp.test", timeout=1))
+
+
+@pytest.mark.parametrize("key", ["", "   ", None])
+async def test_create_order_without_an_idempotency_key_raises_and_sends_nothing(key):
+    def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover - must not run
+        raise AssertionError("an order was sent without an idempotency key")
+
+    with pytest.raises(MpError) as error:
+        await _client(handler).create_order({"total_amount": "60.00"}, key)
+    assert (error.value.status_code, error.value.code_hint) == (400, "missing_idempotency_key")
+    assert error.value.retryable is False

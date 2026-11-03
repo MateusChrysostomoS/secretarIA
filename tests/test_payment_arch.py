@@ -16,6 +16,7 @@ PAYMENT_SOURCES = sorted(
         ROOT / "api" / "webhook_payments.py",
         ROOT / "api" / "webhook_asaas.py",
         ROOT / "api" / "webhook_mercadopago_app.py",
+        ROOT / "api" / "hub" / "mp_connect.py",
     ]
 )
 
