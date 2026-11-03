@@ -133,6 +133,16 @@ def compare_retry(first: dict, second: dict) -> dict:
     }
 
 
+def parse_expires_days(value: object) -> tuple[int, bool]:
+    """(days, parsable): an unparsable `expires_in` counts as 0 days instead of raising."""
+    if value in (None, ""):
+        return 0, True
+    try:
+        return int(value) // 86400, True
+    except (TypeError, ValueError):
+        return 0, False
+
+
 def call(method, path, token=None, body=None, idem=None) -> httpx.Response:
     headers = {"Content-Type": "application/json"}
     if token:
@@ -199,6 +209,7 @@ def exchange(client_id, client_secret, code, verifier, redirect_used) -> dict:
         body["test_token"] = True
     response = call("POST", "/oauth/token", body=body)
     data = jget(response)
+    expires_days, parsable = parse_expires_days(data.get("expires_in"))
     emit(
         "G6_exchange",
         response.status_code,
@@ -206,7 +217,8 @@ def exchange(client_id, client_secret, code, verifier, redirect_used) -> dict:
         has_refresh_token=bool(data.get("refresh_token")),
         has_user_id=data.get("user_id") is not None,
         scope_has_offline_access="offline_access" in str(data.get("scope", "")),
-        expires_in_days=int(data.get("expires_in") or 0) // 86400,
+        expires_in_days=expires_days,
+        expires_in_parsable=parsable,
     )
     return data
 

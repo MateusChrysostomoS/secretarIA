@@ -138,3 +138,12 @@ def test_capture_server_keeps_only_the_proof_headers_and_never_an_authorization(
     assert set(entry["headers"]) == {"x-signature", "x-request-id"}
     assert "SECRET" not in json.dumps(entry)
     assert server.record_entry("/app", {}, b"not json", 1)["body"] is None
+
+
+def test_expires_in_that_is_not_numeric_does_not_crash_the_proof():
+    proof = _load("mp_sandbox_proof")
+    assert proof.parse_expires_days(15552000) == (180, True)
+    assert proof.parse_expires_days("15552000") == (180, True)
+    assert proof.parse_expires_days(None) == (0, True)
+    assert proof.parse_expires_days("soon") == (0, False)
+    assert proof.parse_expires_days({"x": 1}) == (0, False)
