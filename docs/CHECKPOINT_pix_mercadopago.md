@@ -18,7 +18,8 @@ guia do dono `z_prompts/REFERENCIA_MERCADO_PAGO_GUIA_DOC_2026-11-02.md` ·
 em `feature/mercado-pago-connection`. UMA migração aditiva (`c4e8a1d6b3f9`, coluna anulável
 `oauth_environment`, aprovada pelo dono — decisão R1). A conexão está DESLIGADA
 (`MERCADOPAGO_CONNECT_ENABLED=false`) e todos os gates da Parte 0 estão NÃO PROVADOS (`mp_gate.RECORDED_ON =
-None`; o teste do release gate continua `xfail`). O Mercado Pago NÃO faz parte do primeiro lançamento.**
+None`; o teste do release gate continua `xfail`). O Mercado Pago NÃO faz parte do primeiro lançamento.
+HEAD final da branch: `123ab81` (inclui a onda de correção da revisão final, §10).**
 
 O Mercado Pago é o segundo `PaymentProvider` do núcleo da F1 (`docs/CHECKPOINT_pix_provider_core.md`).
 Nenhum arquivo do núcleo mudou de comportamento para o Asaas: a F3 acrescentou a linha `mercadopago` ao
@@ -51,6 +52,16 @@ flag. Nenhum estorno e nenhum `split` (D15): só se cancela cobrança NÃO paga.
 | Redator de log por FORMA para tokens do Mercado Pago (`_MP_TOKEN`: `APP_USR-`/`TEST-`/`TG-`) | `core/logging.py` |
 | Provas do dono (automático-ou-pula) | `scripts/mp_sandbox_proof.py`, `scripts/mp_capture_server.py` |
 | Testes | `tests/mp_support.py` (fakes compartilhados, só acréscimo), `test_mercadopago_provider.py`, `test_mp_client.py`, `test_mp_signature.py`, `test_mp_gate.py`, `test_mp_oauth.py`, `test_hub_mercadopago.py`, `test_mp_tokens.py`, `test_mp_tokens_postgres.py`, `test_mp_webhook_app_route.py`, `test_mp_payment_pipeline.py`, `test_mp_payer_data.py`, `test_mp_hygiene.py`, `test_mp_sandbox_proof_script.py`; modificados: `test_payment_settings.py`, `test_payment_failure_reason.py`, `test_deposit_failure_notice.py`, `test_hub_payment_accounts.py`, `test_payment_arch.py` (guardas D15 agora cobrem `webhook_mercadopago_app.py` e `mp_connect.py`), `test_payment_migration.py` (allowlist da coluna nova) |
+
+**Onda de correção da revisão final (§10, commits `14f7e7a`, `994c6db`, `334194a`, `123ab81`)** tocou também:
+`api/hub/calendar.py` (texto do sinal dispensado por provedor), `api/hub/mp_connect.py` (409 `open_charges`),
+`api/webhook_mercadopago_app.py` (cobranças de diferença), `config.py` (comentário do `USER_ID_CHECK`),
+`core/logging.py` (filtro do access log em `/oauth/`), `main.py` (alerta crítico de ambiente na partida),
+`services/payments/accounts.py` (texto da saúde por provedor), `services/payments/event_processor.py` (corpo não
+confiável), `mercadopago_provider.py`, `mp_gate.py`, `mp_oauth.py`, `mp_tokens.py`; testes `test_appointment_deposit_waived.py`,
+`test_hub_mercadopago.py`, `test_mercadopago_provider.py`, `test_mp_gate.py`, `test_mp_hygiene.py`, `test_mp_oauth.py`,
+`test_mp_payment_pipeline.py`, `test_mp_tokens.py`, `test_mp_webhook_app_route.py`, `test_payment_account_charge_health.py`.
+Nenhuma migração nova.
 
 Rotas novas: `POST /tenants/me/payment-accounts/mercadopago/connect`, `POST .../mercadopago/complete`,
 `DELETE /tenants/me/payment-accounts/mercadopago`, `GET /oauth/mercadopago/callback` (público),
@@ -110,11 +121,14 @@ Papéis (as três rotas autenticadas, não o callback), antes de qualquer outra 
 
 ```json
 200 {"authorization_url":"<url>"}
+409 {"detail":{"code":"open_charges"}}   (§10/F3: conta conectada com cobrança do Mercado Pago aberta)
 503 {"detail":{"code":"mercadopago_not_enabled"|"mercadopago_not_configured"|"rate_limiter_unavailable"}}
 429 {"detail":{"code":"rate_limited"}}
 ```
 
-O front faz `window.location.assign(authorization_url)`.
+O front faz `window.location.assign(authorization_url)`. O `409 open_charges` no `connect` significa "há cobranças do
+Mercado Pago abertas na conta atual; reconectar fica recusado até elas serem pagas ou vencerem" (uma linha
+`reauth_required` pode reconectar: o token dela já está morto).
 
 `GET /oauth/mercadopago/callback?code=&state=` (`?f=` no canal `redirect_query`; público) → `302` para
 `MERCADOPAGO_POST_OAUTH_REDIRECT_URL` com `?pagamento=confirmar&code=<code>&state=<token>` ou
@@ -122,10 +136,13 @@ O front faz `window.location.assign(authorization_url)`.
 (`history.replaceState`) e chamar `complete`.
 
 `POST /tenants/me/payment-accounts/mercadopago/complete`, corpo EXATAMENTE `{"code": "<string>", "state": "<string>"}`
-(lido à mão, ≤ 4096 bytes; qualquer malformação é `invalid_body` fixo, sem eco):
+(lido à mão, ≤ 4096 bytes; qualquer malformação é `invalid_body` fixo, sem eco). O `409 open_charges` no `complete`
+significa que a autorização trocada é de OUTRA conta do Mercado Pago e a atual tem cobranças abertas: o par antigo é
+mantido, nada é gravado, e a autorização JÁ FOI GASTA — a clínica precisa começar de novo depois:
 
 ```json
 200 {"provider":"mercadopago","status":"connected","incomplete_reason":null,"capabilities":{"orders":true}}
+409 {"detail":{"code":"open_charges"}}   (§10/F3: outra conta do Mercado Pago com cobranças abertas)
 422 {"detail":{"code":"invalid_body"|"invalid_state"|"exchange_failed"|"no_refresh_token"}}
 429 {"detail":{"code":"rate_limited"}}
 503 {"detail":{"code":"mercadopago_not_enabled"|"mercadopago_not_configured"|"rate_limiter_unavailable"}}
@@ -186,7 +203,7 @@ Variáveis (só o dono, no Easypanel; nunca lidas por automação):
 | `MERCADOPAGO_CLIENT_SECRET` | `""` | sim (`connect_blocker`) |
 | `MERCADOPAGO_OAUTH_REDIRECT_URI` | `""` | sim (`connect_blocker`); `https://<api>/oauth/mercadopago/callback` |
 | `OAUTH_STATE_SECRET` (já existe, Google) | — | sim (`connect_blocker`) |
-| `MERCADOPAGO_WEBHOOK_SECRET` | `""` | sim na prática: sem ele todo webhook é 401 (`app_secret`, falha fechada) — `connect_blocker` NÃO confere |
+| `MERCADOPAGO_WEBHOOK_SECRET` | `""` | sim no modo `app_secret` (padrão): `connect_blocker` responde `mercadopago_not_configured` sem ele (§10/F8); o webhook falha fechado (401) |
 | `MERCADOPAGO_ENVIRONMENT` | `test` | sim para produção: `prod` (valor inválido cai em `test`) |
 | `MERCADOPAGO_POST_OAUTH_REDIRECT` | `""` (→ `{BRAIN_MESSAGE_PUBLIC_URL}/contexto/`) | não |
 | `MERCADOPAGO_PANEL_URL` | `https://www.mercadopago.com.br/` | não |
@@ -288,9 +305,15 @@ nomes `total_paid_amount`/`payments[].paid_amount` (vêm do plano, não de doc l
   texto do paciente; a extração do e-mail digitado na conversa não foi exercitada para o Mercado Pago.
 - **`OAUTH_STATE_SECRET` compartilhado** com o `state` do Google Calendar; o `state` do Mercado Pago não tem marcador de
   fluxo (não explorável: payloads diferentes e uso único, mas trocar um segredo afeta os dois).
-- **Um segredo de plataforma errado derruba todas as clínicas**: `MERCADOPAGO_CLIENT_SECRET` inválido faz toda renovação
-  receber 4xx e o passo diário marca TODAS as contas `reauth_required` (runbook: se várias clínicas caírem ao mesmo
-  tempo, conferir o segredo da aplicação antes de pedir reconexão).
+- **Um segredo de plataforma errado afeta todas as clínicas**: depois da §10/F5, uma recusa `invalid_client` /
+  `unauthorized_client` é tratada como falha da PLATAFORMA (temporária, linha intocada, `logger.critical(
+  "mp_platform_credentials_rejected")`), não como `reauth_required`; outra recusa 4xx com segredo errado ainda pode
+  marcar contas `reauth_required` (o passo diário tenta de novo uma vez por dia). Runbook: se várias clínicas caírem
+  ao mesmo tempo, conferir o segredo da aplicação antes de pedir reconexão.
+- **Cobrança de diferença (troca de serviço) sem e-mail do pagador**: `service_change` cria a cobrança de diferença sem
+  `payer_email`; com o Mercado Pago isso dá `payer_email_required`, então hoje NENHUMA cobrança de diferença do Mercado
+  Pago nasce. E `mp_oauth.has_open_charges` (predicado de desconectar/reconectar) conta só `pix_deposits`, não
+  `deposit_adjustments` abertas: quando a diferença passar a existir, o predicado precisa incluí-las.
 - **Validade de 180 dias por padrão**: se a resposta do token não trouxer `expires_in` legível, assume-se 180 dias
   (`DEFAULT_ACCESS_LIFETIME`); um valor real menor faria a renovação chegar tarde.
 
@@ -321,7 +344,8 @@ mecanismo: o módulo fixa `NOW = datetime.now(UTC)` na IMPORTAÇÃO (coleta) e c
 `expires_at = NOW + 20 min`, enquanto a rota filtra pelo relógio real — quando o teste roda mais de 20 min depois da
 coleta, a reserva já venceu. A suíte passou de 30 para 36 min (os ~358 testes novos `test_mercadopago_*`/`test_mp_*`
 rodam antes, em ordem alfabética), o que empurrou este teste para além dos 20 min. É fragilidade de tempo pré-existente
-do teste, exposta pela suíte maior; registrada para o dono/controlador decidir (correção sugerida, fora desta task:
+do teste, exposta pela suíte maior. **ACEITA pelo controlador (2026-11-03) como teste
+pré-existente dependente de tempo, não regressão**; mitigação: rodar o arquivo sozinho no HEAD final (correção sugerida, fora desta task:
 calcular `NOW` por teste ou `minutes_left` relativo ao relógio no momento do teste). Os 3 testes de
 `tests/test_agent_tool_enforcement.py` (falha conhecida dependente de ordem, `ANTHROPIC_API_KEY missing`) PASSARAM
 nesta execução.
@@ -347,6 +371,8 @@ nesta execução.
 (porta 5544) e `2 failed` com `.with_for_update()` removido (mutação provada); na suíte acima, sem
 `PAYMENTS_TEST_PG_URL`, `2 skipped`.
 
+**Suíte completa no HEAD final 123ab81: <o controller preenche>**
+
 Contagens por task (relatórios): provedor 87 testes (14 do `ProviderContract` sem mudança); `test_mp_webhook_app_route`
 23; `test_mp_tokens` 30; `test_mp_oauth` 27 casos; `test_hub_mercadopago` 48+; `test_mp_payment_pipeline` 11;
 `test_mp_payer_data` 3; `test_mp_hygiene` 26; `test_mp_sandbox_proof_script` 9.
@@ -356,15 +382,15 @@ Contagens por task (relatórios): provedor 87 testes (14 do `ProviderContract` s
 - **Task 2 (scripts)**: `parse_expires_days` não pega `OverflowError`; o teste de regressão do `expires_in` não
   executa `exchange()`; o ramo `no_payer_email` do script não tem teste.
 - **Task 3 (config/gate)**: `test_mp_gate` com `Settings(_env_file=None)` ainda lê o ambiente do processo;
-  `connect_blocker` não confere `MERCADOPAGO_WEBHOOK_SECRET` (o webhook falha fechado sem ele — testado);
+  ~~`connect_blocker` não confere `MERCADOPAGO_WEBHOOK_SECRET`~~ (resolvido na §10/F8);
   não há acessor em `mp_gate` para `MERCADOPAGO_USER_ID_CHECK`.
 - **Task 4 (assinatura)**: docstring sobre tolerância ≤ 0; o teste de tempo constante não fixa o laço sobre todos os
   candidatos; fronteira `10**11` (ts em ms × s) sem teste.
 - **Task 5 (clientes)**: `getattr` com padrão no `RETRY_AFTER_CAP` ficou obsoleto (a setting existe); testes trocam o
   `Settings` inteiro (falta um teste com o `Settings` real); `ACCESS`/`REFRESH`/`CODE` copiados em vez de importados de
   `mp_support`; sem teste em `Retry-After == teto`. (A chave de idempotência vazia já é recusada — Task 12.)
-- **Task 6 (provedor)**: `parse_webhook` aceita `type` ausente; o fallback `ImportError` de `_default_refresher` pode
-  esconder um import quebrado; `charge_already_paid` com `reason=unknown` no cancelamento; tipo de documento sempre
+- **Task 6 (provedor)**: `parse_webhook` aceita `type` ausente; ~~o fallback `ImportError` de `_default_refresher`~~
+  (removido na §10/F9); `charge_already_paid` com `reason=unknown` no cancelamento; tipo de documento sempre
   CPF; possível teste instável `test_mp_tokens::test_the_recheck_under_the_lock_never_trusts_a_copy_the_session_already_holds`
   (falhou uma vez numa execução paralela; passa ao repetir; PASSOU na suíte inteira do §7).
 - **Fora das tasks**: `test_payment_attention_hub.py::test_awaiting_payment_lists_only_live_payable_reservations_without_pii`
@@ -449,11 +475,47 @@ Nada abaixo bloqueia a mescla; o Mercado Pago sai DESLIGADO e fora do primeiro l
 8. Se algum gate der o resultado ruim (G5 sem `state`, G6 sem `refresh_token`, G2/G3 sem entrega/assinatura), a conexão
    fica desligada e a alternativa vira tarefa própria.
 
+## 10. Revisão final da branch e onda de correção (2026-11-03)
+
+Revisão da branch inteira (base 6f5be17, head 64aeaf3). Veredito: **With fixes** → onze itens corrigidos (F1-F11,
+regras do controlador em `.superpowers/sdd/.../final-fix-wave.md`) e **re-revisão limpa**. Commits: `14f7e7a` (F1, F8,
+F9, F10), `994c6db` (F4, F2), `334194a` (F3), `123ab81` (F5, F6, F7, F11). TDD: cada teste novo falhou antes no código
+antigo. `ruff check` limpo; `alembic heads` = `c4e8a1d6b3f9` (sem migração nova).
+
+| # | O que mudou | Onde |
+|---|---|---|
+| F1 | No modo `app_secret`, o `data.id` da query (que entra na assinatura) é OBRIGATÓRIO e tem de ser igual ao `data.id` do corpo (sem diferenciar maiúsculas); ausente ou diferente → recusado | `mercadopago_provider.verify_webhook` |
+| F2 | Corpo de webhook do Mercado Pago não é confiável para eventos não-PAID: atributo `webhook_body_trusted` (`False` no Mercado Pago; ausente = `True`, Asaas igual). EXPIRED só expira depois de `get_charge` dizer EXPIRED (ou order sumida/404); REFUNDED só abre item depois de `get_charge` dizer REFUNDED ou `refunds == "some"`; senão o evento é gravado com o desfecho novo `ignored_not_confirmed_at_provider` e nada muda. Mesma regra aplicada às cobranças de diferença | `services/payments/event_processor.py` (`OUTCOME_NOT_CONFIRMED_AT_PROVIDER`), provedor |
+| F3 | Reconectar não abandona dinheiro: `start_connect` recusa (`ConnectBlocked("open_charges")`) uma conta `connected` com cobrança aberta (`reauth_required` pode); `complete_connect` recusa (`open_charges`) quando o `user_id` trocado é de outro vendedor e há cobrança aberta (par antigo mantido, nada gravado, log só booleano `mp_oauth_seller_change_refused`). Rotas: 409 nos dois | `mp_oauth.py` (`has_open_charges`), `api/hub/mp_connect.py` |
+| F4 | Webhook da aplicação acha a clínica também por `DepositAdjustment` (cobrança de diferença do Mercado Pago) quando nenhum `PixDeposit` casa | `api/webhook_mercadopago_app.py` (`_tenant_of_charge`) |
+| F5 | `invalid_client`/`unauthorized_client` na renovação = falha da PLATAFORMA: temporária, linha intocada, `logger.critical("mp_platform_credentials_rejected")` sem segredo; o passo diário tenta UMA renovação forçada por dia nas linhas `reauth_required` com `mp_reauth_required` (sucesso volta a `connected`) | `mp_tokens.py` (`force=`) |
+| F6 | Textos por provedor também na saúde da cobrança e no sinal dispensado da agenda | `accounts.charge_health_view`, `api/hub/calendar.py` |
+| F7 | Filtro no logger `uvicorn.access` apaga a query string de caminhos `/oauth/` (o `code` do callback não vai para o access log) | `core/logging.py` (`OAuthAccessLogQueryFilter`, `install_access_log_oauth_filter`) |
+| F8 | `connect_blocker` exige `MERCADOPAGO_WEBHOOK_SECRET` no modo `app_secret` (inclusive no fallback de valor desconhecido) → `mercadopago_not_configured` | `mp_gate.py` |
+| F9 | Sem fallback de `ImportError` no refresher padrão: um módulo quebrado é erro alto, nunca token morto silencioso | `mercadopago_provider._default_refresher` |
+| F10 | Cancelamento 2xx ambíguo é confirmado por `get_charge` (EXPIRED/404 → sucesso; PAID/REFUNDED → `charge_already_paid`; aberta → `cancel_failed` retentável); 2xx "refunded" nunca é sucesso | `mercadopago_provider.cancel_charge` |
+| F11 | Comentário de por que `MERCADOPAGO_USER_ID_CHECK=False` (G4 não provado; um descompasso derrubaria toda notificação real); alerta crítico na partida da API `mercadopago_test_environment_in_production` (produção + conexão ligada + ambiente efetivo `test`) | `config.py`, `mp_gate.test_environment_in_production`, `main.warn_on_risky_payment_settings` (no `lifespan`) |
+
+**Mudança de contrato para a tela:** `connect` e `complete` ganharam `409 {"detail":{"code":"open_charges"}}` (mesmo
+código do `DELETE`); no `complete` a autorização já foi gasta e a clínica precisa começar de novo. Dois logs novos de
+operação: `mercadopago_test_environment_in_production` (crítico, na partida) e `mp_platform_credentials_rejected`
+(crítico, na renovação). Desfecho novo do processador: `ignored_not_confirmed_at_provider`. Regra nova do portão: o
+segredo do webhook é obrigatório no modo `app_secret`.
+
+**Fora do escopo da onda (minors da re-revisão, podem esperar):**
+- Um corpo EXPIRED não autenticado sobre uma consulta JÁ cancelada com sinal pago ainda pode abrir o item
+  `PAID_THEN_CANCELLED` (a decisão lê só o nosso estado — depósito pago + consulta cancelada —, nunca o status do corpo).
+- O filtro do access log supõe que o callback chega ao uvicorn como `/oauth/...` (um prefixo de proxy mudaria isso).
+- `has_open_charges` ignora cobranças de diferença (nenhuma pode nascer hoje: ver "Lacunas").
+- F1 supõe que o Mercado Pago SEMPRE manda o `data.id` na query da notificação — **NÃO PROVADO** (G3).
+
 ## Resumo em linguagem simples
 
 **O que ficou pronto.** O sistema já sabe cobrar o sinal por Pix também pelo Mercado Pago: a clínica conecta a conta
 dela com um clique (sem copiar senha nem chave), o paciente recebe o Pix, e o pagamento é confirmado direto com o Mercado
-Pago antes de valer. Tudo foi testado com simulações e nada mudou para quem usa o Asaas hoje.
+Pago antes de valer. Tudo foi testado com simulações e nada mudou para quem usa o Asaas hoje. Uma revisão final
+reforçou as proteções: avisos falsos de "venceu" ou "devolvido" são conferidos com o Mercado Pago antes de valer, e
+a clínica não consegue trocar de conta enquanto houver Pix em aberto.
 
 **O que não foi provado.** Nada foi testado com o Mercado Pago de verdade, porque ainda não existe uma conta de teste.
 O ponto mais importante — o Mercado Pago aceitar cobrar em nome da clínica pela nossa aplicação — continua sem prova; se
