@@ -18,6 +18,7 @@ _PROVIDERS: dict[str, PaymentProvider] = {}
 # name -> "module:Class" of a wrapper with a no-argument constructor.
 _BUILTIN: dict[str, str] = {
     "asaas": "secretaria.services.payments.asaas_provider:AsaasProvider",
+    "mercadopago": "secretaria.services.payments.mercadopago_provider:MercadoPagoProvider",
 }
 
 

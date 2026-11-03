@@ -20,6 +20,7 @@ from secretaria.api import (
     internal_provisioning,
     webhook,
     webhook_asaas,
+    webhook_mercadopago_app,
     webhook_payments,
 )
 from secretaria.api.admin import insurance as admin_insurance, panel, tenants
@@ -114,6 +115,9 @@ def create_app() -> FastAPI:
     # Per-clinic payment webhook (any provider): authenticated and PERSISTED before the 200,
     # a deliberate payments-only exception to the fast-ACK rule - see api/webhook_payments.py.
     app.include_router(webhook_payments.router, tags=["webhook"])
+    # Application-level Mercado Pago webhook (`app` notification mode): signature verified before
+    # any SQL, the clinic found by the charge id, the event persisted before the 200.
+    app.include_router(webhook_mercadopago_app.router, tags=["webhook"])
     # Internal-only service-to-service surface (brain-api -> appointments/patients),
     # guarded by X-Internal-Api-Key at the router level (self-tags "internal").
     app.include_router(internal.router)

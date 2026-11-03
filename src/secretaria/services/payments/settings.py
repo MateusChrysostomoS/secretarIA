@@ -13,7 +13,8 @@ The rules live in the SERVICE, not in the database (spec 6.4):
   (docs/CHECKPOINT_sinal_padrao.md);
 * the provider can be changed only while nothing is pending with the current one (an open Pix, or
   a paid one still being confirmed): switching under a live charge would strand its money;
-* a provider with no wrapper registered (Mercado Pago before its phase) cannot be selected.
+* a provider with no wrapper registered cannot be selected, and Mercado Pago only while its
+  connection is switched on (`MERCADOPAGO_CONNECT_ENABLED`).
 
 Both functions are READ-ONLY (`hub_configuration` runs the validator before it mutates anything).
 """
@@ -24,6 +25,7 @@ from uuid import UUID
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from secretaria.config import get_settings
 from secretaria.models import PixDeposit, Tenant
 from secretaria.models.clinic_payment_account import PAYMENT_PROVIDERS
 from secretaria.models.pix_deposit import (
@@ -65,12 +67,20 @@ class ProviderChoice:
     available: bool
 
 
+def _provider_available(name: str) -> bool:
+    """A wrapper must be registered. Mercado Pago additionally needs its connection switched on
+    (`MERCADOPAGO_CONNECT_ENABLED`, TASK-074 ruling R7): with the wrapper registered but the
+    OAuth connection off, a clinic choosing it could never connect an account."""
+    if registry.find_provider(name) is None:
+        return False
+    if name == "mercadopago":
+        return bool(get_settings().MERCADOPAGO_CONNECT_ENABLED)
+    return True
+
+
 def provider_choices() -> list[ProviderChoice]:
-    """Every provider the platform knows, with whether a wrapper is registered for it."""
-    return [
-        ProviderChoice(name, registry.find_provider(name) is not None)
-        for name in PAYMENT_PROVIDERS
-    ]
+    """Every provider the platform knows, with whether it can be chosen right now."""
+    return [ProviderChoice(name, _provider_available(name)) for name in PAYMENT_PROVIDERS]
 
 
 async def before_blockers(

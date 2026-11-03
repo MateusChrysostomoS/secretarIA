@@ -49,6 +49,14 @@ def _entitlement(monkeypatch):
     monkeypatch.setitem(registry._PROVIDERS, "asaas", FakeProvider())
 
 
+def _mercadopago_connect(monkeypatch, *, enabled: bool) -> None:
+    """R7: Mercado Pago is selectable only with its connection switched on."""
+    from secretaria.config import get_settings
+
+    monkeypatch.setenv("MERCADOPAGO_CONNECT_ENABLED", "true" if enabled else "false")
+    get_settings.cache_clear()
+
+
 def _wire(db, tenant_id):
     from fastapi import Depends
 
@@ -209,6 +217,7 @@ async def test_the_provider_changes_once_a_wrapper_exists_and_nothing_is_pending
 ):
     world = await _world(db)
     monkeypatch.setitem(registry._PROVIDERS, "mercadopago", FakeProvider(name="mercadopago"))
+    _mercadopago_connect(monkeypatch, enabled=True)
     response = await _put(client, {"payment_provider": "mercadopago"})
     assert response.status_code == 200
     assert (await _stored(db, world.tenant_id)).payment_provider == "mercadopago"
@@ -226,6 +235,7 @@ async def test_the_provider_cannot_change_under_a_live_charge(
 ):
     world = await _world(db)
     monkeypatch.setitem(registry._PROVIDERS, "mercadopago", FakeProvider(name="mercadopago"))
+    _mercadopago_connect(monkeypatch, enabled=True)
     async with db() as session:
         session.add(
             PixDeposit(
@@ -248,6 +258,7 @@ async def test_a_confirmed_or_expired_charge_does_not_lock_the_provider(
 ):
     world = await _world(db)
     monkeypatch.setitem(registry._PROVIDERS, "mercadopago", FakeProvider(name="mercadopago"))
+    _mercadopago_connect(monkeypatch, enabled=True)
     async with db() as session:
         session.add_all(
             [
@@ -353,3 +364,94 @@ async def test_no_egress_ip_is_exposed_or_configurable(client: AsyncClient, db):
     body = (await client.get(SETTINGS)).json()
     assert "egress_ip" not in body
     assert not hasattr(get_settings(), "PAYMENTS_EGRESS_IP")
+
+
+# --------------------------------------------------------------------------
+# TASK-074 R7: Mercado Pago is available only when registered AND its connection is enabled
+# --------------------------------------------------------------------------
+
+
+def _choices() -> dict[str, bool]:
+    from secretaria.services.payments import settings as payment_settings
+
+    return {c.provider: c.available for c in payment_settings.provider_choices()}
+
+
+def test_mercadopago_is_unavailable_while_the_connection_flag_is_off(monkeypatch):
+    from secretaria.config import get_settings
+
+    try:
+        _mercadopago_connect(monkeypatch, enabled=False)
+        assert registry.find_provider("mercadopago") is not None  # registered (Task 7)
+        assert _choices() == {"asaas": True, "mercadopago": False}
+    finally:
+        get_settings.cache_clear()
+
+
+def test_mercadopago_is_available_once_the_connection_flag_is_on(monkeypatch):
+    from secretaria.config import get_settings
+
+    try:
+        _mercadopago_connect(monkeypatch, enabled=True)
+        assert _choices() == {"asaas": True, "mercadopago": True}
+    finally:
+        get_settings.cache_clear()
+
+
+def test_the_flag_alone_does_not_make_an_unregistered_provider_available(monkeypatch):
+    from secretaria.config import get_settings
+
+    try:
+        _mercadopago_connect(monkeypatch, enabled=True)
+        monkeypatch.delitem(registry._BUILTIN, "mercadopago")
+        monkeypatch.delitem(registry._PROVIDERS, "mercadopago", raising=False)
+        assert _choices()["mercadopago"] is False
+    finally:
+        get_settings.cache_clear()
+
+
+def test_the_asaas_choice_ignores_the_mercadopago_flag(monkeypatch):
+    from secretaria.config import get_settings
+
+    try:
+        for enabled in (False, True):
+            _mercadopago_connect(monkeypatch, enabled=enabled)
+            assert _choices()["asaas"] is True
+    finally:
+        get_settings.cache_clear()
+
+
+async def test_selecting_mercadopago_with_the_flag_off_raises_provider_unavailable(
+    db, monkeypatch
+):
+    from secretaria.config import get_settings
+    from secretaria.services.payments import settings as payment_settings
+
+    try:
+        _mercadopago_connect(monkeypatch, enabled=False)
+        async with db() as session:
+            world = await make_world(session, timing="after")
+            tenant = await session.get(Tenant, world.tenant_id)
+            with pytest.raises(payment_settings.PaymentSettingsInvalid) as caught:
+                await payment_settings.validate_patch(
+                    session, tenant, {"payment_provider": "mercadopago"}
+                )
+        assert caught.value.code == "provider_unavailable"
+    finally:
+        get_settings.cache_clear()
+
+
+async def test_the_settings_put_refuses_mercadopago_with_the_flag_off_even_when_registered(
+    client: AsyncClient, db, monkeypatch
+):
+    from secretaria.config import get_settings
+
+    try:
+        world = await _world(db)
+        monkeypatch.setitem(registry._PROVIDERS, "mercadopago", FakeProvider(name="mercadopago"))
+        _mercadopago_connect(monkeypatch, enabled=False)
+        response = await _put(client, {"payment_provider": "mercadopago"})
+        assert response.status_code == 422 and _code(response) == "provider_unavailable"
+        assert (await _stored(db, world.tenant_id)).payment_provider == "asaas"
+    finally:
+        get_settings.cache_clear()
