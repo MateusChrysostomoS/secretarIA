@@ -226,6 +226,19 @@ async def test_listing_shows_status_only_and_never_a_secret(client, world):
     assert KEY not in response.text and "legacy" not in response.text
 
 
+async def test_a_bare_asaas_pending_row_without_a_key_is_still_hidden(client, world):
+    tenant, _, maker, _, _, _ = world
+    async with maker() as session:
+        row = await accounts.get_or_create_account_row(
+            session, tenant_id=tenant.id, provider="asaas"
+        )
+        assert row.status == "pending" and row.api_key_encrypted is None
+        await session.commit()
+
+    response = await client.get(ENDPOINT)
+    assert (response.status_code, response.json()) == (200, [])
+
+
 async def test_the_retry_endpoint_finishes_an_incomplete_connection_without_the_key(
     client, world, monkeypatch
 ):

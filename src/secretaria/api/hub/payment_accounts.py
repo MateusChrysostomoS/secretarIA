@@ -184,11 +184,17 @@ async def list_payment_accounts(
     ).all()
     # A bare `pending` row with no key is only the home of the checklist ticks (a manager may
     # tick "chave Pix cadastrada" before pasting the API key): it is not a connection, and
-    # listing it would make the connection panel say "Verificando..." forever.
+    # listing it would make the connection panel say "Verificando..." forever. Asaas only: a
+    # Mercado Pago row is `pending` between `connect` and `complete` (OAuth, never an API key)
+    # and the F4 contract shows that state.
     return [
         _status_out(row)
         for row in rows
-        if not (row.status == ACCOUNT_PENDING and not row.api_key_encrypted)
+        if not (
+            row.provider == PROVIDER_ASAAS
+            and row.status == ACCOUNT_PENDING
+            and not row.api_key_encrypted
+        )
     ]
 
 

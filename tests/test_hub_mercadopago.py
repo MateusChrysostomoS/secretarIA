@@ -307,6 +307,21 @@ async def test_the_listing_keeps_the_f1_shape_and_never_exposes_the_token_expiry
     assert "expires" not in text and "environment" not in text and "verifier" not in text
 
 
+async def test_after_connect_the_listing_shows_the_mercadopago_row_as_pending(client, world):
+    await _connect(client)
+    listed = (await client.get("/tenants/me/payment-accounts")).json()
+    [mp] = [item for item in listed if item["provider"] == "mercadopago"]
+    assert set(mp) == set(PaymentAccountStatusOut.model_fields)
+    assert (mp["status"], mp["incomplete_reason"], mp["ready_for_before"]) == (
+        "pending",
+        None,
+        False,
+    )
+    assert mp["capabilities"] == {} and mp["connected_at"] is None
+    text = json.dumps(listed)
+    assert "expires" not in text and "verifier" not in text
+
+
 async def test_complete_with_another_clinics_state_is_422(client, world):
     world.current["id"] = world.b
     token_of_b = await _connect(client)
