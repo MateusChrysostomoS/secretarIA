@@ -142,6 +142,18 @@ _PAYMENT_ALERTS: dict[str, tuple[str, str, str]] = {
         "Um paciente cancelou uma consulta cujo sinal Pix já foi pago.",
         "Abra os itens de atenção do pagamento e resolva a devolução no painel do provedor.",
     ),
+    "mp_token_expiring": (
+        "A conexão com o Mercado Pago está perto de vencer",
+        "A autorização da sua conta do Mercado Pago vence em poucos dias e não conseguimos "
+        "renová-la sozinhos.",
+        "Reconecte em Contexto, Pagamento do sinal, Mercado Pago, antes que novos sinais sejam "
+        "pausados.",
+    ),
+    "mp_reauth_required": (
+        "Reconecte sua conta do Mercado Pago",
+        "O Mercado Pago não aceita mais a autorização desta clínica (foi revogada ou expirou).",
+        "Novos sinais estão pausados. Reconecte em Contexto, Pagamento do sinal, Mercado Pago.",
+    ),
 }
 
 

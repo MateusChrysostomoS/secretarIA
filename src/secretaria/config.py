@@ -463,6 +463,44 @@ class Settings(BaseSettings):
     # Asaas webhook source-IP allowlist: "off" | "alert" (log only, the default) | "enforce"
     # (403). Turn "enforce" on only after the sandbox/production IPs were proved.
     ASAAS_WEBHOOK_IP_MODE: str = "alert"
+
+    # --- Mercado Pago (TASK-074, F3): OAuth per clinic + Orders API + signed webhook ---
+    MERCADOPAGO_BASE_URL: str = "https://api.mercadopago.com"
+    MERCADOPAGO_AUTH_URL: str = "https://auth.mercadopago.com/authorization"
+    MERCADOPAGO_TIMEOUT_SECONDS: float = 15.0
+    # The platform's own Mercado Pago APPLICATION (never a clinic's): id, secret, and the
+    # redirect URI registered in it (https://<api>/oauth/mercadopago/callback).
+    MERCADOPAGO_CLIENT_ID: str = ""
+    MERCADOPAGO_CLIENT_SECRET: str = ""
+    MERCADOPAGO_OAUTH_REDIRECT_URI: str = ""
+    # Where the callback sends the clinic's browser back to. Empty = derive it from
+    # BRAIN_MESSAGE_PUBLIC_URL (see MERCADOPAGO_POST_OAUTH_REDIRECT_URL).
+    MERCADOPAGO_POST_OAUTH_REDIRECT: str = ""
+    # The application's webhook secret ("chave secreta" shown in Suas integracoes > Webhooks).
+    MERCADOPAGO_WEBHOOK_SECRET: str = ""
+    # Master switch, OFF until the sandbox proof (docs/CHECKPOINT_pix_mercadopago.md) is recorded.
+    MERCADOPAGO_CONNECT_ENABLED: bool = False
+    # Platform environment, test | prod (strict fallback test); stored on each connected account
+    # and never inferred from a token prefix (services/payments/mp_gate.py::environment).
+    MERCADOPAGO_ENVIRONMENT: str = "test"
+    # Longest Retry-After (seconds) the HTTP client waits before retrying a 429 once.
+    MERCADOPAGO_RETRY_AFTER_CAP_SECONDS: float = 5.0
+    # Where the failure texts send the clinic to fix things at the provider.
+    MERCADOPAGO_PANEL_URL: str = "https://www.mercadopago.com.br/"
+    # Decision switches of the sandbox proof (services/payments/mp_gate.py); strict defaults.
+    MERCADOPAGO_STATE_CHANNEL: str = "state"  # state | redirect_query          (G5)
+    MERCADOPAGO_ORDER_NOTIFICATION_MODE: str = "app"  # app | per_order         (G2)
+    MERCADOPAGO_SIGNATURE_MODE: str = "app_secret"  # app_secret | hint_only    (G3)
+    MERCADOPAGO_WEBHOOK_TS_TOLERANCE_SECONDS: int = 300  # 0 disables            (G10)
+    MERCADOPAGO_USER_ID_CHECK: bool = False  # compare the notification user_id (G4)
+
+    @property
+    def MERCADOPAGO_POST_OAUTH_REDIRECT_URL(self) -> str:
+        explicit = self.MERCADOPAGO_POST_OAUTH_REDIRECT.strip()
+        if explicit:
+            return explicit
+        base = self.BRAIN_MESSAGE_PUBLIC_URL.strip().rstrip("/")
+        return f"{base}/contexto/" if base else "http://localhost:3000/contexto/"
     # Asaas permission-probe qualification (spec 12.3A). OFF (the default) = the connection
     # service refuses EVERY key with `probes_not_qualified` until the sandbox proof is recorded
     # in `asaas_probes.QUALIFIED_EXCESS_GROUPS`. ON = trust the four minimum probes. Set it to

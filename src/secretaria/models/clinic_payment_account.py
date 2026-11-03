@@ -125,6 +125,10 @@ class ClinicPaymentAccount(Base):
     oauth_access_expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # Mercado Pago environment this account was connected in: "test" | "prod". Set by the OAuth
+    # completion from the platform setting, NEVER inferred from a token prefix; NULL = unknown
+    # (a webhook for such an account never matches).
+    oauth_environment: Mapped[str | None] = mapped_column(String(8), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

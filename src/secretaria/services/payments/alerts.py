@@ -14,7 +14,13 @@ logger = get_logger(__name__)
 
 ALERT_DEBOUNCE_SECONDS = 6 * 60 * 60
 
-ALERT_KINDS = frozenset({"patient_cancelled_paid"})
+ALERT_KINDS = frozenset(
+    {
+        "patient_cancelled_paid",
+        "mp_token_expiring",
+        "mp_reauth_required",
+    }
+)
 
 
 async def send_payment_alert(

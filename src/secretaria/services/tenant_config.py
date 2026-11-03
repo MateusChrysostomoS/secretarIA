@@ -591,6 +591,19 @@ def clear_payment_account_secrets(row: ClinicPaymentAccount) -> None:
     row.oauth_pkce_verifier_encrypted = None
 
 
+def get_payment_account_refresh_token(row: ClinicPaymentAccount) -> str | None:
+    """The decrypted OAuth refresh token of an account row. Part of the single decrypt point:
+    `PaymentAccount` deliberately does not carry it (only the renewal code needs it)."""
+    return decrypt(row.refresh_token_encrypted) if row.refresh_token_encrypted else None
+
+
+def get_payment_account_pkce_verifier(row: ClinicPaymentAccount) -> str | None:
+    """The decrypted PKCE `code_verifier` of an OAuth flow in progress (else None)."""
+    if not row.oauth_pkce_verifier_encrypted:
+        return None
+    return decrypt(row.oauth_pkce_verifier_encrypted)
+
+
 # --------------------------------------------------------------------------
 # Encrypted credential helpers (professional_credentials)
 # --------------------------------------------------------------------------
