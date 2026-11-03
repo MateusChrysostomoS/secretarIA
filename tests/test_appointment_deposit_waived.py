@@ -197,3 +197,40 @@ def test_upgrade_only_adds_a_nullable_column_and_downgrade_drops_it():
     assert "update appointments" not in up  # no backfill
     down = _offline("down").lower()
     assert "alter table appointments drop column deposit_waived_reason" in down
+
+
+# --- final review F6: the agenda sentence names the clinic's provider -----------------------
+
+
+async def test_the_waived_text_names_the_clinics_mercado_pago_provider(
+    client: AsyncClient, db, monkeypatch
+):
+    async with db() as session:
+        world = await make_world(session)
+        await set_google_refresh_token(session, world.tenant_id, "fake")
+        tenant = await session.get(Tenant, world.tenant_id)
+        tenant.payment_provider = "mercadopago"
+        session.add(
+            Appointment(
+                id=uuid4(), tenant_id=world.tenant_id, google_event_id="evt-mp",
+                appointment_type="Consulta", status=AppointmentStatus.SCHEDULED,
+                deposit_waived_reason="charge_rejected",
+            )
+        )
+        await session.commit()
+    _wire(db, world.tenant_id)
+    Calendar.events = [
+        {"id": "evt-mp", "summary": "A", "start": NOW.isoformat(), "end": NOW.isoformat()}
+    ]
+    monkeypatch.setattr(hub_calendar, "CalendarService", Calendar)
+
+    response = await client.get(
+        "/tenants/me/calendar/events",
+        params={"start": NOW.isoformat(), "end": (NOW + timedelta(days=1)).isoformat()},
+    )
+
+    assert response.status_code == 200
+    [event] = response.json()
+    text = event["deposit_waived_text"]
+    assert text == user_text(FailureReason.charge_rejected, "mercadopago")
+    assert "Mercado Pago" in text and "Asaas" not in text

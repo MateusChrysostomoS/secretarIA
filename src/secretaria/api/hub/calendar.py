@@ -910,7 +910,7 @@ async def list_events(
                 insurance_plan=_insurance_plan_read(plan),
                 deposit=_deposit_read(deposits.get(row.id)) if row is not None else None,
                 deposit_waived_reason=waived.value if waived is not None else None,
-                deposit_waived_text=failure_reason.text_for(waived),
+                deposit_waived_text=failure_reason.text_for(waived, tenant.payment_provider),
                 status=row.status if row is not None else None,
                 confirmation_count=row.confirmation_count if row is not None else None,
                 display_state=state,

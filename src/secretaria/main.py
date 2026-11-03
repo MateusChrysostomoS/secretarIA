@@ -55,6 +55,14 @@ setup_logging()
 logger = get_logger(__name__)
 
 
+def warn_on_risky_payment_settings(settings) -> None:
+    """Startup warnings for payment settings that are valid but almost surely a mistake."""
+    from secretaria.services.payments import mp_gate
+
+    if mp_gate.test_environment_in_production(settings):
+        logger.critical("mercadopago_test_environment_in_production")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Create the arq Redis pool on startup, close it on shutdown.
@@ -72,6 +80,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     identity = build_identity("api")
     logger.info("api_starting", env=settings.APP_ENV, **identity.as_dict())
+    warn_on_risky_payment_settings(settings)
     try:
         app.state.arq_pool = await create_pool(RedisSettings.from_dsn(settings.REDIS_URL))
         logger.info("api_arq_pool_connected")

@@ -59,6 +59,17 @@ def ts_tolerance_seconds(settings: Any) -> int:
     return max(0, value)
 
 
+def test_environment_in_production(settings: Any) -> bool:
+    """A production deployment with the connection ON and the platform environment `test`
+    (the default, also the fallback of a typo): clinics would connect sandbox accounts and no
+    real Pix would ever be confirmed (R1). Checked at API startup."""
+    return bool(
+        settings.is_production
+        and settings.MERCADOPAGO_CONNECT_ENABLED
+        and environment(settings) == "test"
+    )
+
+
 def connect_blocker(settings: Any) -> str | None:
     """Why the OAuth connection cannot start, as a stable code (None = it can)."""
     if not settings.MERCADOPAGO_CONNECT_ENABLED:

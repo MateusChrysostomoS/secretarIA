@@ -492,7 +492,12 @@ class Settings(BaseSettings):
     MERCADOPAGO_ORDER_NOTIFICATION_MODE: str = "app"  # app | per_order         (G2)
     MERCADOPAGO_SIGNATURE_MODE: str = "app_secret"  # app_secret | hint_only    (G3)
     MERCADOPAGO_WEBHOOK_TS_TOLERANCE_SECONDS: int = 300  # 0 disables            (G10)
-    MERCADOPAGO_USER_ID_CHECK: bool = False  # compare the notification user_id (G4)
+    # Compare the notification `user_id` with the seller stored at connection (G4). False by
+    # default ON PURPOSE, the one switch whose strict value is not the default: that the two ids
+    # are the same value is NOT VERIFIED (no sandbox), and a mismatch would silently drop EVERY
+    # real notification of every clinic. The guards that do hold without it: the clinic is found
+    # by the charge id we created, and `get_charge` with that clinic's own token decides.
+    MERCADOPAGO_USER_ID_CHECK: bool = False
 
     @property
     def MERCADOPAGO_POST_OAUTH_REDIRECT_URL(self) -> str:

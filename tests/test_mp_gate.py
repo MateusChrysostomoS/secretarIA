@@ -175,3 +175,50 @@ def test_the_two_mercado_pago_alert_kinds_exist_and_the_mail_table_stays_in_sync
 @pytest.mark.xfail(reason="sandbox proof not recorded yet (Task 14 sets RECORDED_ON)", strict=False)
 def test_release_gate_sandbox_outcomes_recorded():
     assert mp_gate.RECORDED_ON is not None
+
+
+# --- final review F11: a production deployment left on the test environment ----------------
+
+
+@pytest.mark.parametrize(
+    ("production", "enabled", "environment", "flagged"),
+    [
+        (True, True, "test", True),
+        (True, True, "typo", True),  # the strict fallback is `test`
+        (True, True, "prod", False),
+        (True, False, "test", False),
+        (False, True, "test", False),
+    ],
+)
+def test_a_production_connection_on_the_test_environment_is_flagged(
+    production, enabled, environment, flagged
+):
+    settings = _settings(
+        is_production=production,
+        MERCADOPAGO_CONNECT_ENABLED=enabled,
+        MERCADOPAGO_ENVIRONMENT=environment,
+    )
+    assert mp_gate.test_environment_in_production(settings) is flagged
+
+
+def test_startup_logs_a_critical_line_for_the_test_environment_in_production():
+    from structlog.testing import capture_logs
+
+    from secretaria import main
+
+    risky = _settings(is_production=True)
+    safe = _settings(is_production=True, MERCADOPAGO_ENVIRONMENT="prod")
+    with capture_logs() as logs:
+        main.warn_on_risky_payment_settings(risky)
+        main.warn_on_risky_payment_settings(safe)
+    assert [(e["event"], e["log_level"]) for e in logs] == [
+        ("mercadopago_test_environment_in_production", "critical")
+    ]
+
+
+def test_the_lifespan_runs_the_startup_payment_check():
+    import inspect
+
+    from secretaria import main
+
+    assert "warn_on_risky_payment_settings(settings)" in inspect.getsource(main.lifespan)

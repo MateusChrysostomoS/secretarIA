@@ -10,7 +10,11 @@ answer and our commit, would strand the clinic with a dead token. The rules:
   `/oauth/token` at most once, writes the new access + refresh + expiry and COMMITS before the
   lock is released. Whoever comes second sees the new pair and never calls the provider;
 * a provider refusal (any 4xx but 408/429, e.g. `invalid_grant`) leaves the old pair, marks the
-  account `reauth_required` and the clinic is alerted by the next daily step; a temporary
+  account `reauth_required` and the clinic is alerted by the next daily step, which also retries
+  the renewal of such an account ONCE a day (a success restores `connected`);
+* `invalid_client` / `unauthorized_client` are a verdict on the PLATFORM's application
+  credentials, not on the clinic's grant: transient for the clinic (row untouched) and a
+  `logger.critical("mp_platform_credentials_rejected")` for us (no secret in it); a temporary
   failure (connection, 408, 429, 5xx) or an answer without the full pair changes nothing. The
   Retry-After wait of a 429 lives in the HTTP client (ruling R4), never here;
 * if the COMMIT itself fails after the provider answered, the new pair is lost: the account is
@@ -49,6 +53,9 @@ DEFAULT_ACCESS_LIFETIME = timedelta(days=180)
 REASON_REAUTH = "mp_reauth_required"
 # 4xx answers that are NOT a verdict on the grant: a timeout and the rate limit are temporary.
 _TEMPORARY_4XX = frozenset({408, 429})
+# OAuth error codes that reject OUR application credentials (client_id / client_secret), not the
+# clinic's grant: marking the clinic `reauth_required` would ask it to fix what only we can.
+_PLATFORM_REJECTIONS = frozenset({"invalid_client", "unauthorized_client"})
 
 
 def _is_refusal(exc: MpError) -> bool:
@@ -123,8 +130,10 @@ async def refresh_account(
     now: datetime | None = None,
     stale_access_token: str | None = None,
     oauth: MercadoPagoOAuthClient | None = None,
+    force: bool = False,
 ) -> tuple[str, str | None]:
-    """Renew the clinic's pair under the row lock. See the module docstring for the rules."""
+    """Renew the clinic's pair under the row lock. See the module docstring for the rules.
+    `force` skips the "expiry still far" re-check (the daily retry of a refused renewal)."""
     now = now or datetime.now(UTC)
     row = await session.scalar(_locked_account(tenant_id))
     if (
@@ -140,7 +149,12 @@ async def refresh_account(
     if stale_access_token is not None and current_access != stale_access_token:
         await session.rollback()
         return "fresh_already", current_access  # someone renewed while we waited for the lock
-    if stale_access_token is None and expires_at is not None and expires_at - now > REFRESH_WITHIN:
+    if (
+        not force
+        and stale_access_token is None
+        and expires_at is not None
+        and expires_at - now > REFRESH_WITHIN
+    ):
         await session.rollback()
         return "fresh_already", current_access
 
@@ -148,6 +162,15 @@ async def refresh_account(
     try:
         tokens = await (oauth or MercadoPagoOAuthClient()).refresh(refresh_token or "")
     except MpError as exc:
+        if exc.code_hint in _PLATFORM_REJECTIONS:
+            await session.rollback()
+            logger.critical(
+                "mp_platform_credentials_rejected",
+                tenant_id=str(tenant_id),
+                status_code=exc.status_code,
+                code_hint=exc.code_hint,
+            )
+            return "transient_failure", None
         if _is_refusal(exc):
             row.status = ACCOUNT_REAUTH_REQUIRED
             row.incomplete_reason = REASON_REAUTH
@@ -215,8 +238,10 @@ async def refresh_in_new_session(
 
 async def refresh_expiring_mp_accounts(session: AsyncSession, now: datetime, redis) -> None:
     """Daily step: renew every connected account whose token expires within 30 days (or whose
-    expiry is unknown), and alert the clinics that must act. One clinic's failure never stops
-    the next; the caller (`jobs.daily_maintenance`) commits after the step."""
+    expiry is unknown), retry ONCE the renewal of an account whose renewal was refused
+    (`reauth_required` with our `mp_reauth_required` reason), and alert the clinics that must
+    act. One clinic's failure never stops the next; the caller (`jobs.daily_maintenance`)
+    commits after the step."""
     rows = (
         await session.execute(
             select(
@@ -224,17 +249,35 @@ async def refresh_expiring_mp_accounts(session: AsyncSession, now: datetime, red
                 ClinicPaymentAccount.tenant_id,
                 ClinicPaymentAccount.status,
                 ClinicPaymentAccount.oauth_access_expires_at,
+                ClinicPaymentAccount.incomplete_reason,
             ).where(
                 ClinicPaymentAccount.provider == PROVIDER_MERCADOPAGO,
                 ClinicPaymentAccount.status.in_((ACCOUNT_CONNECTED, ACCOUNT_REAUTH_REQUIRED)),
             )
         )
     ).all()
-    for account_id, tenant_id, status, raw_expiry in rows:
+    for account_id, tenant_id, status, raw_expiry, reason in rows:
         expires_at = _aware(raw_expiry)
         kind: str | None = None
         if status == ACCOUNT_REAUTH_REQUIRED:
             kind = "mp_reauth_required"  # a reminder until the clinic reconnects
+            if reason == REASON_REAUTH:
+                # the refusal may have been passing: one forced attempt a day (this step runs
+                # daily); a success restores `connected` and silences the reminder
+                try:
+                    outcome, _ = await refresh_account(
+                        session, tenant_id=tenant_id, now=now, force=True
+                    )
+                except Exception as exc:  # noqa: BLE001 - never stops the next clinic
+                    await session.rollback()
+                    logger.warning(
+                        "mp_daily_refresh_failed",
+                        tenant_id=str(tenant_id),
+                        error_type=type(exc).__name__,
+                    )
+                    outcome = "transient_failure"
+                if outcome == "refreshed":
+                    kind = None
         elif expires_at is None or expires_at - now <= REFRESH_WITHIN:
             try:
                 outcome, _ = await refresh_account(session, tenant_id=tenant_id, now=now)

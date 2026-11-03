@@ -408,3 +408,70 @@ async def test_provider_and_client_errors_carry_no_response_body_and_no_payer_em
     cause = error.value.__cause__
     assert isinstance(cause, MpError)
     assert email not in str(cause) and ACCESS not in str(cause) and ACCESS not in repr(cause)
+
+
+# --------------------------------------------------------------------------
+# final review F7: the uvicorn access log never carries the OAuth query string
+# --------------------------------------------------------------------------
+
+
+def _access_record(path: str, args=None):
+    import logging
+
+    return logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        1,
+        '%s - "%s %s HTTP/%s" %d',
+        args if args is not None else ("127.0.0.1:5000", "GET", path, "1.1", 302),
+        None,
+    )
+
+
+def test_the_access_log_drops_the_query_of_an_oauth_path():
+    from secretaria.core.logging import OAuthAccessLogQueryFilter
+
+    code = "TG-authorization-code-0123456789"
+    record = _access_record(f"/oauth/mercadopago/callback?code={code}&state=abc.def")
+    assert OAuthAccessLogQueryFilter().filter(record) is True
+    message = record.getMessage()
+    assert message == '127.0.0.1:5000 - "GET /oauth/mercadopago/callback HTTP/1.1" 302'
+    assert code not in message and "state" not in message
+
+
+def test_the_access_log_keeps_every_other_path_untouched():
+    from secretaria.core.logging import OAuthAccessLogQueryFilter
+
+    path = "/webhooks/mercadopago-app?data.id=ord1&type=order"
+    record = _access_record(path)
+    assert OAuthAccessLogQueryFilter().filter(record) is True
+    assert path in record.getMessage()
+    plain = _access_record("/oauth/mercadopago/callback")
+    OAuthAccessLogQueryFilter().filter(plain)
+    assert plain.getMessage().endswith('"GET /oauth/mercadopago/callback HTTP/1.1" 302')
+
+
+def test_an_unusual_access_record_is_rewritten_from_its_message():
+    import logging
+
+    from secretaria.core.logging import OAuthAccessLogQueryFilter
+
+    record = logging.LogRecord(
+        "uvicorn.access", logging.INFO, __file__, 1,
+        'x - "GET /oauth/mercadopago/callback?code=SECRET1 HTTP/1.1" 302', (), None,
+    )
+    OAuthAccessLogQueryFilter().filter(record)
+    assert "SECRET1" not in record.getMessage()
+    assert "/oauth/mercadopago/callback HTTP/1.1" in record.getMessage()
+
+
+def test_setup_installs_the_filter_on_the_uvicorn_access_logger_once():
+    import logging
+
+    from secretaria.core import logging as core_logging
+
+    core_logging.install_access_log_oauth_filter()
+    core_logging.install_access_log_oauth_filter()
+    filters = logging.getLogger("uvicorn.access").filters
+    assert sum(isinstance(f, core_logging.OAuthAccessLogQueryFilter) for f in filters) == 1

@@ -170,7 +170,7 @@ def charge_health_view(row: ClinicPaymentAccount) -> ChargeHealthView:
     return ChargeHealthView(
         health=charge_health(row),
         last_failure_reason=reason.value if reason is not None else None,
-        last_failure_text=failure_reason.text_for(reason),
+        last_failure_text=failure_reason.text_for(reason, row.provider),
         last_failure_at=_utc(failed_at) if failed_at is not None else None,
     )
 

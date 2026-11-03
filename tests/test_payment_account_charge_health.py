@@ -237,3 +237,22 @@ def test_verification_alone_never_makes_the_account_ok():
     t0 = datetime(2026, 10, 28, 12, 0, tzinfo=UTC)
     row = SimpleNamespace(last_charge_failure_at=None, last_charge_ok_at=None, last_verified_at=t0)
     assert accounts.charge_health(row) == "untested"
+
+
+# --- final review F6: the last-failure sentence names the row's own provider ----------------
+
+
+@pytest.mark.parametrize(
+    ("provider", "named", "absent"),
+    [("mercadopago", "Mercado Pago", "Asaas"), ("asaas", "Asaas", "Mercado Pago")],
+)
+async def test_the_last_failure_text_names_the_rows_provider(db, provider, named, absent):
+    from secretaria.services.payments.failure_reason import user_text
+
+    async with db() as session:
+        row = await _account(session, provider)
+        row.last_charge_failure_reason = FailureReason.charge_rejected.value
+        row.last_charge_failure_at = datetime.now(UTC)
+        view = accounts.charge_health_view(row)
+    assert view.last_failure_text == user_text(FailureReason.charge_rejected, provider)
+    assert named in view.last_failure_text and absent not in view.last_failure_text

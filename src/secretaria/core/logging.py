@@ -232,6 +232,46 @@ def install_arq_log_redaction() -> None:
             target.addFilter(ArqJobArgsRedactionFilter())
 
 
+# The request line of an OAuth path: everything after `?` is dropped (the callback query
+# carries the authorization `code` and the signed `state`).
+_OAUTH_PATH_QUERY = re.compile(r'(\s/oauth/[^\s?"]*)\?[^\s"]*')
+
+
+class OAuthAccessLogQueryFilter(logging.Filter):
+    """Drop the query string of `/oauth/...` paths from uvicorn's access log.
+
+    `uvicorn.access` logs `'%s - "%s %s HTTP/%s" %d'` with the FULL path (query included)
+    through stdlib `logging`, so structlog's `redact_secrets` never sees it, and the Mercado
+    Pago callback query is `?code=<authorization code>&state=<signed state>`. Every other path
+    is left as it is.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
+            path = args[2]
+            if path.startswith("/oauth/") and "?" in path:
+                record.args = (*args[:2], path.split("?", 1)[0], *args[3:])
+            return True
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001 — a broken record must not kill logging
+            return True
+        stripped = _OAUTH_PATH_QUERY.sub(r"\1", message)
+        if stripped != message:
+            record.msg = stripped
+            record.args = ()
+        return True
+
+
+def install_access_log_oauth_filter() -> None:
+    """Attach `OAuthAccessLogQueryFilter` to the `uvicorn.access` logger. Idempotent. On the
+    LOGGER, so it holds whatever handler uvicorn's `dictConfig` installs."""
+    target = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, OAuthAccessLogQueryFilter) for f in target.filters):
+        target.addFilter(OAuthAccessLogQueryFilter())
+
+
 def setup_logging() -> None:
     """Configure structlog + stdlib logging. Safe to call more than once."""
     global _configured
@@ -243,6 +283,7 @@ def setup_logging() -> None:
 
     logging.basicConfig(format="%(message)s", stream=sys.stdout, level=level)
     install_arq_log_redaction()
+    install_access_log_oauth_filter()
 
     shared_processors: list[structlog.types.Processor] = [
         structlog.contextvars.merge_contextvars,

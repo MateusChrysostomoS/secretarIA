@@ -396,3 +396,65 @@ async def test_a_failing_alert_never_stops_the_next_clinic(db, monkeypatch):
     # (the second after the first raised) and the due clinic was renewed.
     assert sorted(map(str, attempts)) == sorted(map(str, (first, second)))
     assert _pair(await _row(db, due))[0] == f"{ACCESS}-n1"
+
+
+# --- final review F5: platform credential failures and the daily reauth retry ---------------
+
+
+@pytest.mark.parametrize("hint", ["invalid_client", "unauthorized_client"])
+async def test_a_rejected_platform_credential_is_transient_and_critical(db, hint):
+    tenant_id = await _seed(db)
+    oauth = FakeMercadoPagoOAuth(errors={"refresh": MpError(401, hint)})
+    with capture_logs() as logs:
+        assert await _refresh(db, tenant_id, oauth) == ("transient_failure", None)
+    row = await _row(db, tenant_id)
+    assert (row.status, row.incomplete_reason) == (ACCOUNT_CONNECTED, None)
+    assert _pair(row) == (ACCESS, REFRESH)
+    [critical] = [entry for entry in logs if entry["event"] == "mp_platform_credentials_rejected"]
+    assert critical["log_level"] == "critical"
+    for secret in (ACCESS, REFRESH, "client-secret"):
+        assert secret not in repr(logs)
+
+
+async def _seed_reauth(maker, *, reason="mp_reauth_required", days_left=100):
+    tenant_id = await _seed(maker, status=ACCOUNT_REAUTH_REQUIRED, days_left=days_left)
+    async with maker() as session:
+        row = await accounts.get_account_row(session, tenant_id=tenant_id, provider="mercadopago")
+        row.incomplete_reason = reason
+        await session.commit()
+    return tenant_id
+
+
+async def test_the_daily_step_retries_a_refused_renewal_once_and_restores_it(
+    db, monkeypatch, alerts_sent
+):
+    oauth = FakeMercadoPagoOAuth()
+    monkeypatch.setattr(mp_tokens, "MercadoPagoOAuthClient", lambda: oauth)
+    tenant_id = await _seed_reauth(db)  # far from expiry: the retry is forced
+    async with db() as session:
+        await mp_tokens.refresh_expiring_mp_accounts(session, NOW, FakeRedis())
+    row = await _row(db, tenant_id)
+    assert (row.status, row.incomplete_reason) == (ACCOUNT_CONNECTED, None)
+    assert _pair(row)[0] == f"{ACCESS}-n1"
+    assert oauth.refreshes == 1 and alerts_sent == []
+
+
+async def test_a_daily_retry_that_is_refused_again_keeps_reminding(db, monkeypatch, alerts_sent):
+    oauth = FakeMercadoPagoOAuth(errors={"refresh": MpError(400, "invalid_grant")})
+    monkeypatch.setattr(mp_tokens, "MercadoPagoOAuthClient", lambda: oauth)
+    tenant_id = await _seed_reauth(db)
+    async with db() as session:
+        await mp_tokens.refresh_expiring_mp_accounts(session, NOW, FakeRedis())
+    assert oauth.called("refresh") == 1
+    assert (await _row(db, tenant_id)).status == ACCOUNT_REAUTH_REQUIRED
+    assert alerts_sent == [(tenant_id, "mp_reauth_required")]
+
+
+async def test_a_reauth_row_for_another_reason_is_not_retried(db, monkeypatch, alerts_sent):
+    oauth = FakeMercadoPagoOAuth()
+    monkeypatch.setattr(mp_tokens, "MercadoPagoOAuthClient", lambda: oauth)
+    tenant_id = await _seed_reauth(db, reason="something_else")
+    async with db() as session:
+        await mp_tokens.refresh_expiring_mp_accounts(session, NOW, FakeRedis())
+    assert oauth.called("refresh") == 0
+    assert alerts_sent == [(tenant_id, "mp_reauth_required")]
