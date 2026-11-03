@@ -8,10 +8,13 @@ Provider names (TASK-074, ruling R2): every sentence is written ONCE, naming "As
 provider (`provider="mercadopago"`) the provider's display name replaces "Asaas" through
 `_PROVIDER_DISPLAY_NAMES`, and the Asaas panel link becomes that provider's panel link through
 `_PANEL_LINKS`. The default (`provider="asaas"`) and any unknown provider value return the Asaas
-copy byte for byte, so no existing caller changes behaviour.
+copy byte for byte, so no existing caller changes behaviour. A reason whose remedy differs for a
+provider (Mercado Pago connects by OAuth: there is no key to paste) has its own entry in the ONE
+override table `_PROVIDER_OVERRIDES`; nothing else is copied.
 """
 
 from enum import StrEnum
+from typing import NamedTuple
 
 
 class FailureReason(StrEnum):
@@ -100,8 +103,15 @@ def _for_provider(text: str, provider: str) -> str:
     return text if name == _COPY_PROVIDER_NAME else text.replace(_COPY_PROVIDER_NAME, name)
 
 
+def _override(reason: FailureReason, provider: str) -> "_Override | None":
+    return _PROVIDER_OVERRIDES.get(provider, {}).get(reason)
+
+
 def user_text(reason: FailureReason, provider: str = "asaas") -> str:
     """Plain-Portuguese sentence for one reason: no names, documents, e-mails or provider text."""
+    override = _override(reason, provider)
+    if override is not None:
+        return override.user
     return _for_provider(_USER_TEXT[reason], provider)
 
 
@@ -158,6 +168,9 @@ _ACTION_TEXT: dict[FailureReason, str] = {
 def action_text(reason: FailureReason, provider: str = "asaas") -> str:
     """One-line "what to do" for the clinic, per reason. Kept next to `user_text`: both are
     fixed plain-Portuguese copy with no names, documents, e-mails or provider text."""
+    override = _override(reason, provider)
+    if override is not None:
+        return override.action
     return _for_provider(_ACTION_TEXT[reason], provider)
 
 
@@ -200,6 +213,35 @@ _PANEL_LINKS: dict[str, ActionLink] = {
 
 def action_links(reason: FailureReason, provider: str = "asaas") -> tuple[ActionLink, ...]:
     """The places (in order) the e-mail links to for this reason; empty when there is none."""
+    override = _override(reason, provider)
+    if override is not None:
+        return override.links
     panel = _PANEL_LINKS.get(provider, ActionLink.asaas_panel)
     links = _ACTION_LINKS[reason]
     return tuple(panel if link is ActionLink.asaas_panel else link for link in links)
+
+
+class _Override(NamedTuple):
+    user: str
+    action: str
+    links: tuple[ActionLink, ...]
+
+
+# Reasons whose remedy is different for a provider, not just its name. Mercado Pago connects by
+# OAuth only (TASK-074 fix round 1): an invalid or under-permitted connection is fixed by
+# reconnecting in the Portal, never by generating and pasting a key.
+_MP_RECONNECT = "Reconecte a conta do Mercado Pago na configuração do sinal no Portal"
+_PROVIDER_OVERRIDES: dict[str, dict[FailureReason, _Override]] = {
+    "mercadopago": {
+        FailureReason.api_key_invalid: _Override(
+            "A conexão com o Mercado Pago não é mais válida.",
+            _MP_RECONNECT,
+            (ActionLink.portal_deposit,),
+        ),
+        FailureReason.permission_denied: _Override(
+            "A conta do Mercado Pago não tem permissão para criar cobranças.",
+            _MP_RECONNECT,
+            (ActionLink.portal_deposit,),
+        ),
+    },
+}

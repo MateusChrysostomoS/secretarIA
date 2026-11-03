@@ -154,7 +154,7 @@ async def test_create_charge_builds_the_documented_pix_order(monkeypatch):
                 }
             ]
         },
-        "payer": {"email": "payer@example.test", "first_name": "Maria"},
+        "payer": {"email": "payer@example.test"},
     }
     assert "description" not in body  # no free text (clinical or not) leaves our system
     assert created.provider_charge_id == "ORD9"
@@ -194,7 +194,8 @@ async def test_the_payer_email_is_required_and_a_document_is_forwarded_only_when
     await MercadoPagoProvider().create_pix_charge(_account(), with_document)
     assert fake.calls[0][1]["payer"]["identification"]["number"] == "52998224725"
     await MercadoPagoProvider().create_pix_charge(_account(), _request())
-    assert fake.calls[1][1]["payer"] == {"email": "payer@example.test", "first_name": "Maria"}
+    assert fake.calls[1][1]["payer"] == {"email": "payer@example.test"}
+    assert all("first_name" not in call[1]["payer"] for call in fake.calls)
 
 
 async def test_an_amount_that_is_not_positive_is_refused_before_any_call(monkeypatch):
@@ -322,6 +323,12 @@ async def test_a_renewal_that_is_temporarily_unavailable_propagates_as_retryable
     with pytest.raises(ProviderError) as error:
         await MercadoPagoProvider().get_charge(_account(), CHARGE_ID)
     assert error.value.retryable is True
+    # a closed reason, so the booking can go on without the deposit (booking_hold)
+    assert (error.value.code, error.value.reason, error.value.stage) == (
+        "mp_refresh_unavailable",
+        FailureReason.provider_unavailable,
+        "get",
+    )
 
 
 # --------------------------------------------------------------------------
@@ -363,7 +370,9 @@ async def test_get_charge_status_mapping(monkeypatch, status, detail, expected):
             {"transactions": {"payments": [{"paid_amount": "30.00"}, {"paid_amount": "30.00"}]}},
             6000,
         ),
-        ({"total_paid_amount": "0.00"}, 6000),  # neither field: total_amount (proof G11 fallback)
+        # zero paid fields (total_paid_amount "0.00", paid_amount "0.00"): a PAID order falls
+        # back to total_amount (proof G11 fallback)
+        ({"total_paid_amount": "0.00"}, 6000),
     ],
 )
 async def test_the_paid_amount_prefers_the_provider_fields_and_falls_back_to_the_total(
@@ -616,6 +625,7 @@ async def test_an_invalid_amount_is_a_charge_rejection_before_any_call(monkeypat
     with pytest.raises(ProviderError) as error:
         await MercadoPagoProvider().create_pix_charge(_account(), _request(amount_cents=-1))
     assert (error.value.reason, error.value.stage) == (R.charge_rejected, "charge")
+    assert error.value.status_code is None  # Mercado Pago never answered
     assert fake.calls == []
 
 
@@ -645,10 +655,12 @@ async def test_notifications_disabled_is_ignored_and_the_key_is_the_reference(mo
     }
 
 
-async def test_a_blank_payer_name_sends_no_first_name(monkeypatch):
+async def test_the_payer_name_is_never_sent(monkeypatch):
     fake = _install(monkeypatch, FakeMercadoPagoClient())
-    await MercadoPagoProvider().create_pix_charge(_account(), _request(payer_name="  "))
-    assert fake.calls[0][1]["payer"] == {"email": "payer@example.test"}
+    await MercadoPagoProvider().create_pix_charge(_account(), _request(payer_name="Maria Silva"))
+    payer = fake.calls[0][1]["payer"]
+    assert "first_name" not in payer and payer == {"email": "payer@example.test"}
+    assert "Maria" not in json.dumps(fake.calls[0][1])
 
 
 # --------------------------------------------------------------------------
@@ -828,3 +840,20 @@ def test_hint_only_accepts_only_a_body_that_is_an_order_webhook(monkeypatch):
     payment_topic = json.dumps({"type": "payment", "data": {"id": "1"}}).encode()
     assert provider.verify_webhook(_account(), {}, payment_topic, {}) is False
     assert provider.verify_webhook(_account(), {}, b"[1]", {}) is False
+
+
+@pytest.mark.parametrize("state", ["refunded", "charged_back"])
+async def test_a_refused_cancel_on_money_that_moved_is_already_paid_never_retryable(
+    monkeypatch, state
+):
+    if state == "charged_back":
+        order = {"id": CHARGE_ID, "status": "charged_back", "status_detail": "charged_back"}
+    else:
+        order = mp_order("refunded", order_id=CHARGE_ID)
+    _install(
+        monkeypatch,
+        FakeMercadoPagoClient(errors={"cancel_order": MpError(409)}, order=order),
+    )
+    with pytest.raises(ProviderError) as error:
+        await MercadoPagoProvider().cancel_charge(_account(), CHARGE_ID)
+    assert (error.value.code, error.value.retryable) == ("charge_already_paid", False)

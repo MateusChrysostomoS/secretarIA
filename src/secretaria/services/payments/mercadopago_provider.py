@@ -8,9 +8,10 @@ Facts encoded here (owner's guide z_prompts/REFERENCIA_MERCADO_PAGO_GUIA_DOC_202
 official page https://www.mercadopago.com.br/developers/pt/docs/checkout-api-orders/payment-integration/websites/pix
 accessed 2026-11-02):
   * a Pix is `POST /v1/orders` with the CLINIC's OAuth access token; `payer.email` is the only
-    required payer field (R14). `payer.first_name` is the first word of the payer's name, and
-    `payer.identification` is sent only when a document was given (field name NAO PROVADO, G1).
-    No `description` is sent at all, so no clinical text can leave the system;
+    required payer field (R14) and the only one sent (no name: the sandbox proof uses
+    `payer.first_name` as its own test switch); `payer.identification` is sent only when a
+    document was given (field name NAO PROVADO, G1). No `description` is sent at all, so no
+    clinical text can leave the system;
   * `transactions.payments[].expiration_time` (ISO 8601 duration) accepts 30 minutes to 30 days:
     a shorter hold is sent as `PT30M` and OUR expiry job voids the order at the hold's end
     (`cancel_charge`). The order-level `expiration_time` is for manual mode only: never sent;
@@ -143,11 +144,20 @@ def _provider_error(exc: MpError, code: str, stage: str) -> ProviderError:
     )
 
 
-def _failure(code: str, stage: str, status_code: int, *, retryable: bool = False) -> ProviderError:
-    """A failure we detect ourselves (no MpError): classified from the status alone."""
+def _failure(
+    code: str,
+    stage: str,
+    status_code: int,
+    *,
+    retryable: bool = False,
+    claim_status: bool = True,
+) -> ProviderError:
+    """A failure we detect ourselves (no MpError): classified from the status alone.
+    `claim_status=False` classifies as `status_code` without reporting an HTTP status that
+    Mercado Pago never sent."""
     return ProviderError(
         code,
-        status_code=status_code or None,
+        status_code=(status_code or None) if claim_status else None,
         retryable=retryable,
         reason=classify(stage, status_code, None, None),
         stage=stage,
@@ -238,11 +248,6 @@ def _notification_url(account: PaymentAccount) -> str | None:
     return f"{base}/webhooks/mercadopago/{account.webhook_slug}" if base else None
 
 
-def _first_name(payer_name: str | None) -> str | None:
-    words = (payer_name or "").split()
-    return words[0][:64] if words else None
-
-
 class MercadoPagoProvider:
     name = "mercadopago"
 
@@ -264,7 +269,15 @@ class MercadoPagoProvider:
             if exc.status_code != 401:
                 raise _provider_error(exc, failure_code, stage) from exc
             first_401 = exc
-        fresh = await _refresh(account.tenant_id, token)
+        try:
+            fresh = await _refresh(account.tenant_id, token)
+        except ProviderError as exc:
+            # the refresher (mp_tokens) speaks codes only: give the failure the closed reason
+            # and this call's stage, or the booking cannot tell "go on without the deposit"
+            if exc.reason is None:
+                exc.reason = classify(stage, 0, exc.code_hint, None)
+                exc.stage = stage
+            raise
         if not fresh:
             raise _provider_error(first_401, failure_code, stage)
         try:
@@ -278,13 +291,10 @@ class MercadoPagoProvider:
         if not request.payer_email:
             raise ProviderError("payer_email_required", stage="config")
         if request.amount_cents <= 0:
-            raise _failure("invalid_amount", "charge", 400)
+            raise _failure("invalid_amount", "charge", 400, claim_status=False)
         minutes = _expiration_minutes(request.expires_at)
         amount = _money(request.amount_cents)
         payer: dict = {"email": request.payer_email}
-        first_name = _first_name(request.payer_name)
-        if first_name:
-            payer["first_name"] = first_name
         if request.payer_document:
             # field name NAO PROVADO for the Orders API (proof G1); sent only when given
             payer["identification"] = {"type": "CPF", "number": request.payer_document}
@@ -390,13 +400,16 @@ class MercadoPagoProvider:
             )
         ]
 
-    async def get_charge(self, account: PaymentAccount, provider_charge_id: str) -> ChargeState:
-        order = await self._call(
+    async def _fetch_order(self, account: PaymentAccount, provider_charge_id: str) -> dict:
+        return await self._call(
             account,
             lambda client: client.get_order(provider_charge_id),
             "get_charge_failed",
             "get",
         )
+
+    async def get_charge(self, account: PaymentAccount, provider_charge_id: str) -> ChargeState:
+        order = await self._fetch_order(account, provider_charge_id)
         status = _status(order)
         return ChargeState(
             status=status,
@@ -427,13 +440,16 @@ class MercadoPagoProvider:
         # money is real), a state that cannot be cancelled, or an endpoint that does not exist
         # (proof G7). Ask what the order is; never guess.
         try:
-            state = await self.get_charge(account, provider_charge_id)
+            order = await self._fetch_order(account, provider_charge_id)
         except ProviderError as lookup:
             if lookup.status_code == 404:
                 return  # the order does not exist at all: nothing to void
             raise
-        if state.status is PaymentStatus.EXPIRED:
+        status = _status(order)
+        if status is PaymentStatus.EXPIRED:
             return
-        if state.status is PaymentStatus.PAID:
+        # paid, refunded or charged back: money moved, retrying the cancel can never succeed
+        moved = status in (PaymentStatus.PAID, PaymentStatus.REFUNDED)
+        if moved or str(order.get("status") or "") == "charged_back":
             raise _failure("charge_already_paid", "cancel", 409)
         raise _failure("cancel_failed", "cancel", refused_with, retryable=True)

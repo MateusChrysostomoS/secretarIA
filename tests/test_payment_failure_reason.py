@@ -232,13 +232,16 @@ def test_the_asaas_copy_is_byte_identical_to_the_snapshot() -> None:
 def test_the_mercadopago_copy_names_mercado_pago_and_never_asaas() -> None:
     from secretaria.services.payments import failure_reason as fr
 
+    overridden = {R.api_key_invalid, R.permission_denied}
     for reason in FailureReason:
         user = fr.user_text(reason, provider="mercadopago")
         action = fr.action_text(reason, provider="mercadopago")
         assert "Asaas" not in user and "Asaas" not in action
+        assert fr.text_for(reason.value, provider="mercadopago") == user
+        if reason in overridden:
+            continue
         assert user == _ASAAS_USER_TEXT[reason.value].replace("Asaas", "Mercado Pago")
         assert action == _ASAAS_ACTION_TEXT[reason.value].replace("Asaas", "Mercado Pago")
-        assert fr.text_for(reason.value, provider="mercadopago") == user
     assert fr.user_text(R.no_account, provider="mercadopago") == (
         "A clínica ainda não conectou uma conta do Mercado Pago."
     )
@@ -251,16 +254,15 @@ def test_the_mercadopago_links_point_to_its_own_panel() -> None:
     from secretaria.services.payments import failure_reason as fr
 
     assert fr.ActionLink.mercadopago_panel.value == "mercadopago_panel"
-    for reason in FailureReason:
+    for reason in set(FailureReason) - {R.api_key_invalid, R.permission_denied}:
         expected = tuple(
             "mercadopago_panel" if link == "asaas_panel" else link
             for link in _ASAAS_ACTION_LINKS[reason.value]
         )
         got = tuple(link.value for link in fr.action_links(reason, provider="mercadopago"))
         assert got == expected
-    assert fr.action_links(R.api_key_invalid, provider="mercadopago") == (
+    assert fr.action_links(R.charge_rejected, provider="mercadopago") == (
         fr.ActionLink.mercadopago_panel,
-        fr.ActionLink.portal_deposit,
     )
 
 
@@ -268,3 +270,23 @@ def test_an_unknown_provider_reads_as_the_asaas_copy_never_raises() -> None:
     from secretaria.services.payments import failure_reason as fr
 
     assert fr.user_text(R.charge_rejected, provider="other") == _ASAAS_USER_TEXT["charge_rejected"]
+
+
+def test_the_mercadopago_oauth_reasons_say_reconnect_never_paste_a_key() -> None:
+    """The Mercado Pago connection is OAuth only: there is no key to generate or paste."""
+    from secretaria.services.payments import failure_reason as fr
+
+    reconnect = "Reconecte a conta do Mercado Pago na configuração do sinal no Portal"
+    assert fr.user_text(R.api_key_invalid, provider="mercadopago") == (
+        "A conexão com o Mercado Pago não é mais válida."
+    )
+    assert fr.user_text(R.permission_denied, provider="mercadopago") == (
+        "A conta do Mercado Pago não tem permissão para criar cobranças."
+    )
+    for reason in (R.api_key_invalid, R.permission_denied):
+        assert fr.action_text(reason, provider="mercadopago") == reconnect
+        assert fr.action_links(reason, provider="mercadopago") == (fr.ActionLink.portal_deposit,)
+        assert "chave" not in fr.user_text(reason, provider="mercadopago").lower()
+        # the Asaas copy of the same reasons is untouched
+        assert fr.user_text(reason) == _ASAAS_USER_TEXT[reason.value]
+        assert fr.action_text(reason) == _ASAAS_ACTION_TEXT[reason.value]
