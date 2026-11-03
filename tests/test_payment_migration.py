@@ -67,6 +67,8 @@ ADDED_BY_LATER_REVISIONS = {
     ("clinic_payment_accounts", "onboarding_checked_at"),
     ("clinic_payment_accounts", "credentials_changed_at"),
     ("clinic_payment_accounts", "setup_checklist"),
+    # The Mercado Pago environment comes from `c4e8a1d6b3f9` (TASK-074).
+    ("clinic_payment_accounts", "oauth_environment"),
 }
 
 
