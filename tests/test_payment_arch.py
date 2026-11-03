@@ -12,7 +12,11 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parent.parent / "src" / "secretaria"
 PAYMENT_SOURCES = sorted(
     [*(ROOT / "services" / "payments").glob("*.py"), ROOT / "workers" / "payments_tasks.py"]
-    + [ROOT / "api" / "webhook_payments.py", ROOT / "api" / "webhook_asaas.py"]
+    + [
+        ROOT / "api" / "webhook_payments.py",
+        ROOT / "api" / "webhook_asaas.py",
+        ROOT / "api" / "webhook_mercadopago_app.py",
+    ]
 )
 
 # Identifiers that would return money. `refund_due`, `mark_refund_seen`, `REFUNDED`,

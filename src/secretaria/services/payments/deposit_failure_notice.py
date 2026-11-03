@@ -290,18 +290,25 @@ async def _within_cap(redis, key: str) -> bool:
 
 _LINK_LABELS = {
     ActionLink.asaas_panel: "Abrir o painel do Asaas",
+    ActionLink.mercadopago_panel: "Abrir o painel do Mercado Pago",
     ActionLink.portal_deposit: "Abrir a configuração do sinal no Portal",
 }
 
 
-def _email_links(reason: FailureReason) -> list[tuple[str, str]]:
-    """(label, url) of each place this reason is fixed; a link without a URL is left out."""
+def _email_links(reason: FailureReason, provider: str = "asaas") -> list[tuple[str, str]]:
+    """(label, url) of each place this reason is fixed; a link without a URL is left out. The
+    panel link is the deposit's own provider's (ruling R2, TASK-074)."""
     settings = get_settings()
     urls = {
         ActionLink.asaas_panel: getattr(settings, "ASAAS_PANEL_URL", ""),
+        ActionLink.mercadopago_panel: getattr(settings, "MERCADOPAGO_PANEL_URL", ""),
         ActionLink.portal_deposit: getattr(settings, "PORTAL_DEPOSIT_SETTINGS_URL", ""),
     }
-    return [(_LINK_LABELS[link], urls[link]) for link in action_links(reason) if urls[link]]
+    return [
+        (_LINK_LABELS[link], urls[link])
+        for link in action_links(reason, provider=provider)
+        if urls[link]
+    ]
 
 
 async def _notify(
@@ -355,9 +362,9 @@ async def _notify(
                 patient_name=patient_name,
                 service=service,
                 when_local=when_local,
-                reason_text=user_text(reason),
-                action_text=action_text(reason),
-                links=_email_links(reason),
+                reason_text=user_text(reason, provider=provider),
+                action_text=action_text(reason, provider=provider),
+                links=_email_links(reason, provider=provider),
             )
         except Exception as exc:  # noqa: BLE001 - e-mail is best effort
             delivered = False

@@ -333,3 +333,58 @@ def test_counter_key_is_salted_with_the_tenant():
     assert key_a.split(":")[2] != key_b.split(":")[2]  # same address, different clinic
     assert key_a == _counter_key(a, "someone@example.com", "20261028")  # normalized
     assert "@" not in key_a and "example" not in key_a
+
+
+# ---- ruling R2 (TASK-074): a Mercado Pago clinic's notice names Mercado Pago, never Asaas ----
+
+MP_PANEL = ("Abrir o painel do Mercado Pago", "https://www.mercadopago.com.br/")
+
+
+def test_mercado_pago_links_point_to_the_mercado_pago_panel(monkeypatch):
+    _link_settings(monkeypatch)
+    portal = (
+        "Abrir a configuração do sinal no Portal",
+        "https://portal.example.com/contexto/#pix",
+    )
+    # OAuth only: an invalid connection is fixed by reconnecting in the Portal (Task 6 override)
+    links = notice._email_links(FailureReason.api_key_invalid, provider="mercadopago")
+    assert links == [portal]
+    assert notice._email_links(FailureReason.charge_rejected, provider="mercadopago") == [MP_PANEL]
+    assert notice._email_links(FailureReason.pix_key_missing, provider="mercadopago") == [MP_PANEL]
+    assert notice._email_links(FailureReason.value_too_low, provider="mercadopago") == [portal]
+    for reason in FailureReason:
+        for label, url in notice._email_links(reason, provider="mercadopago"):
+            assert "Asaas" not in label and "asaas" not in url
+
+
+async def test_a_mercado_pago_notice_carries_the_mercado_pago_wording_and_panel(env, monkeypatch):
+    async with env.maker() as session:
+        await accounts.get_or_create_account_row(
+            session, tenant_id=env.tenant_id, provider="mercadopago"
+        )
+        await session.commit()
+    captured: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        email_module, "_send_sync", lambda to, subject, body: captured.append((to, subject, body))
+    )
+    monkeypatch.setattr(
+        email_module, "get_settings", lambda: SimpleNamespace(SMTP_HOST="smtp.example.com")
+    )
+    monkeypatch.setattr(email_module, "send_deposit_unavailable_alert", _REAL_SEND)
+    _link_settings(monkeypatch)
+
+    result = await _notify(env, reason=FailureReason.pix_key_missing, provider="mercadopago")
+
+    assert result.outcome == "sent"
+    [(_to, _subject, body)] = captured
+    reason = FailureReason.pix_key_missing
+    assert user_text(reason, provider="mercadopago").rstrip(".") in body
+    assert action_text(reason, provider="mercadopago").rstrip(".") in body
+    assert "Mercado Pago" in body
+    assert "Abrir o painel do Mercado Pago: https://www.mercadopago.com.br/" in body
+    assert "Asaas" not in body and "asaas.com" not in body
+    async with env.maker() as session:
+        row = await accounts.get_account_row(
+            session, tenant_id=env.tenant_id, provider="mercadopago"
+        )
+    assert row.last_charge_failure_reason == "pix_key_missing"
