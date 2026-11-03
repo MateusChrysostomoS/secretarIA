@@ -25,6 +25,7 @@ def _settings(**overrides):
         "MERCADOPAGO_SIGNATURE_MODE": "app_secret",
         "MERCADOPAGO_WEBHOOK_TS_TOLERANCE_SECONDS": 300,
         "MERCADOPAGO_ENVIRONMENT": "test",
+        "MERCADOPAGO_WEBHOOK_SECRET": "webhook-secret",
     }
     base.update(overrides)
     return SimpleNamespace(**base)
@@ -57,6 +58,16 @@ def test_connect_is_disabled_and_fails_closed_by_default(monkeypatch):
 )
 def test_enabled_but_incomplete_configuration_is_not_configured(missing):
     assert mp_gate.connect_blocker(_settings(**{missing: ""})) == "mercadopago_not_configured"
+
+
+def test_app_secret_mode_without_the_webhook_secret_is_not_configured():
+    no_secret = _settings(MERCADOPAGO_WEBHOOK_SECRET="")
+    assert mp_gate.connect_blocker(no_secret) == "mercadopago_not_configured"
+    # an unknown mode falls back to app_secret, so it is blocked too
+    unknown = _settings(MERCADOPAGO_WEBHOOK_SECRET="", MERCADOPAGO_SIGNATURE_MODE="off")
+    assert mp_gate.connect_blocker(unknown) == "mercadopago_not_configured"
+    hint_only = _settings(MERCADOPAGO_WEBHOOK_SECRET="", MERCADOPAGO_SIGNATURE_MODE="hint_only")
+    assert mp_gate.connect_blocker(hint_only) is None
 
 
 def test_enabled_and_configured_has_no_blocker():

@@ -212,6 +212,7 @@ async def hub(monkeypatch):
         "MERCADOPAGO_OAUTH_REDIRECT_URI": "https://api.example.test/oauth/mercadopago/callback",
         "MERCADOPAGO_POST_OAUTH_REDIRECT": "https://front.example.test/contexto/",
         "OAUTH_STATE_SECRET": "state-secret-for-tests",
+        "MERCADOPAGO_WEBHOOK_SECRET": "platform-webhook-secret-0123",
     }
     for name, value in env.items():
         monkeypatch.setenv(name, value)

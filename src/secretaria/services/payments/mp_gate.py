@@ -69,4 +69,10 @@ def connect_blocker(settings: Any) -> str | None:
         and settings.MERCADOPAGO_OAUTH_REDIRECT_URI
         and settings.OAUTH_STATE_SECRET
     )
-    return None if configured else "mercadopago_not_configured"
+    if not configured:
+        return "mercadopago_not_configured"
+    # app_secret mode refuses every unsigned webhook: with no application secret no payment
+    # could ever be confirmed, so no clinic may connect
+    if signature_mode(settings) == "app_secret" and not settings.MERCADOPAGO_WEBHOOK_SECRET:
+        return "mercadopago_not_configured"
+    return None

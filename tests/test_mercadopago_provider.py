@@ -504,10 +504,11 @@ def test_the_replay_tolerance_comes_from_the_settings(monkeypatch):
     monkeypatch.setattr(
         "secretaria.services.payments.mp_signature.time.time", lambda: now_ms / 1000
     )
-    assert provider.verify_webhook(_account(), headers, b"{}", {"data.id": "pay_1"}) is False
+    body = json.dumps({"type": "order", "data": {"id": "PAY_1"}}).encode()
+    assert provider.verify_webhook(_account(), headers, body, {"data.id": "pay_1"}) is False
     monkeypatch.setenv("MERCADOPAGO_WEBHOOK_TS_TOLERANCE_SECONDS", "900")
     get_settings.cache_clear()
-    assert provider.verify_webhook(_account(), headers, b"{}", {"data.id": "pay_1"}) is True
+    assert provider.verify_webhook(_account(), headers, body, {"data.id": "pay_1"}) is True
 
 
 def test_the_provider_and_client_expose_no_refund_surface():
@@ -668,7 +669,9 @@ async def test_the_payer_name_is_never_sent(monkeypatch):
 # --------------------------------------------------------------------------
 
 
-async def test_without_a_refresher_module_a_401_is_mp_unauthorized(monkeypatch):
+async def test_a_broken_refresher_module_is_a_loud_error_never_a_dead_token(monkeypatch):
+    """F9: a failing lazy import of `mp_tokens` propagates; it is never read as "no
+    refresher" (which would silently turn every 401 into a dead token)."""
     _two_tokens(monkeypatch, old_errors={"get_order": MpError(401)})
     monkeypatch.setattr(mp_provider, "_token_refresher", None)
     # order-independent: once imported, `mp_tokens` stays reachable as an attribute of the
@@ -677,6 +680,17 @@ async def test_without_a_refresher_module_a_401_is_mp_unauthorized(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "secretaria.services.payments.mp_tokens", None)
     monkeypatch.delattr(payments_package, "mp_tokens", raising=False)
+    with pytest.raises(ImportError):
+        await MercadoPagoProvider().get_charge(_account(), CHARGE_ID)
+
+
+async def test_a_refresher_that_returns_nothing_makes_a_401_mp_unauthorized(monkeypatch):
+    _two_tokens(monkeypatch, old_errors={"get_order": MpError(401)})
+
+    async def gives_nothing(tenant_id, stale):
+        return None
+
+    monkeypatch.setattr(mp_provider, "_token_refresher", gives_nothing)
     with pytest.raises(ProviderError) as error:
         await MercadoPagoProvider().get_charge(_account(), CHARGE_ID)
     assert (error.value.code, error.value.reason) == ("mp_unauthorized", R.api_key_invalid)
@@ -857,3 +871,83 @@ async def test_a_refused_cancel_on_money_that_moved_is_already_paid_never_retrya
     with pytest.raises(ProviderError) as error:
         await MercadoPagoProvider().cancel_charge(_account(), CHARGE_ID)
     assert (error.value.code, error.value.retryable) == ("charge_already_paid", False)
+
+
+# --------------------------------------------------------------------------
+# final review F1: the signed query `data.id` is bound to the body `data.id`
+# --------------------------------------------------------------------------
+
+
+def test_a_signed_request_without_the_query_data_id_is_refused():
+    headers, body, _ = order_webhook("paid", order_id="ORD1")
+    assert MercadoPagoProvider().verify_webhook(_account(), headers, body, {}) is False
+    assert MercadoPagoProvider().verify_webhook(_account(), headers, body, None) is False
+
+
+def test_a_signed_query_id_that_differs_from_the_body_id_is_refused():
+    # a valid signature for ORD1 replayed with the body of another order
+    headers, _, query = order_webhook("paid", order_id="ORD1")
+    _, other_body, _ = order_webhook("paid", order_id="ORD2")
+    assert MercadoPagoProvider().verify_webhook(_account(), headers, other_body, query) is False
+
+
+def test_the_query_and_body_ids_match_case_insensitively():
+    headers, body, query = order_webhook("paid", order_id="ORDabc")
+    assert query == {"data.id": "ordabc"}
+    assert MercadoPagoProvider().verify_webhook(_account(), headers, body, query) is True
+    assert MercadoPagoProvider().verify_webhook(_account(), headers, b"not json", query) is False
+
+
+# --------------------------------------------------------------------------
+# final review F10: a 2xx cancel that is neither "gone" nor "paid" is confirmed
+# --------------------------------------------------------------------------
+
+
+def _cancel_answers(status, detail, order):
+    class Answers(FakeMercadoPagoClient):
+        async def cancel_order(self, order_id):
+            self.calls.append(("cancel_order", order_id))
+            return {"id": order_id, "status": status, "status_detail": detail}
+
+    return Answers(order=order)
+
+
+@pytest.mark.parametrize(
+    ("order_state", "outcome"),
+    [
+        ("canceled", None),
+        ("expired", None),
+        ("paid", "charge_already_paid"),
+        ("refunded", "charge_already_paid"),
+        ("open", "cancel_failed"),
+    ],
+)
+async def test_an_ambiguous_2xx_cancel_is_confirmed_with_get_charge(
+    monkeypatch, order_state, outcome
+):
+    fake = _install(
+        monkeypatch,
+        _cancel_answers("processing", "in_process", mp_order(order_state, order_id=CHARGE_ID)),
+    )
+    if outcome is None:
+        assert await MercadoPagoProvider().cancel_charge(_account(), CHARGE_ID) is None
+    else:
+        with pytest.raises(ProviderError) as error:
+            await MercadoPagoProvider().cancel_charge(_account(), CHARGE_ID)
+        assert error.value.code == outcome
+        assert error.value.retryable is (outcome == "cancel_failed")
+    assert fake.called("get_order") == 1
+
+
+async def test_a_2xx_cancel_that_says_refunded_is_never_success(monkeypatch):
+    fake = _install(monkeypatch, _cancel_answers("refunded", "refunded", mp_order("refunded")))
+    with pytest.raises(ProviderError) as error:
+        await MercadoPagoProvider().cancel_charge(_account(), CHARGE_ID)
+    assert error.value.code == "charge_already_paid"
+    assert fake.called("get_order") == 0
+
+
+async def test_a_2xx_cancel_that_says_canceled_needs_no_lookup(monkeypatch):
+    fake = _install(monkeypatch, FakeMercadoPagoClient())
+    assert await MercadoPagoProvider().cancel_charge(_account(), CHARGE_ID) is None
+    assert fake.called("get_order") == 0

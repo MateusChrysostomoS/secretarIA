@@ -35,6 +35,7 @@ ENV = {
     "MERCADOPAGO_OAUTH_REDIRECT_URI": "https://api.example.test/oauth/mercadopago/callback",
     "MERCADOPAGO_POST_OAUTH_REDIRECT": FRONT,
     "OAUTH_STATE_SECRET": "state-secret-for-tests",
+    "MERCADOPAGO_WEBHOOK_SECRET": "platform-webhook-secret-0123",
 }
 
 

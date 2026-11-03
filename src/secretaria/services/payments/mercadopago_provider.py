@@ -111,20 +111,18 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _default_refresher() -> TokenRefresher | None:
-    """`mp_tokens.refresh_in_new_session`, imported at call time (mp_tokens imports this module,
-    and may not exist yet): a missing module means "no refresher"."""
-    try:
-        from secretaria.services.payments import mp_tokens
-    except ImportError:
-        return None
-    return getattr(mp_tokens, "refresh_in_new_session", None)
+def _default_refresher() -> TokenRefresher:
+    """`mp_tokens.refresh_in_new_session`, imported at call time only because mp_tokens imports
+    this module. A failing import is a real defect and propagates: it is never read as "no
+    refresher" (every 401 would then silently look like a dead token)."""
+    from secretaria.services.payments import mp_tokens
+
+    return mp_tokens.refresh_in_new_session
 
 
 async def _refresh(tenant_id: UUID, stale_access_token: str) -> str | None:
+    """The renewed access token, or None when the refresher has none to give."""
     refresher = _token_refresher or _default_refresher()
-    if refresher is None:
-        return None
     return await refresher(tenant_id, stale_access_token)
 
 
@@ -238,6 +236,19 @@ def _paid_cents(order: Mapping, status: PaymentStatus) -> int | None:
     if status is PaymentStatus.PAID:
         return _cents(order.get("total_amount"))  # a Pix is all-or-nothing
     return None
+
+
+def _body_data_id(raw_body: bytes) -> str | None:
+    """`data.id` of the notification body, or None when the body has none."""
+    try:
+        payload = json.loads(raw_body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    value = data.get("id") if isinstance(data, dict) else None
+    if value is None or isinstance(value, (bool, dict, list)):
+        return None
+    return str(value)
 
 
 def _notification_url(account: PaymentAccount) -> str | None:
@@ -354,6 +365,12 @@ class MercadoPagoProvider:
                 return bool(self.parse_webhook(raw_body, headers))
             except ValueError:
                 return False
+        # The signature covers the QUERY `data.id`, not the body: bind the two, or a signed
+        # request could carry the body of another order. Absent or different -> refused.
+        query_id = (query or {}).get("data.id")
+        body_id = _body_data_id(raw_body)
+        if not query_id or body_id is None or str(query_id).lower() != body_id.lower():
+            return False
         # empty secrets are skipped by verify_signature: no secret at all fails closed
         return verify_signature(
             secrets=[account.webhook_secret or "", settings.MERCADOPAGO_WEBHOOK_SECRET or ""],
@@ -419,7 +436,6 @@ class MercadoPagoProvider:
         )
 
     async def cancel_charge(self, account: PaymentAccount, provider_charge_id: str) -> None:
-        refused_with = 0
         try:
             answer = await self._call(
                 account,
@@ -430,15 +446,24 @@ class MercadoPagoProvider:
         except ProviderError as exc:
             if exc.status_code not in (404, 409):
                 raise
-            refused_with = exc.status_code
-        else:
-            # a 2xx that still says "paid" is never a void: the money is real
-            if isinstance(answer, dict) and _status(answer) is PaymentStatus.PAID:
-                raise _failure("charge_already_paid", "cancel", 409)
+            # 404 or 409 is ambiguous: already cancelled (success), ALREADY PAID (never
+            # success: the money is real), a state that cannot be cancelled, or an endpoint
+            # that does not exist (proof G7). Ask what the order is; never guess.
+            await self._confirm_void(account, provider_charge_id, exc.status_code)
             return
-        # 404 or 409 is ambiguous: already cancelled (success), ALREADY PAID (never success: the
-        # money is real), a state that cannot be cancelled, or an endpoint that does not exist
-        # (proof G7). Ask what the order is; never guess.
+        status = _status(answer) if isinstance(answer, dict) else None
+        if status is PaymentStatus.EXPIRED:
+            return
+        # a 2xx that still says "paid" (or "returned") is never a void: the money is real
+        if status in (PaymentStatus.PAID, PaymentStatus.REFUNDED):
+            raise _failure("charge_already_paid", "cancel", 409)
+        # a 2xx that says neither "gone" nor "paid": only the order itself can tell
+        await self._confirm_void(account, provider_charge_id, 0)
+
+    async def _confirm_void(
+        self, account: PaymentAccount, provider_charge_id: str, refused_with: int
+    ) -> None:
+        """Return (success) only when the order is shown gone; raise otherwise."""
         try:
             order = await self._fetch_order(account, provider_charge_id)
         except ProviderError as lookup:
@@ -452,4 +477,7 @@ class MercadoPagoProvider:
         moved = status in (PaymentStatus.PAID, PaymentStatus.REFUNDED)
         if moved or str(order.get("status") or "") == "charged_back":
             raise _failure("charge_already_paid", "cancel", 409)
-        raise _failure("cancel_failed", "cancel", refused_with, retryable=True)
+        if refused_with:
+            raise _failure("cancel_failed", "cancel", refused_with, retryable=True)
+        # a 2xx cancel left the order open: no HTTP failure to report, still retryable
+        raise _failure("cancel_failed", "cancel", 409, retryable=True, claim_status=False)
