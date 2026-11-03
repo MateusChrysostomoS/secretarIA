@@ -10,6 +10,10 @@ lists the Mercado Pago row. The flow is two-step so the state can be bound to th
 tenant (see `services/payments/mp_oauth.py` for the fixation attack this prevents): the public
 callback never touches the code; the front finishes with `complete`.
 
+`connect` and `complete` answer 409 `{"detail": {"code": "open_charges"}}` when a reconnect
+would strand open Mercado Pago charges (see `mp_oauth`): the same code and status as the
+disconnect refusal.
+
 Rules: the `complete` body is parsed BY HAND (a Pydantic validation error would echo the
 authorization code); every malformation is a fixed 422 `invalid_body`; responses are whitelists;
 attempts are rate-limited per tenant (10 per 10 minutes, fail-closed without Redis).
@@ -110,7 +114,9 @@ async def connect_mercadopago(
     try:
         url = await mp_oauth.start_connect(session, tenant_id=tenant.id)
     except mp_oauth.ConnectBlocked as exc:
-        return JSONResponse(_detail(exc.code), status_code=503)
+        # open charges are the clinic's state, not the platform's: 409 like the disconnect
+        status_code = 409 if exc.code == "open_charges" else 503
+        return JSONResponse(_detail(exc.code), status_code=status_code)
     await session.commit()
     return JSONResponse({"authorization_url": url})
 
@@ -166,7 +172,8 @@ async def complete_mercadopago(
     result = await mp_oauth.complete_connect(session, tenant_id=tenant.id, code=code, token=token)
     del code, token, body  # never needed again; never logged
     if result.outcome != "connected":
-        return JSONResponse(_detail(result.code or "invalid_state"), status_code=422)
+        status_code = 409 if result.code == "open_charges" else 422
+        return JSONResponse(_detail(result.code or "invalid_state"), status_code=status_code)
     out = MercadoPagoConnectionOut(
         status=result.status or "connected",
         incomplete_reason=result.incomplete_reason,

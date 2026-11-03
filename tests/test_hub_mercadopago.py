@@ -548,3 +548,49 @@ def test_the_three_connection_routes_declare_require_clinic_manager_and_the_call
     for method, path, _ in CONNECTION_ROUTES:
         assert guarded[(method, path)] is True, f"{method} {path} is not role-guarded"
     assert guarded[("GET", CALLBACK)] is False  # public navigation from Mercado Pago
+
+
+# --- final review F3: the new 409 open_charges on connect and complete -----------------------
+
+
+async def _add_open_charge(world, charge_id="ORDOPEN"):
+    async with world.maker() as session:
+        session.add(
+            PixDeposit(
+                tenant_id=world.a,
+                amount_cents=6000,
+                percent_applied=30,
+                provider="mercadopago",
+                provider_charge_id=charge_id,
+                external_reference=f"ref-{charge_id}",
+                status=PixDepositStatus.AWAITING,
+                deposit_timing="before",
+            )
+        )
+        await session.commit()
+
+
+async def test_connect_is_409_open_charges_for_a_connected_clinic_with_open_charges(
+    client, world
+):
+    await _complete(client, {"code": CODE, "state": await _connect(client)})
+    await _add_open_charge(world)
+    response = await client.post(f"{BASE}/connect")
+    assert (response.status_code, response.json()) == (409, {"detail": {"code": "open_charges"}})
+
+
+async def test_complete_is_409_open_charges_when_another_seller_would_replace_the_token(
+    client, world
+):
+    from secretaria.services.payments import accounts
+
+    await _complete(client, {"code": CODE, "state": await _connect(client)})
+    async with world.maker() as session:
+        row = await accounts.get_account_row(session, tenant_id=world.a, provider="mercadopago")
+        row.status = "reauth_required"
+        await session.commit()
+    token = await _connect(client)
+    await _add_open_charge(world)
+    world.oauth.exchange = {**world.oauth.exchange, "user_id": 987654321}
+    response = await _complete(client, {"code": CODE, "state": token})
+    assert (response.status_code, response.json()) == (409, {"detail": {"code": "open_charges"}})

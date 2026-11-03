@@ -20,6 +20,11 @@ steps, and the rules that make it safe:
   never exchange the same code twice.
 * R1: the platform environment (`mp_gate.environment`) is stored on the row at completion and
   `test_token=true` is sent on the exchange when it is `test`. Never inferred from a token prefix.
+* a reconnect never strands money: while Mercado Pago charges of the clinic are still open (the
+  disconnect predicate), a `connected` clinic cannot start a new flow (`open_charges`; a
+  `reauth_required` one may: its token is dead anyway), and a completion that would replace the
+  stored seller by ANOTHER Mercado Pago account is refused with `open_charges`, keeping the old
+  pair (the open charges belong to the old seller and only its token can read or void them).
 * the authorization code, the verifier and the tokens are never logged nor put in an exception
   or a result; the pair is encrypted before it touches the database
   (`tenant_config.set_payment_account_secrets`).
@@ -75,7 +80,8 @@ DEFAULT_ACCESS_LIFETIME = timedelta(days=180)
 
 
 class ConnectBlocked(Exception):
-    """The connection cannot start (switched off or not configured); `code` says why."""
+    """The connection cannot start (switched off, not configured, or `open_charges`); `code`
+    says why."""
 
     def __init__(self, code: str) -> None:
         self.code = code
@@ -85,7 +91,7 @@ class ConnectBlocked(Exception):
 @dataclass(frozen=True)
 class CompleteResult:
     outcome: str  # "connected" | "refused"
-    code: str | None = None  # invalid_state | exchange_failed | no_refresh_token
+    code: str | None = None  # invalid_state | exchange_failed | no_refresh_token | open_charges
     status: str | None = None
     incomplete_reason: str | None = None
     capabilities: dict[str, bool] = field(default_factory=dict)
@@ -134,6 +140,16 @@ async def start_connect(session: AsyncSession, *, tenant_id: UUID) -> str:
     blocker = mp_gate.connect_blocker(settings)
     if blocker:
         raise ConnectBlocked(blocker)
+    existing = await accounts.get_account_row(
+        session, tenant_id=tenant_id, provider=PROVIDER_MERCADOPAGO
+    )
+    if (
+        existing is not None
+        and existing.status == ACCOUNT_CONNECTED
+        and await has_open_charges(session, tenant_id=tenant_id)
+    ):
+        # a new flow could bind another seller and drop the token the open charges need
+        raise ConnectBlocked("open_charges")
     row = await accounts.get_or_create_account_row(
         session, tenant_id=tenant_id, provider=PROVIDER_MERCADOPAGO
     )
@@ -240,9 +256,19 @@ async def complete_connect(
         return _refused("no_refresh_token")
 
     await session.refresh(row)
-    cfg.set_payment_account_secrets(row, access_token=access, refresh_token=refresh)
     user_id = tokens.get("user_id")
-    row.external_account_id = str(user_id) if user_id not in (None, "") else None
+    seller = str(user_id) if user_id not in (None, "") else None
+    if seller != row.external_account_id and await has_open_charges(
+        session, tenant_id=tenant_id
+    ):
+        # another Mercado Pago account: the open charges belong to the stored seller and only
+        # its token can read or void them. Keep the old pair; write nothing.
+        logger.warning(
+            "mp_oauth_seller_change_refused", tenant_id=str(tenant_id), open_charges=True
+        )
+        return _refused("open_charges")
+    cfg.set_payment_account_secrets(row, access_token=access, refresh_token=refresh)
+    row.external_account_id = seller
     try:
         lifetime = timedelta(seconds=int(tokens["expires_in"]))
         lifetime = lifetime if lifetime.total_seconds() > 0 else DEFAULT_ACCESS_LIFETIME
@@ -260,19 +286,10 @@ async def complete_connect(
     return CompleteResult("connected", status=ACCOUNT_CONNECTED, capabilities={"orders": True})
 
 
-async def disconnect_mercadopago_account(session: AsyncSession, *, tenant_id: UUID) -> str:
-    """Forget the tokens: `"revoked"` | `"not_connected"` | `"open_charges"`.
-
-    Refused while a Mercado Pago charge of this clinic still needs the token (an unpaid one to
-    `get_charge`/cancel, or a paid one not yet promoted): the same predicate as
-    `settings.provider_switch_blockers`, scoped to this provider. Without the token a payment
-    could be lost unheard. There is no documented revoke endpoint: the seller may also revoke
-    the application in their own Mercado Pago account. Does not commit."""
-    row = await accounts.get_account_row(
-        session, tenant_id=tenant_id, provider=PROVIDER_MERCADOPAGO
-    )
-    if row is None or row.status == ACCOUNT_REVOKED:
-        return "not_connected"
+async def has_open_charges(session: AsyncSession, *, tenant_id: UUID) -> bool:
+    """Whether a Mercado Pago charge of this clinic still needs the token: an unpaid one (to
+    `get_charge`/cancel) or a paid one not yet promoted. The same predicate as
+    `settings.provider_switch_blockers`, scoped to this provider."""
     open_charges = await session.scalar(
         select(func.count())
         .select_from(PixDeposit)
@@ -286,7 +303,23 @@ async def disconnect_mercadopago_account(session: AsyncSession, *, tenant_id: UU
             ),
         )
     )
-    if open_charges:
+    return bool(open_charges)
+
+
+async def disconnect_mercadopago_account(session: AsyncSession, *, tenant_id: UUID) -> str:
+    """Forget the tokens: `"revoked"` | `"not_connected"` | `"open_charges"`.
+
+    Refused while a Mercado Pago charge of this clinic still needs the token (an unpaid one to
+    `get_charge`/cancel, or a paid one not yet promoted): the same predicate as
+    `settings.provider_switch_blockers`, scoped to this provider. Without the token a payment
+    could be lost unheard. There is no documented revoke endpoint: the seller may also revoke
+    the application in their own Mercado Pago account. Does not commit."""
+    row = await accounts.get_account_row(
+        session, tenant_id=tenant_id, provider=PROVIDER_MERCADOPAGO
+    )
+    if row is None or row.status == ACCOUNT_REVOKED:
+        return "not_connected"
+    if await has_open_charges(session, tenant_id=tenant_id):
         return "open_charges"
     cfg.clear_payment_account_secrets(row)
     row.status = ACCOUNT_REVOKED

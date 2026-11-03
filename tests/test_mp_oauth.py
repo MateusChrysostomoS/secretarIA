@@ -441,3 +441,95 @@ async def test_open_charges_of_another_provider_or_clinic_do_not_block_disconnec
         await session.commit()
     row = await _row(world, world.a)
     assert row.status == "revoked" and row.oauth_environment is None
+
+
+# --- final review F3: a reconnect never strands money ----------------------------------------
+
+
+async def _open_charge(world, tenant_id, charge_id="ORDOPEN"):
+    async with world.maker() as session:
+        session.add(
+            PixDeposit(
+                tenant_id=tenant_id,
+                amount_cents=6000,
+                percent_applied=30,
+                provider="mercadopago",
+                provider_charge_id=charge_id,
+                external_reference=f"ref-{charge_id}",
+                status=PixDepositStatus.AWAITING,
+                deposit_timing="before",
+            )
+        )
+        await session.commit()
+
+
+async def test_a_connected_clinic_with_open_charges_cannot_start_a_new_connection(world):
+    await _complete(world, world.a, _state(await _start(world, world.a)), FakeMercadoPagoOAuth())
+    await _open_charge(world, world.a)
+    before = await _row(world, world.a)
+    with pytest.raises(mp_oauth.ConnectBlocked) as blocked:
+        await _start(world, world.a)
+    assert blocked.value.code == "open_charges"
+    after = await _row(world, world.a)
+    assert after.oauth_pkce_verifier_encrypted is None  # no flow was started
+    assert after.access_token_encrypted == before.access_token_encrypted
+
+
+async def test_a_clinic_whose_token_died_may_reconnect_even_with_open_charges(world):
+    await _complete(world, world.a, _state(await _start(world, world.a)), FakeMercadoPagoOAuth())
+    await _open_charge(world, world.a)
+    async with world.maker() as session:
+        row = await accounts.get_account_row(session, tenant_id=world.a, provider="mercadopago")
+        row.status = "reauth_required"
+        row.incomplete_reason = "mp_reauth_required"
+        await session.commit()
+    url = await _start(world, world.a)
+    result = await _complete(world, world.a, _state(url), FakeMercadoPagoOAuth())
+    assert result.outcome == "connected"  # the same seller: the open charge keeps its token
+
+
+async def test_a_connected_clinic_without_open_charges_may_reconnect(world):
+    await _complete(world, world.a, _state(await _start(world, world.a)), FakeMercadoPagoOAuth())
+    url = await _start(world, world.a)
+    assert url.startswith("https://auth.mercadopago.com/authorization?")
+
+
+async def test_a_reconnect_to_another_seller_with_open_charges_keeps_the_old_pair(world):
+    await _complete(world, world.a, _state(await _start(world, world.a)), FakeMercadoPagoOAuth())
+    async with world.maker() as session:
+        row = await accounts.get_account_row(session, tenant_id=world.a, provider="mercadopago")
+        row.status = "reauth_required"
+        await session.commit()
+    token = _state(await _start(world, world.a))
+    await _open_charge(world, world.a)
+    before = await _row(world, world.a)
+    other_seller = FakeMercadoPagoOAuth(
+        exchange={
+            "access_token": "APP_USR-other-seller-access-0123",
+            "refresh_token": "TG-other-seller-refresh-0123",
+            "expires_in": 15552000,
+            "user_id": 987654321,
+        }
+    )
+    result = await _complete(world, world.a, token, other_seller)
+    assert (result.outcome, result.code) == ("refused", "open_charges")
+    after = await _row(world, world.a)
+    assert after.access_token_encrypted == before.access_token_encrypted
+    assert after.refresh_token_encrypted == before.refresh_token_encrypted
+    assert (after.external_account_id, after.status) == ("123456789", "reauth_required")
+
+
+async def test_a_reconnect_to_another_seller_without_open_charges_connects(world):
+    await _complete(world, world.a, _state(await _start(world, world.a)), FakeMercadoPagoOAuth())
+    token = _state(await _start(world, world.a))
+    other_seller = FakeMercadoPagoOAuth(
+        exchange={
+            "access_token": "APP_USR-other-seller-access-0123",
+            "refresh_token": "TG-other-seller-refresh-0123",
+            "expires_in": 15552000,
+            "user_id": 987654321,
+        }
+    )
+    result = await _complete(world, world.a, token, other_seller)
+    assert result.outcome == "connected"
+    assert (await _row(world, world.a)).external_account_id == "987654321"
