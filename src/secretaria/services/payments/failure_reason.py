@@ -3,6 +3,12 @@
 A failed charge is recorded as stage + reason + HTTP status, never as free text: `classify`
 only ever returns a member of `FailureReason`, and anything it does not recognise is `unknown`.
 `user_text` gives the plain-Portuguese sentence shown to the clinic (e-mail, badge).
+
+Provider names (TASK-074, ruling R2): every sentence is written ONCE, naming "Asaas". For another
+provider (`provider="mercadopago"`) the provider's display name replaces "Asaas" through
+`_PROVIDER_DISPLAY_NAMES`, and the Asaas panel link becomes that provider's panel link through
+`_PANEL_LINKS`. The default (`provider="asaas"`) and any unknown provider value return the Asaas
+copy byte for byte, so no existing caller changes behaviour.
 """
 
 from enum import StrEnum
@@ -80,9 +86,23 @@ _USER_TEXT: dict[FailureReason, str] = {
 }
 
 
-def user_text(reason: FailureReason) -> str:
+# The ONE substitution table: the copy above names "Asaas"; other providers swap the name.
+_COPY_PROVIDER_NAME = "Asaas"
+_PROVIDER_DISPLAY_NAMES: dict[str, str] = {
+    "asaas": "Asaas",
+    "mercadopago": "Mercado Pago",
+}
+
+
+def _for_provider(text: str, provider: str) -> str:
+    """The copy with the provider's display name. Unknown providers read as the Asaas copy."""
+    name = _PROVIDER_DISPLAY_NAMES.get(provider, _COPY_PROVIDER_NAME)
+    return text if name == _COPY_PROVIDER_NAME else text.replace(_COPY_PROVIDER_NAME, name)
+
+
+def user_text(reason: FailureReason, provider: str = "asaas") -> str:
     """Plain-Portuguese sentence for one reason: no names, documents, e-mails or provider text."""
-    return _USER_TEXT[reason]
+    return _for_provider(_USER_TEXT[reason], provider)
 
 
 def coerce(value: "FailureReason | str | None") -> FailureReason | None:
@@ -97,10 +117,10 @@ def coerce(value: "FailureReason | str | None") -> FailureReason | None:
         return FailureReason.unknown
 
 
-def text_for(value: "FailureReason | str | None") -> str | None:
+def text_for(value: "FailureReason | str | None", provider: str = "asaas") -> str | None:
     """`user_text` of a stored reason (unknown values read as `unknown`), None without one."""
     reason = coerce(value)
-    return user_text(reason) if reason is not None else None
+    return user_text(reason, provider) if reason is not None else None
 
 
 _ACTION_TEXT: dict[FailureReason, str] = {
@@ -135,17 +155,19 @@ _ACTION_TEXT: dict[FailureReason, str] = {
 }
 
 
-def action_text(reason: FailureReason) -> str:
+def action_text(reason: FailureReason, provider: str = "asaas") -> str:
     """One-line "what to do" for the clinic, per reason. Kept next to `user_text`: both are
     fixed plain-Portuguese copy with no names, documents, e-mails or provider text."""
-    return _ACTION_TEXT[reason]
+    return _for_provider(_ACTION_TEXT[reason], provider)
 
 
 class ActionLink(StrEnum):
-    """Where the clinic fixes a reason: the Asaas panel or the deposit settings in the Portal."""
+    """Where the clinic fixes a reason: the provider's panel or the deposit settings in the
+    Portal. `mercadopago_panel` resolves to `Settings.MERCADOPAGO_PANEL_URL`."""
 
     asaas_panel = "asaas_panel"
     portal_deposit = "portal_deposit"
+    mercadopago_panel = "mercadopago_panel"
 
 
 # Owner's decision (2026-10-29): the e-mail carries a link straight to where the "O que fazer"
@@ -169,6 +191,15 @@ _ACTION_LINKS: dict[FailureReason, tuple[ActionLink, ...]] = {
 }
 
 
-def action_links(reason: FailureReason) -> tuple[ActionLink, ...]:
+# The table above names the Asaas panel; another provider's panel takes its place.
+_PANEL_LINKS: dict[str, ActionLink] = {
+    "asaas": ActionLink.asaas_panel,
+    "mercadopago": ActionLink.mercadopago_panel,
+}
+
+
+def action_links(reason: FailureReason, provider: str = "asaas") -> tuple[ActionLink, ...]:
     """The places (in order) the e-mail links to for this reason; empty when there is none."""
-    return _ACTION_LINKS[reason]
+    panel = _PANEL_LINKS.get(provider, ActionLink.asaas_panel)
+    links = _ACTION_LINKS[reason]
+    return tuple(panel if link is ActionLink.asaas_panel else link for link in links)
