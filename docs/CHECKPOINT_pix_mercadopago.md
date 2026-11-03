@@ -371,7 +371,7 @@ nesta execução.
 (porta 5544) e `2 failed` com `.with_for_update()` removido (mutação provada); na suíte acima, sem
 `PAYMENTS_TEST_PG_URL`, `2 skipped`.
 
-**Suíte completa no HEAD final 123ab81: <o controller preenche>**
+**Suíte completa no HEAD final 123ab81: 4 failed, 8023 passed, 86 skipped, 2 xfailed em 34:40 (2026-11-03, saída em scratchpad/fullsuite-task074-final.txt). As 4 falhas são EXATAMENTE as mesmas de 64aeaf3: as 3 do baseline (`test_portal_context_opening::test_a_consult_still_in_progress_is_not_followed_up`, `test_service_change_agenda::test_a_paid_difference_that_also_moved_the_time_replans_and_tells_once`, `::test_a_clinic_initiated_paid_move_replans_but_sends_no_patient_change_notice`) + o teste dependente do relógio `test_payment_attention_hub::test_awaiting_payment_lists_only_live_payable_reservations_without_pii`, que rodado sozinho no mesmo HEAD passa (57 passed em 33 s). Nenhuma regressão.**
 
 Contagens por task (relatórios): provedor 87 testes (14 do `ProviderContract` sem mudança); `test_mp_webhook_app_route`
 23; `test_mp_tokens` 30; `test_mp_oauth` 27 casos; `test_hub_mercadopago` 48+; `test_mp_payment_pipeline` 11;
