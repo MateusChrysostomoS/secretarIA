@@ -37,7 +37,7 @@ from secretaria.models.clinic_payment_account import (
     ClinicPaymentAccount,
 )
 from secretaria.services import tenant_config as cfg
-from secretaria.services.payments import accounts, alerts, jobs
+from secretaria.services.payments import alerts, jobs
 from secretaria.services.payments.mercadopago import MercadoPagoOAuthClient, MpError
 from secretaria.services.payments.provider import ProviderError
 
@@ -76,18 +76,37 @@ def _lifetime(value: object) -> timedelta:
     return timedelta(seconds=seconds) if seconds > 0 else DEFAULT_ACCESS_LIFETIME
 
 
-async def _mark_lost_rotation(session: AsyncSession, tenant_id: UUID) -> None:
+def _locked_account(tenant_id: UUID):
+    """The clinic's Mercado Pago row, locked and RE-READ from the database: `populate_existing`
+    overwrites any copy this session already holds (sessions keep objects across commits), so
+    the re-checks under the lock never compare against a stale token."""
+    return (
+        select(ClinicPaymentAccount)
+        .where(
+            ClinicPaymentAccount.tenant_id == tenant_id,
+            ClinicPaymentAccount.provider == PROVIDER_MERCADOPAGO,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+async def _mark_lost_rotation(
+    session: AsyncSession, tenant_id: UUID, held_access_token: str | None
+) -> None:
     """The provider answered with a new pair and we could not store it: mark the account so the
-    clinic reconnects instead of the system retrying with a token that may be dead."""
+    clinic reconnects instead of the system retrying with a token that may be dead. Only when
+    the row still carries the token this call held: if another process stored a newer pair in
+    the meantime, that pair is good and must not be flagged."""
     try:
         await session.rollback()
-        row = await accounts.get_account_row(
-            session, tenant_id=tenant_id, provider=PROVIDER_MERCADOPAGO
-        )
-        if row is not None:
-            row.status = ACCOUNT_REAUTH_REQUIRED
-            row.incomplete_reason = REASON_REAUTH
-            await session.commit()
+        row = await session.scalar(_locked_account(tenant_id))
+        if row is None or cfg.payment_account_from_row(row).access_token != held_access_token:
+            await session.rollback()
+            return
+        row.status = ACCOUNT_REAUTH_REQUIRED
+        row.incomplete_reason = REASON_REAUTH
+        await session.commit()
     except Exception as exc:  # noqa: BLE001
         await session.rollback()
         logger.critical(
@@ -107,14 +126,7 @@ async def refresh_account(
 ) -> tuple[str, str | None]:
     """Renew the clinic's pair under the row lock. See the module docstring for the rules."""
     now = now or datetime.now(UTC)
-    row = await session.scalar(
-        select(ClinicPaymentAccount)
-        .where(
-            ClinicPaymentAccount.tenant_id == tenant_id,
-            ClinicPaymentAccount.provider == PROVIDER_MERCADOPAGO,
-        )
-        .with_for_update()
-    )
+    row = await session.scalar(_locked_account(tenant_id))
     if (
         row is None
         or row.status in (ACCOUNT_PENDING, ACCOUNT_REVOKED)
@@ -174,7 +186,7 @@ async def refresh_account(
     try:
         await session.commit()  # the lock is released HERE, with the new pair already durable
     except Exception as exc:
-        await _mark_lost_rotation(session, tenant_id)
+        await _mark_lost_rotation(session, tenant_id, current_access)
         logger.error(
             "mp_refresh_commit_failed", tenant_id=str(tenant_id), error_type=type(exc).__name__
         )
@@ -243,10 +255,19 @@ async def refresh_expiring_mp_accounts(session: AsyncSession, now: datetime, red
             ):
                 kind = "mp_token_expiring"
         if kind is not None:
-            tenant = await session.get(Tenant, tenant_id)
-            if tenant is not None:
-                await alerts.send_payment_alert(
-                    redis, tenant, kind, item_id=_alert_item(account_id, kind)
+            try:
+                tenant = await session.get(Tenant, tenant_id)
+                if tenant is not None:
+                    await alerts.send_payment_alert(
+                        redis, tenant, kind, item_id=_alert_item(account_id, kind)
+                    )
+            except Exception as exc:  # noqa: BLE001 - a failed alert never stops the next clinic
+                await session.rollback()
+                logger.warning(
+                    "mp_daily_alert_failed",
+                    tenant_id=str(tenant_id),
+                    kind=kind,
+                    error_type=type(exc).__name__,
                 )
 
 

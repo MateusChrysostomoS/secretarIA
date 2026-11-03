@@ -320,3 +320,79 @@ async def test_no_token_ever_reaches_a_log_line(db, monkeypatch, alerts_sent):
     assert logs  # the outcomes above are logged...
     for secret in (ACCESS, REFRESH):
         assert secret not in dumped  # ...and no token (old or new) is in any of them
+
+
+async def test_the_recheck_under_the_lock_never_trusts_a_copy_the_session_already_holds(db):
+    tenant_id = await _seed(db, days_left=100)
+    async with db() as session:
+        cached = await accounts.get_account_row(
+            session, tenant_id=tenant_id, provider="mercadopago"
+        )
+        assert cfg.payment_account_from_row(cached).access_token == ACCESS  # OLD token in memory
+        await session.commit()  # expire_on_commit=False: the stale copy stays in the session
+
+        await _refresh(db, tenant_id, FakeMercadoPagoOAuth(), stale_access_token=ACCESS)
+
+        late = FakeMercadoPagoOAuth()
+        outcome = await mp_tokens.refresh_account(
+            session, tenant_id=tenant_id, now=NOW, oauth=late, stale_access_token=ACCESS
+        )
+    assert outcome == ("fresh_already", f"{ACCESS}-n1")
+    assert late.refreshes == 0 and late.calls == []
+    assert _pair(await _row(db, tenant_id)) == (f"{ACCESS}-n1", f"{REFRESH}-n1")
+
+
+async def test_a_lost_commit_never_flags_a_pair_another_process_stored_meanwhile(
+    db, monkeypatch
+):
+    tenant_id = await _seed(db)
+    async with db() as session:
+        original = session.commit
+        attempts = {"n": 0}
+
+        async def commit_after_someone_else_rotated():
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                async with db() as other:
+                    row = await accounts.get_account_row(
+                        other, tenant_id=tenant_id, provider="mercadopago"
+                    )
+                    cfg.set_payment_account_secrets(
+                        row, access_token="newer-access", refresh_token="newer-refresh"
+                    )
+                    await other.commit()
+                raise RuntimeError("database went away")
+            return await original()
+
+        monkeypatch.setattr(session, "commit", commit_after_someone_else_rotated)
+        with pytest.raises(RuntimeError):
+            await mp_tokens.refresh_account(
+                session, tenant_id=tenant_id, now=NOW, oauth=FakeMercadoPagoOAuth()
+            )
+
+    row = await _row(db, tenant_id)
+    assert row.status == ACCOUNT_CONNECTED
+    assert _pair(row) == ("newer-access", "newer-refresh")
+
+
+async def test_a_failing_alert_never_stops_the_next_clinic(db, monkeypatch):
+    oauth = FakeMercadoPagoOAuth()
+    monkeypatch.setattr(mp_tokens, "MercadoPagoOAuthClient", lambda: oauth)
+    attempts = []
+
+    async def broken_send(redis, tenant, kind, *, item_id=None):
+        attempts.append(tenant.id)
+        raise RuntimeError("smtp exploded")
+
+    monkeypatch.setattr(mp_tokens.alerts, "send_payment_alert", broken_send)
+    first = await _seed(db, status=ACCOUNT_REAUTH_REQUIRED)
+    second = await _seed(db, status=ACCOUNT_REAUTH_REQUIRED)
+    due = await _seed(db, days_left=10)
+
+    async with db() as session:
+        await mp_tokens.refresh_expiring_mp_accounts(session, NOW, FakeRedis())
+
+    # Whatever the row order, a raising alert was followed by more work: both alerts were tried
+    # (the second after the first raised) and the due clinic was renewed.
+    assert sorted(map(str, attempts)) == sorted(map(str, (first, second)))
+    assert _pair(await _row(db, due))[0] == f"{ACCESS}-n1"
