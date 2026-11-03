@@ -230,3 +230,22 @@ class FakeMercadoPagoOAuth:
 
     def called(self, name: str) -> int:
         return sum(1 for call in self.calls if call[0] == name)
+
+
+# --- Task 9 (OAuth completion), appended per R13 -------------------------------------------
+# The real `MercadoPagoOAuthClient.exchange_code` takes `test_token` (R1: sandbox credentials
+# when the platform environment is `test`). The fake above predates it; this wrapper accepts
+# the keyword WITHOUT changing the recorded `calls` tuple shape, and records it in `test_tokens`.
+_fake_exchange_code_without_test_token = FakeMercadoPagoOAuth.exchange_code
+
+
+async def _fake_exchange_code(
+    self, code: str, *, redirect_uri: str, code_verifier: str, test_token: bool = False
+) -> dict:
+    self.__dict__.setdefault("test_tokens", []).append(test_token)
+    return await _fake_exchange_code_without_test_token(
+        self, code, redirect_uri=redirect_uri, code_verifier=code_verifier
+    )
+
+
+FakeMercadoPagoOAuth.exchange_code = _fake_exchange_code  # type: ignore[method-assign]
