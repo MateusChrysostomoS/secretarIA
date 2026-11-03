@@ -16,6 +16,9 @@ Rules it enforces (spec sections 8.2-8.6, 10, 10A):
   and CONFIRMED of the same payment (or two workers) can never both win;
 * OVERDUE/DELETED never cancel a consultation that was confirmed (only `SCHEDULED` ones), and
   never touch a paid deposit;
+* a provider whose webhook body is NOT trusted (`webhook_body_trusted = False`: Mercado Pago,
+  whose signature covers no body field) cannot expire a deposit or report a refund from the
+  body alone: `get_charge` must agree first, else `ignored_not_confirmed_at_provider`;
 * nothing here refunds. Every "paid but no consultation" situation opens ONE attention item
   (`attention.open_attention_item`) and the clinic decides.
 """
@@ -58,6 +61,7 @@ from secretaria.services import tenant_config as cfg
 from secretaria.services.appointment_status import SOURCE_SYSTEM, log_status_transition
 from secretaria.services.payments import alerts, attention, registry, service_change
 from secretaria.services.payments.provider import (
+    ChargeState,
     NormalizedPaymentEvent,
     PaymentAccount,
     PaymentProvider,
@@ -69,6 +73,59 @@ from secretaria.services.payments.webhook_payload import event_from_dict
 logger = get_logger(__name__)
 
 MAX_EVENT_ATTEMPTS = 5
+
+# A non-PAID event of an untrusted-body provider that the provider itself did not confirm.
+OUTCOME_NOT_CONFIRMED_AT_PROVIDER = "ignored_not_confirmed_at_provider"
+
+
+def _body_trusted(provider: PaymentProvider) -> bool:
+    """Whether a provider's webhook BODY may drive a non-PAID transition by itself. Optional
+    attribute, default True (Asaas: the body arrives on the clinic's own authenticated URL)."""
+    return bool(getattr(provider, "webhook_body_trusted", True))
+
+
+async def _refund_confirmed(
+    provider: PaymentProvider, account: PaymentAccount | None, charge_id: str
+) -> bool:
+    """An untrusted REFUNDED body counts only when `get_charge` shows the money returned. An
+    unknown charge (404) is not confirmed; any other failure propagates for the arq retry."""
+    if account is None:
+        return False
+    try:
+        state = await provider.get_charge(account, charge_id)
+    except ProviderError as exc:
+        if exc.status_code == 404:
+            return False
+        raise
+    return state.status is PaymentStatus.REFUNDED or state.refunds == "some"
+
+
+async def _expiry_state(
+    provider: PaymentProvider, account: PaymentAccount, charge_id: str
+) -> "ChargeState | None":
+    """`get_charge` for an EXPIRED hint. For an untrusted-body provider a 404 (the order is
+    gone at the provider) is None; a trusted one keeps today's behaviour (it propagates)."""
+    try:
+        return await provider.get_charge(account, charge_id)
+    except ProviderError as exc:
+        if _body_trusted(provider) or exc.status_code != 404:
+            raise
+        return None
+
+
+def _expiry_confirmed(state: "ChargeState | None") -> bool:
+    """None = the order is gone at the provider: as expired as it gets."""
+    return state is None or state.status is PaymentStatus.EXPIRED
+
+
+def _not_confirmed(tenant: Tenant, event: NormalizedPaymentEvent) -> "EventResult":
+    logger.warning(
+        "payment_event_not_confirmed_at_provider",
+        tenant_id=str(tenant.id),
+        provider=event.provider,
+        event_status=event.status.value,
+    )
+    return EventResult(OUTCOME_NOT_CONFIRMED_AT_PROVIDER)
 
 
 @dataclass(frozen=True)
@@ -224,15 +281,21 @@ async def apply_normalized_event(
         if deposit.status == PixDepositStatus.AWAITING:
             if account is None:
                 return EventResult("ignored_no_account")
-            state = await provider.get_charge(account, event.provider_charge_id)
-            if state.status is PaymentStatus.PAID:
+            state = await _expiry_state(provider, account, event.provider_charge_id)
+            if state is not None and state.status is PaymentStatus.PAID:
                 paid_event = replace(
                     event, status=PaymentStatus.PAID, paid_at=state.paid_at,
                     paid_amount_cents=state.paid_amount_cents,
                 )
                 return await _on_paid(session, tenant, account, provider, deposit, paid_event, now)
+            if not _body_trusted(provider) and not _expiry_confirmed(state):
+                return _not_confirmed(tenant, event)
         return await _on_expired(session, tenant, deposit, event)
     if event.status is PaymentStatus.REFUNDED:
+        if not _body_trusted(provider) and not await _refund_confirmed(
+            provider, account, event.provider_charge_id
+        ):
+            return _not_confirmed(tenant, event)
         return await _on_refunded(session, tenant, deposit, event, now)
     return EventResult("ignored_other")
 
@@ -577,8 +640,8 @@ async def _on_adjustment_event(
         if account is None:
             return EventResult("ignored_no_account")
         # Same rule as the sinal: an OVERDUE/DELETED is a hint; a paid charge is never expired.
-        state = await provider.get_charge(account, event.provider_charge_id)
-        if state.status is PaymentStatus.PAID:
+        state = await _expiry_state(provider, account, event.provider_charge_id)
+        if state is not None and state.status is PaymentStatus.PAID:
             paid_event = replace(
                 event, status=PaymentStatus.PAID, paid_at=state.paid_at,
                 paid_amount_cents=state.paid_amount_cents,
@@ -586,6 +649,8 @@ async def _on_adjustment_event(
             return await _on_adjustment_paid(
                 session, tenant, account, provider, adjustment, deposit, paid_event, now
             )
+        if not _body_trusted(provider) and not _expiry_confirmed(state):
+            return _not_confirmed(tenant, event)
         if not await service_change.move_adjustment(
             session, adjustment, from_status=adj.STATUS_AWAITING_PAYMENT,
             to_status=adj.STATUS_EXPIRED, now=now,
@@ -593,6 +658,10 @@ async def _on_adjustment_event(
             return EventResult("adjustment_expired_replay")
         return EventResult("adjustment_expired", expired_adjustment_id=adjustment.id)
     if event.status is PaymentStatus.REFUNDED:
+        if not _body_trusted(provider) and not await _refund_confirmed(
+            provider, account, event.provider_charge_id
+        ):
+            return _not_confirmed(tenant, event)
         # Only the items of THIS charge (the difference): an item of the sinal itself (e.g. a
         # cancellation refund) is another sum of money and stays as it is.
         await session.execute(

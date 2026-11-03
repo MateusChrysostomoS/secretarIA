@@ -7,7 +7,8 @@ application (the default `app` mode: the Orders API has no documented per-order
 1. authenticity is checked FIRST, before any SQL (`x-signature` with the application's secret;
    an empty secret fails closed; in `hint_only` mode the signature is not required and step 2
    is the guard);
-2. the clinic is found by the CHARGE id (`pix_deposits`, UNIQUE(provider, provider_charge_id)),
+2. the clinic is found by the CHARGE id (`pix_deposits`, UNIQUE(provider, provider_charge_id);
+   else a difference charge in `deposit_adjustments`, through its Mercado Pago deposit),
    never by anything the payer typed. An id we never created is answered 200 `ignored`: a 4xx
    would only make the provider retry, and would tell a prober which ids exist;
 3. the event must come from the environment of that clinic's account (ruling R1): body
@@ -36,7 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from secretaria.config import get_settings
 from secretaria.core.database import get_session
 from secretaria.core.logging import get_logger
-from secretaria.models import ClinicPaymentAccount, PixDeposit
+from secretaria.models import ClinicPaymentAccount, DepositAdjustment, PixDeposit
 from secretaria.models.payment_webhook_event import EVENT_RECEIVED, PaymentWebhookEvent
 from secretaria.services.payments import accounts, registry
 from secretaria.services.payments.db_utils import insert_ignore
@@ -74,6 +75,28 @@ def _environment_matches(row: ClinicPaymentAccount | None, body: dict) -> bool:
         account_is_prod=environment == "prod",
     )
     return False
+
+
+async def _tenant_of_charge(session: AsyncSession, provider_charge_id: str) -> UUID | None:
+    """The clinic that owns this charge id: a deposit, else a difference (adjustment) charge
+    of a Mercado Pago deposit of the SAME clinic."""
+    tenant_id = await session.scalar(
+        select(PixDeposit.tenant_id).where(
+            PixDeposit.provider == PROVIDER,
+            PixDeposit.provider_charge_id == provider_charge_id,
+        )
+    )
+    if tenant_id is not None:
+        return tenant_id
+    return await session.scalar(
+        select(DepositAdjustment.tenant_id)
+        .join(PixDeposit, PixDeposit.id == DepositAdjustment.deposit_id)
+        .where(
+            DepositAdjustment.provider_charge_id == provider_charge_id,
+            PixDeposit.tenant_id == DepositAdjustment.tenant_id,
+            PixDeposit.provider == PROVIDER,
+        )
+    )
 
 
 def _seller_matches(row: ClinicPaymentAccount | None, body: dict) -> bool:
@@ -119,12 +142,7 @@ async def receive_mercadopago_app_webhook(
     new_ids = []
     try:
         for event in events:
-            tenant_id = await session.scalar(
-                select(PixDeposit.tenant_id).where(
-                    PixDeposit.provider == PROVIDER,
-                    PixDeposit.provider_charge_id == event.provider_charge_id,
-                )
-            )
+            tenant_id = await _tenant_of_charge(session, event.provider_charge_id)
             if tenant_id is None:
                 continue
             row = await accounts.get_account_row(session, tenant_id=tenant_id, provider=PROVIDER)

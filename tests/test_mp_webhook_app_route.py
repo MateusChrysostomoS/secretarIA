@@ -335,3 +335,61 @@ async def test_the_environment_mismatch_log_carries_booleans_only(client, world,
     [(_, fields)] = [s for s in seen if s[0] == "mp_app_webhook_environment_mismatch"]
     assert fields and all(isinstance(value, bool) for value in fields.values())
     assert fields["live_mode_present"] is False
+
+
+# --------------------------------------------------------------------------
+# final review F4: a difference (adjustment) charge is found through its deposit
+# --------------------------------------------------------------------------
+
+
+async def _add_adjustment(maker, tenant_id, charge_id, *, deposit_provider="mercadopago"):
+    from secretaria.models import DepositAdjustment
+
+    async with maker() as session:
+        deposit = PixDeposit(
+            tenant_id=tenant_id,
+            amount_cents=6000,
+            percent_applied=30,
+            provider=deposit_provider,
+            provider_charge_id=f"DEP-{charge_id}",
+            external_reference=f"ref-{charge_id}",
+            deposit_timing="before",
+        )
+        session.add(deposit)
+        await session.flush()
+        session.add(
+            DepositAdjustment(
+                tenant_id=tenant_id,
+                deposit_id=deposit.id,
+                kind="increase",
+                status="awaiting_payment",
+                old_service="Consulta",
+                new_service="Retorno",
+                diff_cents=2000,
+                provider_charge_id=charge_id,
+            )
+        )
+        await session.commit()
+
+
+async def test_an_adjustment_charge_lands_in_the_row_of_the_clinic_that_owns_it(client, world):
+    await _add_adjustment(world.maker, world.b, "ADJB1")
+    headers, body, query = order_webhook("paid", order_id="ADJB1", reference="adj-b", user_id="x")
+    response = await _post(client, APP, headers, body, query)
+
+    assert response.status_code == 200 and response.json() == {"status": "ok"}
+    [row] = await _rows(world.maker)
+    assert (row.tenant_id, row.provider, row.provider_charge_id) == (
+        world.b,
+        "mercadopago",
+        "ADJB1",
+    )
+    assert world.pool.jobs == [("process_payment_event", (str(row.id),), {})]
+
+
+async def test_an_adjustment_of_an_asaas_deposit_is_never_matched(client, world):
+    await _add_adjustment(world.maker, world.b, "ADJB2", deposit_provider="asaas")
+    headers, body, query = order_webhook("paid", order_id="ADJB2", user_id="x")
+    response = await _post(client, APP, headers, body, query)
+    assert response.json() == {"status": "ignored"}
+    assert await _rows(world.maker) == [] and world.pool.jobs == []

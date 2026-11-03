@@ -261,6 +261,9 @@ def _notification_url(account: PaymentAccount) -> str | None:
 
 class MercadoPagoProvider:
     name = "mercadopago"
+    # The signature covers the query `data.id`, the request id and ts, never the body's
+    # status: a non-PAID event is acted on only once `get_charge` agrees (event_processor).
+    webhook_body_trusted = False
 
     async def _call(
         self,

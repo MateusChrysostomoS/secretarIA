@@ -244,3 +244,133 @@ async def test_an_expired_token_during_the_confirmation_renews_once_and_still_pa
     assert world.fakes[TOKEN_B].called("get_order") == 1
     assert fresh.called("get_order") == 1
     assert (await _deposit(world.maker, "ORDB1")).status == PixDepositStatus.PAID
+
+
+# --------------------------------------------------------------------------
+# final review F2: a non-PAID Mercado Pago body is never trusted on its own
+# --------------------------------------------------------------------------
+
+
+async def _post_kind(client: AsyncClient, kind, order_id="ORDB1", reference="ref-b"):
+    headers, body, query = order_webhook(kind, order_id=order_id, reference=reference, user_id="x")
+    response = await client.post(APP, content=body, headers=headers, params=query)
+    assert response.status_code == 200
+
+
+async def _mark_paid(maker, charge_id):
+    from datetime import UTC, datetime
+
+    async with maker() as session:
+        deposit = await session.scalar(
+            select(PixDeposit).where(PixDeposit.provider_charge_id == charge_id)
+        )
+        deposit.status = PixDepositStatus.PAID
+        deposit.paid_at = datetime.now(UTC)
+        await session.commit()
+
+
+def test_mercado_pago_bodies_are_untrusted_and_asaas_keeps_the_default():
+    from secretaria.services.payments.asaas_provider import AsaasProvider
+
+    assert MercadoPagoProvider.webhook_body_trusted is False
+    assert getattr(AsaasProvider(), "webhook_body_trusted", True) is True
+
+
+async def test_an_expired_event_on_an_order_still_open_changes_nothing(client, world):
+    world.fakes[TOKEN_B].order = mp_order("open", order_id="ORDB1", reference="ref-b")
+    await _post_kind(client, "expired")
+    assert await _process(world.maker) == ["ignored_not_confirmed_at_provider"]
+    assert (await _deposit(world.maker, "ORDB1")).status == PixDepositStatus.AWAITING
+    assert world.fakes[TOKEN_B].called("get_order") == 1
+
+
+async def test_an_expired_event_expires_the_deposit_once_the_provider_confirms(client, world):
+    world.fakes[TOKEN_B].order = mp_order("expired", order_id="ORDB1", reference="ref-b")
+    await _post_kind(client, "expired")
+    assert await _process(world.maker) == ["expired"]
+    assert (await _deposit(world.maker, "ORDB1")).status == PixDepositStatus.EXPIRED
+
+
+async def test_an_expired_event_for_an_order_gone_at_the_provider_expires_the_deposit(
+    client, world
+):
+    world.fakes[TOKEN_B].errors["get_order"] = MpError(404)
+    await _post_kind(client, "expired")
+    assert await _process(world.maker) == ["expired"]
+    assert (await _deposit(world.maker, "ORDB1")).status == PixDepositStatus.EXPIRED
+
+
+async def test_a_refunded_event_on_a_paid_order_opens_nothing(client, world):
+    await _mark_paid(world.maker, "ORDB1")
+    world.fakes[TOKEN_B].order = mp_order("paid", order_id="ORDB1", reference="ref-b")
+    await _post_kind(client, "refunded")
+    assert await _process(world.maker) == ["ignored_not_confirmed_at_provider"]
+    assert await _items(world.maker) == []
+
+
+async def test_a_refunded_event_for_an_unknown_order_opens_nothing(client, world):
+    await _mark_paid(world.maker, "ORDB1")
+    world.fakes[TOKEN_B].errors["get_order"] = MpError(404)
+    await _post_kind(client, "refunded")
+    assert await _process(world.maker) == ["ignored_not_confirmed_at_provider"]
+    assert await _items(world.maker) == []
+
+
+async def test_a_refunded_event_confirmed_at_the_provider_opens_the_item(client, world):
+    await _mark_paid(world.maker, "ORDB1")
+    world.fakes[TOKEN_B].order = mp_order("refunded", order_id="ORDB1", reference="ref-b")
+    await _post_kind(client, "refunded")
+    assert await _process(world.maker) == ["refund_observed"]
+    assert await _items(world.maker) == ["refunded_externally"]
+
+
+async def _add_adjustment(maker, tenant_id, charge_id):
+    from secretaria.models import DepositAdjustment
+
+    async with maker() as session:
+        deposit = await session.scalar(
+            select(PixDeposit).where(PixDeposit.provider_charge_id == "ORDB1")
+        )
+        adjustment = DepositAdjustment(
+            tenant_id=tenant_id,
+            deposit_id=deposit.id,
+            kind="increase",
+            status="awaiting_payment",
+            old_service="Consulta",
+            new_service="Retorno",
+            diff_cents=2000,
+            provider_charge_id=charge_id,
+        )
+        session.add(adjustment)
+        await session.commit()
+        return adjustment.id
+
+
+async def _adjustment_status(maker, adjustment_id):
+    from secretaria.models import DepositAdjustment
+
+    async with maker() as session:
+        return (await session.get(DepositAdjustment, adjustment_id)).status
+
+
+async def test_an_expired_event_on_an_open_adjustment_order_changes_nothing(client, world):
+    adjustment_id = await _add_adjustment(world.maker, world.b, "ADJB1")
+    world.fakes[TOKEN_B].order = mp_order("open", order_id="ADJB1", reference="adj")
+    await _post_kind(client, "expired", order_id="ADJB1", reference="adj")
+    assert await _process(world.maker) == ["ignored_not_confirmed_at_provider"]
+    assert await _adjustment_status(world.maker, adjustment_id) == "awaiting_payment"
+
+
+async def test_an_expired_adjustment_order_confirmed_at_the_provider_expires_it(client, world):
+    adjustment_id = await _add_adjustment(world.maker, world.b, "ADJB1")
+    world.fakes[TOKEN_B].order = mp_order("expired", order_id="ADJB1", reference="adj")
+    await _post_kind(client, "expired", order_id="ADJB1", reference="adj")
+    assert await _process(world.maker) == ["adjustment_expired"]
+    assert await _adjustment_status(world.maker, adjustment_id) == "expired"
+
+
+async def test_a_refunded_event_on_a_paid_adjustment_order_is_not_trusted(client, world):
+    await _add_adjustment(world.maker, world.b, "ADJB1")
+    world.fakes[TOKEN_B].order = mp_order("paid", order_id="ADJB1", reference="adj")
+    await _post_kind(client, "refunded", order_id="ADJB1", reference="adj")
+    assert await _process(world.maker) == ["ignored_not_confirmed_at_provider"]
