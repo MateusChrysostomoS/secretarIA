@@ -32,6 +32,7 @@ from secretaria.api.hub import (
     context_sources,
     conversations,
     insurance,
+    mp_connect,
     oauth,
     payment_accounts,
     payment_attention,
@@ -137,6 +138,8 @@ def create_app() -> FastAPI:
     app.include_router(context_completeness.router)
     app.include_router(context_sources.router)
     app.include_router(oauth.router)
+    # Mercado Pago connection (OAuth start / public callback / complete / disconnect).
+    app.include_router(mp_connect.router)
     app.include_router(calendar.router)
     # The clinic's canonical service catalog — the ONE place a service's name
     # and copy are edited; professionals reference its ids. Core wiring, never
