@@ -31,6 +31,7 @@ from secretaria.workers.onboarding_cron import (
     run_onboarding_nudges,
     run_patient_usage_metering,
 )
+from secretaria.workers.open_slot_followup import process_open_slot_takeovers
 from secretaria.workers.payments_cron import (
     ATTENTION_ALERT_MINUTES,
     DAILY_HOUR,
@@ -232,6 +233,9 @@ class WorkerSettings:
         # (sets `warned_at`, which turns the agenda red, and e-mails the alert
         # address). Every minute; the atomic claim makes an overlapping tick harmless.
         cron(process_confirmation_warnings, minute=set(range(60))),
+        # TASK-101: an open slot another booking took - remove its event, tell its patient
+        # (workers/open_slot_followup.py). Every minute; idempotent, a bounded batch per tick.
+        cron(process_open_slot_takeovers, minute=set(range(60))),
         cron(run_onboarding_nudges, minute={10}),
         # TASK-093 Plano 3: resend "WhatsApp connected" to brain-api when the notice right
         # after a connection failed (workers/onboarding_cron.py). No-op with the flag off.

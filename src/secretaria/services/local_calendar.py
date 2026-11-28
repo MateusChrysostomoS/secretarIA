@@ -102,6 +102,7 @@ from secretaria.services.calendar import (
     CalendarService,
     CalendarSlotTakenError,
 )
+from secretaria.services.open_slot_state import event_hidden_clause, without_hidden_events
 
 if TYPE_CHECKING:
     from secretaria.services.tenant_config import TenantRuntimeConfig
@@ -389,6 +390,10 @@ async def _overlap_exists(
         _owner_is(professional_id),
         _counts_as_busy(),
         _overlapping(start_utc, end_utc),
+        # TASK-101: an open consultation's event never refuses the write that takes its slot.
+        ~event_hidden_clause(
+            CalendarEvent.id, CalendarEvent.tenant_id, CalendarEvent.professional_id
+        ),
     )
     if except_id is not None:
         stmt = stmt.where(CalendarEvent.id != except_id)
@@ -609,6 +614,10 @@ class LocalCalendarService(CalendarService):
         _shared_busy_items). `list_events` - the hub's own listing - never includes them.
         """
         own = [_read_item(row, self._tz) for row in await self._busy_rows(start, end)]
+        # TASK-101: an OPEN consultation's event leaves the busy list; `list_events` keeps it.
+        own = await without_hidden_events(
+            self._tenant_id, own, owner_professional_id=self._owner_professional_id
+        )
         return own + await self._shared_busy_items(start, end)
 
     async def list_events(

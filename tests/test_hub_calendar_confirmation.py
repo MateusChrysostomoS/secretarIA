@@ -50,6 +50,8 @@ NEW_KEYS = {"status", "confirmation_count", "display_state", "attention", "remin
     "suspended",
     # TASK-085 R S7a: what that pending change would change (display text).
     "pending_change_summary",
+    # TASK-101: "em aberto" until this instant (null when not open).
+    "open_until",
 }
 
 
@@ -395,7 +397,10 @@ async def test_existing_appointment_read_keys_are_unchanged(client: AsyncClient,
         "deposit_status",
         "deposit_outcome",
     }
-    assert set(body) == legacy | {"confirmation_count", "patient_notice", "whatsapp_link"}
+    # TASK-101: every appointment read also says whether it is "em aberto".
+    assert set(body) == legacy | {
+        "confirmation_count", "patient_notice", "whatsapp_link", "open_until"
+    }
 
 
 async def test_same_start_reschedule_only_exposes_fresh_generation(client: AsyncClient, db, tenant):

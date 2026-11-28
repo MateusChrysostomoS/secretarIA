@@ -38,7 +38,7 @@ from secretaria.models import (
     Professional,
     Tenant,
 )
-from secretaria.services import booking_hold, unit_booking
+from secretaria.services import booking_hold, open_slot, unit_booking
 from secretaria.services.calendar import (
     CalendarService,
     build_event_description,
@@ -314,6 +314,8 @@ async def promote(
         if existing is None:  # pragma: no cover - the winner's commit is atomic with its claim
             raise RuntimeError("promotion claim lost but no appointment found")
         return Promotion(existing, created=False)
+    # TASK-101: an open consultation on this window is cancelled here.
+    await open_slot.take_slot(session, appointment)
     await session.commit()
     await session.refresh(deposit)
     await _log_if_no_longer_accepted(session, tenant.id, appointment, snapshot)

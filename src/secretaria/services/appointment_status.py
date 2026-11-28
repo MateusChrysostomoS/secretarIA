@@ -37,6 +37,9 @@ SOURCE_SYSTEM = "system"
 # `unconfirmed`: the clinic freed the slot because the patient never confirmed
 # (api/hub/calendar.py::release_appointment, TASK-032 R4).
 CANCEL_REASON_UNCONFIRMED = "unconfirmed"
+# TASK-101: another booking took the slot of a consultation the clinic had left "em aberto"
+# (services/open_slot.py::take_window).
+CANCEL_REASON_OPEN_SLOT_TAKEN = "open_slot_taken"
 
 
 def log_status_transition(

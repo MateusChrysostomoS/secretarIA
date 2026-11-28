@@ -276,6 +276,7 @@ async def test_cancel_frees_the_slot(client: AsyncClient, db, acting):
 
 
 async def test_release_frees_an_unconfirmed_patient_slot(client: AsyncClient, db, acting):
+    """TASK-101: the slot is offered again but the consultation stays ("em aberto")."""
     tenant = await _clinic(db, acting)
     start = tomorrow_at(10)
     appointment = await _patient_appointment(db, tenant, start)
@@ -283,8 +284,11 @@ async def test_release_frees_an_unconfirmed_patient_slot(client: AsyncClient, db
     resp = await client.post(f"{CALENDAR}/appointments/{appointment.id}/release", json={})
 
     assert resp.status_code == 200, resp.text
-    assert (await _appointment(db, appointment.id)).status == AppointmentStatus.CANCELLED
+    row = await _appointment(db, appointment.id)
+    assert row.status == AppointmentStatus.SCHEDULED and row.open_until is not None
     assert not await agenda(tenant.id).has_conflict(start, start + timedelta(minutes=30))
+    [event] = await _events(db, tenant)
+    assert event.status == "confirmed"  # still on the clinic's agenda
 
 
 async def test_reschedule_moves_the_local_event(client: AsyncClient, db, acting):

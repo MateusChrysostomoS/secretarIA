@@ -238,6 +238,18 @@ class Appointment(Base):
     post_consult_notified_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # TASK-101 ("horario em aberto"): the clinic released this consultation without cancelling
+    # it. Set to `start_at` by the release; while it is in the future the LIVE row is open - it
+    # stays on the clinic's agenda and no longer blocks the slot for a new booking. Cleared by a
+    # confirmation, a reschedule or "Desfazer liberacao". The ONE predicate is
+    # services/open_slot_state.py; never compare this column anywhere else.
+    open_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # TASK-101: another booking took the open slot and cancelled this row in its transaction;
+    # set while the follow-up (remove the event, tell the patient) is pending
+    # (workers/open_slot_followup.py clears it).
+    open_taken_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

@@ -9,7 +9,12 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from secretaria.models import Professional, Tenant
-from secretaria.services import agenda as agenda_service, local_calendar
+from secretaria.services import (
+    agenda as agenda_service,
+    local_calendar,
+    open_slot,
+    open_slot_state,
+)
 from secretaria.services.local_calendar import LocalCalendarService
 from secretaria.services.tenant_config import TenantRuntimeConfig
 
@@ -24,6 +29,9 @@ def wire_local_agenda(monkeypatch, db) -> None:
     monkeypatch.setattr(local_calendar, "async_session_factory", db)
     # The shared-agenda read seam (TASK-083) opens its own short sessions too.
     monkeypatch.setattr(agenda_service, "async_session_factory", db)
+    # TASK-101: the "em aberto" reads and the taken-slot follow-up do too.
+    monkeypatch.setattr(open_slot_state, "async_session_factory", db)
+    monkeypatch.setattr(open_slot, "async_session_factory", db)
 
 
 async def seed_tenant(db, *, hours: dict | None = None, name: str = "Clínica Local") -> Tenant:

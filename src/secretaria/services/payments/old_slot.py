@@ -803,6 +803,11 @@ async def _transition(
     if event is not None:
         appointment.google_event_id, appointment.google_event_link = event
     await booking_hold.release_difference_hold_in(session, adjustment_id)
+    # TASK-101 (review finding 3): the consultation occupies its old slot again - an open
+    # consultation booked there meanwhile is cancelled in this same transaction.
+    from secretaria.services import open_slot
+
+    await open_slot.take_slot(session, appointment, now=now)
     await session.commit()
     return "restored"
 

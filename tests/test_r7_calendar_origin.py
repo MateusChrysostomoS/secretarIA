@@ -129,7 +129,8 @@ async def test_hub_doctor_creation_edit_and_release_use_the_doctors_own_event(cl
     assert "Convênio: Unimed" in doctor.events[event_id][3]
     released = await client.post(f"{CALENDAR}/appointments/{row.id}/release", json={})
     assert released.status_code == 200
-    assert doctor.events == {} and OwnedCalendar.get("tenant").events == {}
+    # TASK-101: "em aberto" - the event stays on the doctor's agenda, none on the clinic's.
+    assert event_id in doctor.events and OwnedCalendar.get("tenant").events == {}
 
 
 async def test_hub_creation_without_a_doctor_stays_on_the_clinic_agenda(client, db, acting):
@@ -150,7 +151,8 @@ async def test_i3_legacy_hub_row_edit_and_release_use_clinic_event(client, db, a
     assert "Convênio: Unimed" in OwnedCalendar.get("tenant").events[event_id][3]
     released = await client.post(f"{CALENDAR}/appointments/{row.id}/release", json={})
     assert released.status_code == 200
-    assert event_id not in OwnedCalendar.get("tenant").events
+    # TASK-101: "em aberto" - the legacy row's clinic event stays where it is.
+    assert event_id in OwnedCalendar.get("tenant").events
     assert OwnedCalendar.get(str(world.appointment.professional_id)).events == {}
 
 
@@ -168,7 +170,8 @@ async def test_i3_doctor_move_updates_origin_and_removes_original_clinic_event(c
     assert current.google_calendar_source == "professional"
     released = await client.post(f"{CALENDAR}/appointments/{row.id}/release", json={})
     assert released.status_code == 200
-    assert current.google_event_id not in OwnedCalendar.get(str(doctor)).events
+    # TASK-101: "em aberto" - the event stays on the new doctor's agenda.
+    assert current.google_event_id in OwnedCalendar.get(str(doctor)).events
 
 
 async def test_i3_same_physical_calendar_keeps_clinic_origin(client, db, acting):
@@ -334,9 +337,8 @@ async def test_i3_explicit_unresolved_origin_never_deletes_clinic_event(client, 
     edited = await client.post(f"{CALENDAR}/appointments/{row.id}/edit", json={"insurance": "Amil"})
     assert edited.status_code == 409 and edited.json()["detail"]["code"] == "calendar_unresolved"
     released = await client.post(f"{CALENDAR}/appointments/{row.id}/release", json={})
-    assert (
-        released.status_code == 409 and released.json()["detail"]["code"] == "calendar_unresolved"
-    )
+    # TASK-101: the release never resolves or touches an agenda - it only marks "em aberto".
+    assert released.status_code == 200
     assert row.google_event_id in OwnedCalendar.get("tenant").events
     assert (await reload_appointment(db, row.id)).status.value == "scheduled"
 

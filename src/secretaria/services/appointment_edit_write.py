@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.models import Appointment, AppointmentStatus
+from secretaria.services import open_slot
 from secretaria.services.appointment_edit import EditDraft
 from secretaria.services.appointment_status import log_status_transition
 from secretaria.services.insurance_catalog import resolve_booking_plan_ids
@@ -62,6 +63,7 @@ async def write_appointment_edit(
     """
     before = row_draft(appointment, timezone)
     previous = appointment.status
+    window_before = (appointment.start_at, appointment.end_at, appointment.professional_id)
     # TASK-090 Adendo 1 (C7): an edit that KEEPS the booking's convênio and doctor keeps the row
     # it was booked with even when the clinic has since switched that "Outro" OFF; a NEW choice
     # only ever matches an active convênio.
@@ -99,5 +101,9 @@ async def write_appointment_edit(
             source=source,
             idempotency_key=idempotency_key,
         )
+    if (appointment.start_at, appointment.end_at, appointment.professional_id) != window_before:
+        # TASK-101: the edited window (or agenda) takes an open consultation's slot in the
+        # caller's transaction, and this one is no longer "em aberto" (services/open_slot.py).
+        await open_slot.take_slot(session, appointment)
     after = row_draft(appointment, timezone)
     return EditDraft(str(appointment.id), after.current, before.current).changed()

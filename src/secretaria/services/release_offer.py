@@ -72,6 +72,7 @@ from secretaria.models.deposit_release_offer import (
     KEEP_OUTCOME_ACCEPTED,
     KEEP_OUTCOME_REFUSED,
     KEEP_OUTCOME_TIMEOUT,
+    ORIGIN_OPEN_SLOT,
     OUTCOME_SKIPPED,
     REFUND_ANSWERABLE,
     REFUND_CARRYABLE,
@@ -132,6 +133,9 @@ RELEASE_OFFER_ACTIONS: tuple[str, ...] = (*OFFER_ACTIONS, ACTION_RECEIVED, ACTIO
 LABEL_KEEP = "Manter horário"
 LABEL_RESCHEDULE = "Remarcar"
 LABEL_CANCEL = "Cancelar"
+# TASK-101: the same "relcancel" action on an open-slot offer - the consultation is already
+# cancelled, what the patient asks for is the sinal back.
+LABEL_REFUND = "Receber o sinal"
 LABEL_RECEIVED = "Recebido"
 LABEL_NOT_RECEIVED = "Não recebido"
 
@@ -178,6 +182,15 @@ OFFER_DETAIL_NO_KEEP = (
     "e horário " + _REBOOK_CHECK + " ou em *Cancelar* para cancelar a consulta e receber o sinal "
     "de volta. Se você não responder até {deadline}, a clínica será avisada para devolver o seu "
     "sinal."
+)
+# TASK-101 (owner decision 3): the open slot of a PAID consultation was taken by another booking -
+# the consultation is cancelled; the patient chooses to reschedule or to get the sinal back (no
+# "Manter horário": the slot belongs to someone else now). Not "não confirmação".
+OPEN_SLOT_OFFER_HEAD = "Sua consulta de {when} foi cancelada."
+OPEN_SLOT_OFFER_DETAIL = (
+    "Você já pagou o sinal desta consulta ({amount}). Toque em *Remarcar* para escolher outro dia "
+    "e horário " + _REBOOK_CHECK + " ou em *Receber o sinal* para receber o sinal de volta. Se "
+    "você não responder até {deadline}, a clínica será avisada para devolver o seu sinal."
 )
 KEEP_REQUESTED_TEXT = (
     "Avisamos a clínica que você quer manter o horário de {when}. A clínica vai verificar se o "
@@ -274,6 +287,17 @@ def offer_buttons(released_appointment_id, *, keep: bool = True) -> list[tuple[s
     return _buttons(released_appointment_id, *pairs)
 
 
+def offer_buttons_for(offer: DepositReleaseOffer, now: datetime | None = None):
+    """The buttons of THIS offer now: "Manter horário" only while `keep_allowed`; an open-slot
+    offer (TASK-101) never has it and its "relcancel" reads "Receber o sinal"."""
+    released_id = offer.released_appointment_id
+    if getattr(offer, "origin", None) == ORIGIN_OPEN_SLOT:
+        return _buttons(
+            released_id, (ACTION_RESCHEDULE, LABEL_RESCHEDULE), (ACTION_CANCEL, LABEL_REFUND)
+        )
+    return offer_buttons(released_id, keep=keep_allowed(offer, now))
+
+
 def keep_fallback_buttons(released_appointment_id) -> list[tuple[str, str]]:
     """Remarcar / Cancelar: after S, after a refusal, or when the refund was already marked."""
     return offer_buttons(released_appointment_id, keep=False)
@@ -337,6 +361,25 @@ def offer_body(
     return f"{head}\n\n{CLINIC_NOTE_PREFIX}{truncate_plain(note, room)}\n\n{detail}"
 
 
+def open_slot_offer_body(
+    *,
+    deposit: PixDeposit,
+    decide_by_at: datetime,
+    timezone: str | None,
+    slot_start: datetime | None,
+    limit: int = MAX_INTERACTIVE_BODY_CHARS,
+) -> str:
+    """TASK-101: the offer text when another booking took an open slot whose sinal was PAID."""
+    head = OPEN_SLOT_OFFER_HEAD.format(
+        when=slot_text(slot_start, timezone) if slot_start is not None else ""
+    )
+    detail = OPEN_SLOT_OFFER_DETAIL.format(
+        amount=format_brl(adjustment_queries.held_cents_hint(deposit)),
+        deadline=when_text(decide_by_at, timezone),
+    )
+    return truncate_plain(f"{head}\n\n{detail}", limit)
+
+
 def template_text(text: str) -> str:
     """A WhatsApp template parameter may not carry line breaks: one line, single spaces."""
     return " ".join(text.split())
@@ -355,6 +398,19 @@ def warning_text(deposit: PixDeposit) -> str:
     )
 
 
+def open_slot_warning_text(deposit: PixDeposit) -> str:
+    """TASK-101: what the CLINIC reads before leaving "em aberto" a consultation whose sinal is
+    PAID (409 `retention_ack_required`). Nothing is sent now; the choice comes only if another
+    booking takes the slot."""
+    held = adjustment_queries.held_cents_hint(deposit)
+    return (
+        f"O paciente já pagou o sinal ({format_brl(held)}). O horário fica em aberto: se outro "
+        "paciente marcar nele, esta consulta é cancelada e o paciente escolhe remarcar ou receber "
+        "o sinal de volta - nesse caso a clínica devolve o sinal pelo painel do provedor de "
+        "pagamento. Se ninguém marcar, a consulta continua."
+    )
+
+
 def console_conversation_link(conversation_id: UUID | None) -> str | None:
     """The clinic console's thread (Brain-Message-Frontend `conversationHref`), or None."""
     base = (get_settings().BRAIN_MESSAGE_PUBLIC_URL or "").strip().rstrip("/")
@@ -364,10 +420,12 @@ def console_conversation_link(conversation_id: UUID | None) -> str | None:
 
 
 def keep_allowed(offer: DepositReleaseOffer, now: datetime | None = None) -> bool:
-    """Whether "Manter horário" may still be offered/asked: before S, refund not marked."""
+    """Whether "Manter horário" may still be offered/asked: before S, refund not marked - and
+    never on an open-slot offer (TASK-101: the slot was taken by another booking)."""
     now = _now(now)
     return (
-        offer.deposit_paid
+        getattr(offer, "origin", None) != ORIGIN_OPEN_SLOT
+        and offer.deposit_paid
         and offer.decision in KEEP_FROM
         and offer.refund_status in REFUND_CARRYABLE
         and (offer.slot_start_at is None or _as_utc(offer.slot_start_at) > now)
@@ -416,12 +474,15 @@ async def open_offer(
     now: datetime | None = None,
     paid_notice_allowed: bool = False,
     has_secretary: bool | None = None,
+    origin: str | None = None,
 ) -> DepositReleaseOffer | None:
     """Record the release of an appointment with a deposit of THIS clinic; idempotent.
 
     PAID: an open offer with T, S, B and E. Anything else: `not_offered` (list only). None when the
     deposit or the appointment is not this clinic's. `has_secretary` (Task 16, read from brain-api
-    by the caller): True = the clinic's closing; False/None = the doctor's. No commit.
+    by the caller): True = the clinic's closing; False/None = the doctor's. `origin`
+    (TASK-101): `ORIGIN_OPEN_SLOT` when an open slot was taken - "Manter" is never offered. No
+    commit.
     """
     if (
         deposit.tenant_id != tenant.id
@@ -468,6 +529,7 @@ async def open_offer(
             "decide_by_at": decide_by,
             "expires_at": release_deadlines.expires_at(now) if paid else now,
             "paid_notice_allowed": bool(paid_notice_allowed),
+            "origin": origin,
         },
         index_elements=["released_appointment_id"],
     )
@@ -682,6 +744,11 @@ async def request_keep(
                 DepositReleaseOffer.slot_start_at.is_(None),
                 DepositReleaseOffer.slot_start_at > now,
             ),
+            # TASK-101: an open-slot offer never keeps the slot (another booking has it).
+            or_(
+                DepositReleaseOffer.origin.is_(None),
+                DepositReleaseOffer.origin != ORIGIN_OPEN_SLOT,
+            ),
         )
         .values(
             decision=DECISION_KEEP_REQUESTED,
@@ -697,6 +764,9 @@ async def request_keep(
         logger.info("deposit_release_offer_keep_requested", offer_id=str(offer.id))
         return KEEP_REQUESTED_NOW
     current = await _reload(session, offer.id)
+    if getattr(current, "origin", None) == ORIGIN_OPEN_SLOT and current.decision in KEEP_FROM:
+        # An old "Manter" tap reaching an open-slot offer: the slot is someone else's now.
+        return KEEP_DECLINED_BEFORE
     if current.decision == DECISION_KEEP_REQUESTED:
         return KEEP_ALREADY_REQUESTED
     if current.decision == DECISION_KEEP_DECLINED:

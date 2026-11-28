@@ -22,9 +22,10 @@ Imports models only, on purpose: `patient_context` and the reminder queries add 
 the payments package itself imports them. `adjustment_queries` re-exports every name here.
 """
 
+from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import exists, select
+from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.elements import ColumnElement
@@ -71,15 +72,32 @@ def visible_to_patient_clause(
     return ~suspended_clause(appointment_id, tenant_id)
 
 
+def not_open_clause(
+    now: datetime | None = None,
+    *,
+    open_until: InstrumentedAttribute | ColumnElement = Appointment.open_until,
+) -> ColumnElement[bool]:
+    """TASK-101: TRUE for a row that is NOT "em aberto" (its `open_until` is unset or reached).
+    The occupancy readers already require a live status, so only the column is tested. Defined
+    here (models-only module); services/open_slot_state.py re-exports it with the full
+    predicate."""
+    return or_(open_until.is_(None), open_until <= (now if now is not None else datetime.now(UTC)))
+
+
 def occupies_slot_clause(
     appointment_id: InstrumentedAttribute | ColumnElement = Appointment.id,
     tenant_id: InstrumentedAttribute | ColumnElement = Appointment.tenant_id,
+    *,
+    open_until: InstrumentedAttribute | ColumnElement = Appointment.open_until,
 ) -> ColumnElement[bool]:
     """TRUE for an appointment row that may take its slot: NOT suspended (D-R10 - a suspended
-    consultation is out of the agenda while the difference Pix is open). Add it to every query
-    that reads LIVE `appointments` rows as busy time; same alias rule as `suspended_clause`.
-    The same rule as `visible_to_patient_clause`, named for what the occupancy readers mean."""
-    return ~suspended_clause(appointment_id, tenant_id)
+    consultation is out of the agenda while the difference Pix is open) and NOT open (TASK-101 -
+    a consultation the clinic released stays on its agenda but offers its slot to others,
+    services/open_slot_state.py). Add it to every query that reads LIVE `appointments` rows as
+    busy time; same alias rule as `suspended_clause` (pass the alias's `open_until` too)."""
+    return and_(
+        ~suspended_clause(appointment_id, tenant_id), not_open_clause(open_until=open_until)
+    )
 
 
 async def is_suspended(session: AsyncSession, *, tenant_id: UUID, appointment_id: UUID) -> bool:

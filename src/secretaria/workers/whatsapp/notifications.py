@@ -82,8 +82,13 @@ async def send_cancellation_notice(
     justification: str | None,
     extra_notice: str | None,
     allow_paid: bool,
+    body_override: str | None = None,
 ) -> None:
     """arq job: tell a patient their doctor cancelled, and offer a way back.
+
+    `body_override` (TASK-101) replaces the "O médico X desmarcou" text - the open slot taken by
+    another booking says only "Sua consulta de <dia> às <hora> foi cancelada." (a keyword with a
+    default: jobs queued by an older API run exactly as before).
 
     Split out from `send_patient_notification` rather than bolted onto it,
     because a cancellation is the one notice that must not be fire-and-forget
@@ -145,7 +150,8 @@ async def send_cancellation_notice(
             session, tenant_id=tenant.id, released_appointment_id=appointment.id
         )
         offer_decision = offer.decision if offer is not None and offer.deposit_paid else None
-        offer_keep = offer is not None and release_offer.keep_allowed(offer)
+        # TASK-101: the offer's own buttons ("Manter" only while allowed; never on an open slot).
+        offer_choices = release_offer.offer_buttons_for(offer) if offer is not None else None
 
     if not to:
         logger.info(
@@ -178,7 +184,9 @@ async def send_cancellation_notice(
         )
         return
 
-    body = cancellation_notice.build_cancellation_text(professional_name, justification)
+    body = body_override or cancellation_notice.build_cancellation_text(
+        professional_name, justification
+    )
     if extra_notice:
         body = cancellation_notice.join_blocks(body, extra_notice)
 
@@ -186,7 +194,7 @@ async def send_cancellation_notice(
     settings = get_settings()
     try:
         if offer_decision is not None and extra_notice:
-            choices = release_offer.offer_buttons(appointment_id, keep=offer_keep)
+            choices = offer_choices or release_offer.offer_buttons(appointment_id, keep=False)
             if inside:
                 await client.send_buttons(to=to, body=extra_notice, buttons=choices)
             else:

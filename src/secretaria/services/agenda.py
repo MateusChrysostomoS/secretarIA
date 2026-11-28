@@ -58,6 +58,7 @@ from secretaria.models import (
 )
 from secretaria.models.calendar_event import EVENT_STATUS_CONFIRMED, EVENT_STATUS_GOOGLE_LEASE
 from secretaria.services.booking_hold import BLOCKING_PHASE
+from secretaria.services.open_slot_state import event_hidden_clause
 from secretaria.services.payments.adjustment_suspension import occupies_slot_clause
 
 # How long a Google exclusive write's lease (models/calendar_event.py::EVENT_STATUS_GOOGLE_LEASE)
@@ -190,6 +191,11 @@ async def shared_busy(
             ),
             CalendarEvent.start_at < end,
             CalendarEvent.end_at > start,
+            # TASK-101: the sibling's OPEN consultation offers its slot (its row is already left
+            # out above through `occupies_slot_clause`).
+            ~event_hidden_clause(
+                CalendarEvent.id, CalendarEvent.tenant_id, CalendarEvent.professional_id
+            ),
         )
     )
     windows.update((_aware(s), _aware(e)) for s, e in events.all())

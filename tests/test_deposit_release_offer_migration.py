@@ -78,6 +78,7 @@ def test_the_models_declare_what_the_migration_creates():
         "last_reminder_at", "after_start_card_at", "keep_requested_at", "keep_deadline_at",
         "keep_outcome", "keep_resolved_at", "keep_resolved_by", "new_appointment_id", "closed_at",
         "carry_check", "carry_checked_at", "deposit_reused_at", "created_at",
+        "origin",  # TASK-101 (migration b7e2d4f6a8c1): the open-slot offer has no "Manter"
     }  # fmt: skip
     fk = {fk.parent.name: fk.ondelete for fk in offers.foreign_keys}
     assert fk["tenant_id"] == "CASCADE" and fk["released_appointment_id"] == "CASCADE"

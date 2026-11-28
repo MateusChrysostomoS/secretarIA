@@ -27,7 +27,7 @@ from secretaria.plugins.appointment_change_notifications import (
     enqueue_appointment_change_notification,
 )
 from secretaria.plugins.post_booking import enqueue_post_booking_hooks
-from secretaria.services import release_carry_check, release_offer, reminder_hooks
+from secretaria.services import open_slot, release_carry_check, release_offer, reminder_hooks
 from secretaria.services.appointment_edit import EditDraft
 from secretaria.services.appointment_replacement import (
     ReplacedAppointment,
@@ -495,6 +495,12 @@ async def _apply_flow_result(
                                 new_appointment_id=booked_appointment.id,
                                 waba_token=waba_token,
                             )
+                        # TASK-101: an open consultation on this window is cancelled here
+                        # (services/open_slot.py) - after the "Marcar outra" replacement, which
+                        # is the patient's own and never "taken by another patient".
+                        await open_slot.take_slot(
+                            session, booked_appointment, exclude_ids=[replaced_id]
+                        )
                     # Cancel/reschedule mirror the calendar action onto the
                     # platform row, scoped by tenant_id (google_event_id is
                     # indexed but not globally unique). Best-effort: the calendar
@@ -650,6 +656,10 @@ async def _apply_flow_result(
                                 rebook_lost = True
                                 resched_appt = None  # nothing of the move stands
                         if resched_appt is not None:
+                            # TASK-101: an open consultation on this window is cancelled here;
+                            # the moved consultation is not "em aberto" any more.
+                            await session.refresh(resched_appt)
+                            await open_slot.take_slot(session, resched_appt)
                             patient_changes.append(
                                 (
                                     CHANGE_RESCHEDULED,

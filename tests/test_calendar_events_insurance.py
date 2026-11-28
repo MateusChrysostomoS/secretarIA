@@ -104,6 +104,8 @@ NEW_EVENT_KEYS = {"status", "confirmation_count", "display_state", "attention", 
     "suspended",
     # TASK-085 R S7a: what that pending change would change (display text).
     "pending_change_summary",
+    # TASK-101: "em aberto" until this instant (null when not open).
+    "open_until",
 }
 
 

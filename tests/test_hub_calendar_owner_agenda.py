@@ -551,10 +551,12 @@ async def test_release_falls_back_to_the_clinic_for_a_misplaced_legacy_event(
 
     resp = await client.post(f"{CALENDAR}/appointments/{appt.id}/release", json={})
 
+    # TASK-101: the release leaves the consultation "em aberto" - no agenda is touched.
     assert resp.status_code == 200, resp.text
-    assert google.ids("cal-clinic") == set()
-    assert google.where("delete") == ["cal-ana", "cal-clinic"]
-    assert (await _row(db, appt.id)).status == AppointmentStatus.CANCELLED
+    assert google.ids("cal-clinic") == {"evt-legacy"}
+    assert google.where("delete") == []
+    row = await _row(db, appt.id)
+    assert row.status == AppointmentStatus.SCHEDULED and row.open_until is not None
 
 
 # ---------------------------------------------------------------------------
@@ -823,9 +825,10 @@ async def test_cancel_with_a_revoked_grant_asks_to_reconnect_and_changes_nothing
     assert google.ids("cal-ana") == {"evt-a"}
 
 
-async def test_release_with_a_revoked_grant_asks_to_reconnect_and_changes_nothing(
+async def test_release_with_a_revoked_grant_still_leaves_it_open_without_google(
     client: AsyncClient, db, clinic, google
 ):
+    """TASK-101: the release never calls the agenda, so a revoked grant does not stop it."""
     await _shared_account_clinic(db, clinic, google)
     google.put("cal-ana", "evt-a", _at(10), _at(10, 30))
     appt = await _appointment(db, clinic, "evt-a", clinic.ana, patient=True)
@@ -833,9 +836,9 @@ async def test_release_with_a_revoked_grant_asks_to_reconnect_and_changes_nothin
 
     resp = await client.post(f"{CALENDAR}/appointments/{appt.id}/release", json={})
 
-    assert resp.status_code == 409
-    assert resp.json()["detail"] == RECONNECT
-    assert (await _row(db, appt.id)).status == AppointmentStatus.SCHEDULED
+    assert resp.status_code == 200, resp.text
+    row = await _row(db, appt.id)
+    assert row.status == AppointmentStatus.SCHEDULED and row.open_until is not None
     assert google.ids("cal-ana") == {"evt-a"}
 
 

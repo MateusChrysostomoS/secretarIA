@@ -39,6 +39,7 @@ from httplib2 import ServerNotFoundError
 
 from secretaria.config import Settings, get_settings
 from secretaria.core.logging import get_logger
+from secretaria.services.open_slot_state import without_hidden_events
 
 logger = get_logger(__name__)
 
@@ -704,6 +705,12 @@ class CalendarService:
         items = await asyncio.to_thread(
             lambda: self._events_page(start_iso, end_iso, DEFAULT_MAX_EVENTS)[0]
         )
+        # TASK-101: an open consultation never blocks an exclusive write (the writer takes it).
+        items = await without_hidden_events(
+            getattr(self, "_tenant_id", None),
+            items,
+            owner_professional_id=getattr(self, "_owner_professional_id", None),
+        )
         busy = self._busy_ranges(
             [ev for ev in items if ignore_event_id is None or ev.get("id") != ignore_event_id]
         )
@@ -961,6 +968,13 @@ class CalendarService:
             return self._events_page(start_iso, end_iso, max_results)[0]
 
         items = await asyncio.to_thread(_list)
+        # TASK-101: an OPEN consultation's event leaves the busy list (its slot is offered to
+        # others); `list_events` - the clinic's agenda - keeps it.
+        items = await without_hidden_events(
+            getattr(self, "_tenant_id", None),
+            items,
+            owner_professional_id=getattr(self, "_owner_professional_id", None),
+        )
         return items + await self._shared_busy_items(start, end)
 
     async def list_events(

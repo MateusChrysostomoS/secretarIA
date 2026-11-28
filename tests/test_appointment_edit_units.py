@@ -382,8 +382,13 @@ async def _write(row, **extra):
     async def no_plans(*_a, **_k):
         return None, None
 
+    async def no_take(*_a, **_k):  # TASK-101: the open-slot take needs a real session
+        return []
+
     original = writer.resolve_booking_plan_ids
+    original_take = writer.open_slot.take_slot
     writer.resolve_booking_plan_ids = no_plans
+    writer.open_slot.take_slot = no_take
     try:
         edit = {
             "appointment_type": "Consulta",
@@ -409,6 +414,7 @@ async def _write(row, **extra):
         )
     finally:
         writer.resolve_booking_plan_ids = original
+        writer.open_slot.take_slot = original_take
 
 
 async def test_the_writer_moves_the_unit_only_when_the_edit_carries_one():

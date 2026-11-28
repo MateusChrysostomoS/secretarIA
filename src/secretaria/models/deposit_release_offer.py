@@ -73,6 +73,9 @@ CANCEL_FROM = (
     DECISION_KEEP_DECLINED,
 )
 
+# TASK-101: `DepositReleaseOffer.origin` of the offer opened when an open slot was taken.
+ORIGIN_OPEN_SLOT = "open_slot"
+
 KEEP_OUTCOME_ACCEPTED = "accepted"
 KEEP_OUTCOME_REFUSED = "refused"
 KEEP_OUTCOME_TIMEOUT = "timeout"
@@ -209,6 +212,10 @@ class DepositReleaseOffer(Base):
     deposit_reused_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # TASK-101: `ORIGIN_OPEN_SLOT` when the offer was opened because another booking took an
+    # OPEN slot ("horario em aberto") whose deposit was paid - "Manter horario" is never offered
+    # (the slot belongs to the new patient). NULL: a TASK-052 release offer, unchanged.
+    origin: Mapped[str | None] = mapped_column(String(16), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

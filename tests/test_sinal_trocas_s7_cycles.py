@@ -54,7 +54,12 @@ from secretaria.models.deposit_adjustment import (
 )
 from secretaria.models.payment_attention_item import REASON_SERVICE_DIFF_UNPAID
 from secretaria.models.pix_deposit import PixDepositStatus
-from secretaria.services import appointment_edit as ae, flow_router as fr, reminder_opening
+from secretaria.services import (
+    appointment_edit as ae,
+    brain_staff,
+    flow_router as fr,
+    reminder_opening,
+)
 from secretaria.services.patient_context import load_upcoming_appointments
 from secretaria.services.payments import (
     adjustment_suspension,
@@ -125,7 +130,7 @@ def _cycle_doubles(monkeypatch, db):
     async def no_secretary(tenant_id):
         return None
 
-    monkeypatch.setattr(hub_calendar.brain_staff, "fetch_has_secretary", no_secretary)
+    monkeypatch.setattr(brain_staff, "fetch_has_secretary", no_secretary)
     return engine_messages
 
 

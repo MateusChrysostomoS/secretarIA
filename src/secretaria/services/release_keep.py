@@ -39,6 +39,7 @@ from secretaria.services import (
     agenda,
     booking_hold,
     booking_promotion,
+    open_slot,
     release_carry_check,
     release_offer,
 )
@@ -218,6 +219,8 @@ async def accept_keep(
     )
     session.add(appointment)
     await session.flush()
+    # TASK-101: an open consultation on this window is cancelled here.
+    await open_slot.take_slot(session, appointment)
     if not await release_offer.claim_keep(
         session, offer=offer, new_appointment=appointment, resolved_by=resolved_by, now=now
     ):

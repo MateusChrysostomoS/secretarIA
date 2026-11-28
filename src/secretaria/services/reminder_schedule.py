@@ -269,11 +269,16 @@ async def cancel_reminders(session: AsyncSession, appointment_id: UUID, *, reaso
 
 
 def reset_confirmation(appointment: Appointment) -> None:
-    """Zero the confirmation counters (a moved booking is unconfirmed again)."""
+    """Zero the confirmation counters (a moved booking is unconfirmed again).
+
+    TASK-101: a moved booking is no longer "em aberto" either - the release was about the OLD
+    time (services/open_slot_state.py).
+    """
     appointment.confirmation_count = 0
     appointment.card_confirmation_count = 0
     appointment.first_confirmed_at = None
     appointment.last_confirmed_at = None
+    appointment.open_until = None
 
 
 async def reschedule_reminders(
@@ -391,6 +396,11 @@ async def register_confirmation(
             appointment.first_confirmed_at = now_utc
         appointment.last_confirmed_at = now_utc
 
+    if appointment.open_until is not None:
+        # TASK-101 (owner decision 5): the patient confirmed a consultation the clinic had left
+        # "em aberto" - it is back to normal on its own (its slot is no longer offered).
+        appointment.open_until = None
+        logger.info("open_slot_closed_by_confirmation", appointment_id=str(appointment.id))
     previous = appointment.status
     if previous != AppointmentStatus.CONFIRMED:
         appointment.status = AppointmentStatus.CONFIRMED

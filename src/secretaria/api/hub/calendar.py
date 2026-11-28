@@ -94,9 +94,10 @@ from secretaria.schemas.calendar import (
 from secretaria.services import (
     appointment_release,
     booking_hold,
-    brain_staff,
     cancellation_notice,
     clinic_action_notice,
+    open_slot,
+    open_slot_state,
     release_offer,
     reminder_hooks,
     reminder_schedule,
@@ -111,7 +112,6 @@ from secretaria.services.appointment_calendar_origin import (
     calendar_professional_id,
 )
 from secretaria.services.appointment_status import (
-    CANCEL_REASON_UNCONFIRMED,
     SOURCE_HUB,
     StaffTransitionRefused,
     log_status_transition,
@@ -268,6 +268,7 @@ def _appointment_read(
     deposit_status: str | None = None,
     deposit_outcome: str | None = None,
 ) -> AppointmentRead:
+    # TASK-101: `open_until` only while the consultation is "em aberto".
     return AppointmentRead(
         id=str(appt.id),
         tenant_id=str(appt.tenant_id),
@@ -285,6 +286,7 @@ def _appointment_read(
         updated_at=appt.updated_at,
         deposit_status=deposit_status,
         deposit_outcome=deposit_outcome,
+        open_until=open_slot_state.open_until_of(appt),
     )
 
 
@@ -955,6 +957,8 @@ async def list_events(
                 Appointment.phone,
                 Appointment.deposit_waived_reason,
                 Appointment.unit_id,
+                # TASK-101: "em aberto" (the event is listed; only the read says it is open).
+                Appointment.open_until,
                 Patient.channel.label("patient_channel"),
                 Patient.name.label("patient_name"),
             )
@@ -1106,6 +1110,7 @@ async def list_events(
                 if row is not None
                 else None,
                 pending_change_summary=summaries.get(row.id) if row is not None else None,
+                open_until=open_slot_state.open_until_of(row) if row is not None else None,
             )
         )
     return reads
@@ -1355,6 +1360,11 @@ async def create_appointment(
         unit_id=unit.id if unit is not None else None,
     )
     session.add(appt)
+    # TASK-101: a consultation the clinic left "em aberto" on this window is cancelled with this
+    # booking (one transaction) and its patient told by the follow-up (services/open_slot.py).
+    await open_slot.take_slot(
+        session, appt, calendar_owner=getattr(cal, "_owner_professional_id", None)
+    )
     await session.commit()
     await session.refresh(appt)
     # TASK-032 R2: plan the reminders of a consultation booked for a known
@@ -1641,41 +1651,40 @@ async def cancel_appointment(
     )
 
 # ---------------------------------------------------------------------------
-# POST /appointments/{id}/release — free the slot of an unconfirmed appointment
+# POST /appointments/{id}/release — leave the consultation "em aberto" (TASK-101)
 # ---------------------------------------------------------------------------
+
+_NOT_LIVE = ("not_live", "Esta consulta já foi cancelada ou encerrada.")
+_ALREADY_OPEN = ("already_open", "Este horário já está em aberto.")
+_NOT_OPEN = ("not_open", "Este horário não está em aberto.")
+_ALREADY_STARTED = (
+    "already_started",
+    "O horário desta consulta já começou; não há como deixá-lo em aberto.",
+)
 
 
 @router.post("/appointments/{appointment_id}/release", response_model=AppointmentReleaseRead)
 async def release_appointment(
     appointment_id: str,
     body: AppointmentRelease,
-    request: Request,
     tenant: Tenant = Depends(get_current_tenant),
     viewer: AgendaViewer = Depends(get_agenda_viewer),
     session: AsyncSession = Depends(get_session),
 ) -> AppointmentReleaseRead:
-    """The clinic frees the slot of an appointment the patient never confirmed.
+    """The clinic leaves a consultation "em aberto" (TASK-101, owner decisions 2026-11-28).
 
-    Order matters and every step is deliberate:
+    The consultation stays on the agenda (its event is untouched), its slot is offered to other
+    patients (services/open_slot_state.py), and NOTHING is sent: no notice, no deposit change, no
+    reminder change (they keep going to the patient). If another booking overlaps it, that
+    booking cancels it and the patient is told (services/open_slot.py). A confirmation, a
+    reschedule or "Desfazer liberação" (`/release/undo`) return it to normal.
 
-    1. Guards (404 foreign/malformed, 422 block, 409 not live, 409 suspended - TASK-085 R
-       D-R10: out of the agenda while the patient pays a change's difference, nothing to free -
-       409 confirmed).
-    2. Delete the Google event on the OWNING calendar (a legacy row whose doctor's
-       agenda does not hold it is looked for on the clinic's, `_delete_owned_event`).
-       FAIL CLOSED: if Google refuses, answer 502 and change nothing - marking the
-       row cancelled while the event still blocks the slot would be the silent
-       half-release this endpoint exists to avoid. The delete is idempotent (404/410
-       = success), so a retry after a partial failure is safe.
-    3. A guarded `UPDATE ... WHERE status IN live` has exactly one winner when two
-       requests race (a double click, two staff); the loser answers 409 and
-       neither touches the money nor tells the patient twice.
-    4. In the SAME transaction: the deposit outcome and the reminder rows.
-
-    Deliberate races: a patient confirmation that commits during the Google delete
-    does not stop the release (the event is already gone); a Pix charge paid during
-    the Google delete skips the acknowledgement (the outcome is still reported in
-    `deposit_outcome`).
+    Guards, unchanged from TASK-032 R4: 404 foreign/malformed, 422 block, 409 `not_live`, 409
+    suspended (TASK-085 R D-R10), 409 `already_confirmed` (unless `release_confirmed`), 409
+    `retention_ack_required` for a PAID sinal (unless `acknowledge_retention`). New: 409
+    `already_open`, and 409 `already_started` for a consultation whose start has passed (an open
+    state would end before it began). `notify_outside_window` and `justification` are ignored.
+    One guarded UPDATE: two clicks / two staff - one wins, the other is 409 `already_open`.
     """
     appt = await _get_appointment(session, tenant, appointment_id, viewer)
     if appt.patient_id is None:
@@ -1685,15 +1694,8 @@ async def release_appointment(
         )
     if appt.status not in LIVE_APPOINTMENT_STATUSES:
         raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            _detail(
-                "not_live",
-                "Esta consulta já foi cancelada ou encerrada.",
-                status=appt.status.value,
-            ),
+            status.HTTP_409_CONFLICT, _detail(*_NOT_LIVE, status=appt.status.value)
         )
-    # TASK-085 R D-R10: a suspended consultation is out of the agenda - nothing to release (the
-    # pending change is no longer closed from here).
     await _refuse_if_suspended(session, tenant, appt)
     if appt.confirmation_count >= 1 and not body.release_confirmed:
         raise HTTPException(
@@ -1704,11 +1706,6 @@ async def release_appointment(
                 confirmation_count=appt.confirmation_count,
             ),
         )
-
-    # Money first, Google second: a release whose deposit was PAID hands the patient a choice
-    # (TASK-052: "Manter horário" / "Remarcar" / "Cancelar"; cancelling or silence makes the
-    # clinic return it), so the clinic must have read the consequence. Raised before anything
-    # is touched.
     deposit = await deposit_lifecycle.get_deposit_for_appointment(session, appt.id)
     if (
         deposit is not None
@@ -1719,157 +1716,81 @@ async def release_appointment(
             status.HTTP_409_CONFLICT,
             _detail(
                 "retention_ack_required",
-                release_offer.warning_text(deposit),
+                release_offer.open_slot_warning_text(deposit),
                 deposit_outcome=release_offer.DEPOSIT_OUTCOME_OFFERED,
                 amount_cents=deposit.amount_cents,
-                # what the clinic HOLDS (sinal + paid differences), the figure of the message
                 held_cents=adjustment_queries.held_cents_hint(deposit),
             ),
         )
-    # TASK-052 Task 16: whose closing time sets the patient's deadline B - the CLINIC's when it
-    # has a working secretary, else the consultation doctor's; unknown (None) = the doctor's.
-    # Asked live from brain-api (never the role in this hub token: it names who acts, not who
-    # the clinic has), only for a PAID deposit and BEFORE the row is claimed, so no lock is held
-    # during the call. A deposit paid during the Google delete below keeps None (doctor's).
-    has_secretary = (
-        await brain_staff.fetch_has_secretary(tenant.id)
-        if deposit is not None and deposit.status is PixDepositStatus.PAID
-        else None
+    now = datetime.now(UTC)
+    if open_slot_state.is_open(appt, now):
+        raise HTTPException(status.HTTP_409_CONFLICT, _detail(*_ALREADY_OPEN))
+    if appt.start_at is None or as_utc(appt.start_at) <= now:
+        raise HTTPException(status.HTTP_409_CONFLICT, _detail(*_ALREADY_STARTED))
+
+    appt_id, tenant_id = appt.id, tenant.id
+    deposit_status = deposit.status.value if deposit is not None else None
+    claimed = await session.execute(
+        update(Appointment)
+        .where(
+            Appointment.id == appt_id,
+            Appointment.tenant_id == tenant_id,
+            Appointment.status.in_(LIVE_APPOINTMENT_STATUSES),
+            open_slot_state.not_open_clause(now),
+        )
+        .values(open_until=as_utc(appt.start_at), updated_at=now)
+        .execution_options(synchronize_session=False)
     )
-
-    if appt.google_event_id:
-        try:
-            await _delete_owned_event(session, tenant, appt, "release")
-        except HTTPException:
-            raise
-        except GoogleTokenRevokedError as exc:
-            raise _reconnect_required("release") from exc
-        except Exception as exc:
-            logger.error(
-                "calendar_release_delete_failed",
-                appointment_id=str(appt.id),
-                error_type=type(exc).__name__,
+    if claimed.rowcount != 1:
+        await session.rollback()  # expires the ORM rows: ids were read first
+        current = await session.scalar(
+            select(Appointment).where(
+                Appointment.id == appt_id, Appointment.tenant_id == tenant_id
             )
-            raise _calendar_unavailable(
-                "Não foi possível apagar o evento na agenda. "
-                "Nada foi alterado; tente de novo em instantes."
-            ) from exc
+        )
+        if current is None or current.status not in LIVE_APPOINTMENT_STATUSES:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                _detail(*_NOT_LIVE, status=current.status.value if current else None),
+            )
+        raise HTTPException(status.HTTP_409_CONFLICT, _detail(*_ALREADY_OPEN))
+    await session.commit()
+    await session.refresh(appt)
+    logger.info("calendar_appointment_released_open", appointment_id=str(appt_id))
+    read = _appointment_read(appt, deposit_status=deposit_status)
+    return AppointmentReleaseRead(**read.model_dump(), patient_notice="not_attempted")
 
-    previous_status = appt.status
+
+@router.post("/appointments/{appointment_id}/release/undo", response_model=AppointmentRead)
+async def undo_release(
+    appointment_id: str,
+    tenant: Tenant = Depends(get_current_tenant),
+    viewer: AgendaViewer = Depends(get_agenda_viewer),
+    session: AsyncSession = Depends(get_session),
+) -> AppointmentRead:
+    """ "Desfazer liberação" (TASK-101): the open consultation is back to normal - its slot is no
+    longer offered. 409 `not_open` when it is not open (never was, already undone, confirmed,
+    moved, taken by another booking, or its start passed). One guarded UPDATE."""
+    appt = await _get_appointment(session, tenant, appointment_id, viewer)
+    appt_id = appt.id
     now = datetime.now(UTC)
     claimed = await session.execute(
         update(Appointment)
         .where(
-            Appointment.id == appt.id,
+            Appointment.id == appt_id,
             Appointment.tenant_id == tenant.id,
-            Appointment.status.in_(LIVE_APPOINTMENT_STATUSES),
+            open_slot_state.open_clause(now),
         )
-        .values(status=AppointmentStatus.CANCELLED, updated_at=now)
+        .values(open_until=None, updated_at=now)
         .execution_options(synchronize_session=False)
     )
     if claimed.rowcount != 1:
-        appt_id, tenant_id = appt.id, tenant.id  # ids first: rollback expires the ORM rows
         await session.rollback()
-        current_status = await session.scalar(
-            select(Appointment.status).where(
-                Appointment.id == appt_id, Appointment.tenant_id == tenant_id
-            )
-        )
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            _detail(
-                "not_live",
-                "Esta consulta já foi cancelada ou encerrada.",
-                status=current_status.value if current_status is not None else None,
-            ),
-        )
-    await session.refresh(appt)
-    log_status_transition(
-        appointment_id=appt.id,
-        tenant_id=tenant.id,
-        old_status=previous_status,
-        new_status=AppointmentStatus.CANCELLED,
-        source=SOURCE_HUB,
-        idempotency_key=f"release:{appt.id}",
-        reason=CANCEL_REASON_UNCONFIRMED,
-    )
-    await reminder_schedule.cancel_reminders(session, appt.id, reason="released")
-    professional_name = await _professional_name(session, tenant, appt)
-    allow_paid = staff_patient_message.paid_notice_authorised(tenant, body.notify_outside_window)
-    deposit_notice: str | None = None
-    offer_buttons: list[tuple[str, str]] | None = None
-    paid = await deposit_lifecycle.get_deposit_for_appointment(session, appt.id)
-    if paid is not None and paid.status is PixDepositStatus.PAID:
-        # TASK-052: the clinic freed a PAID slot. Nothing is decided about the money and the
-        # platform never refunds (D15): ONE offer, answered by the patient or by the deadlines
-        # (services/release_offer.py). No attention item yet.
-        offer = await release_offer.open_offer(
-            session,
-            tenant=tenant,
-            appointment=appt,
-            deposit=paid,
-            now=now,
-            paid_notice_allowed=allow_paid,
-            has_secretary=has_secretary,
-        )
-        deposit_outcome = release_offer.DEPOSIT_OUTCOME_OFFERED
-        keep = offer is not None and release_offer.keep_allowed(offer, now)
-        deposit_notice = release_offer.offer_body(
-            deposit=paid,
-            decide_by_at=offer.decide_by_at if offer is not None else now,
-            timezone=tenant.timezone,
-            justification=body.justification,
-            confirmed=appt.confirmation_count >= 1,
-            keep=keep,
-        )
-        offer_buttons = release_offer.offer_buttons(appt.id, keep=keep)
-    else:
-        deposit_outcome = await deposit_lifecycle.on_appointment_cancelled(
-            session, tenant=tenant, appointment=appt, waba_token=None
-        )
-        if deposit_outcome is not None:
-            resolved = await deposit_lifecycle.get_deposit_for_appointment(session, appt.id)
-            if resolved is not None:
-                deposit_notice = deposit_lifecycle.cancellation_notice(
-                    deposit_outcome, tenant, resolved
-                )
-                # TASK-052: an unpaid deposit's release is recorded for the clinic's list only.
-                await release_offer.open_offer(
-                    session, tenant=tenant, appointment=appt, deposit=resolved, now=now
-                )
-    patient = await session.scalar(
-        select(Patient).where(Patient.id == appt.patient_id, Patient.tenant_id == tenant.id)
-    )
+        raise HTTPException(status.HTTP_409_CONFLICT, _detail(*_NOT_OPEN))
     await session.commit()
-
-    # After the commit: the release stands whatever happens to the notice.
-    patient_notice = await appointment_release.notify_released_patient(
-        session,
-        tenant,
-        appt,
-        patient,
-        professional_name=professional_name,
-        justification=body.justification,
-        deposit_notice=deposit_notice,
-        allow_paid=allow_paid,
-        arq_pool=getattr(request.app.state, "arq_pool", None),
-        offer_buttons=offer_buttons,
-    )
     await session.refresh(appt)
-
-    logger.info(
-        "calendar_appointment_released",
-        appointment_id=str(appt.id),
-        deposit_outcome=deposit_outcome,
-        patient_notice=patient_notice,
-    )
-    deposit_status = await _deposit_status_value(session, appt.id)
-    read = _appointment_read(appt, deposit_status=deposit_status, deposit_outcome=deposit_outcome)
-    return AppointmentReleaseRead(
-        **read.model_dump(),
-        patient_notice=patient_notice,
-        whatsapp_link=_notice_link(patient_notice, patient, appt),
-    )
+    logger.info("calendar_appointment_release_undone", appointment_id=str(appt_id))
+    return _appointment_read(appt, deposit_status=await _deposit_status_value(session, appt_id))
 
 
 # ---------------------------------------------------------------------------
@@ -2353,6 +2274,9 @@ async def _rebook_lost_slot(
                 now=now,
                 source="hub",
             )
+            if won:
+                # TASK-101: the new window takes an open consultation's slot (same transaction).
+                await open_slot.take_slot(session, locked, now=now)
         if not won:
             await session.rollback()
             await _discard_unless_kept(session, calendar, tenant_id, appointment_id, event_id)
@@ -2485,6 +2409,9 @@ async def reschedule_appointment(
     # allowance. The existing deposit (if any) simply carries over untouched,
     # exactly like every other reschedule (see models/pix_deposit.py's
     # module docstring on why a reschedule never re-points the deposit's FK).
+    # TASK-101: the moved consultation is no longer "em aberto", and an open one on the new
+    # window is cancelled in this same transaction.
+    await open_slot.take_slot(session, appt)
     await session.commit()
     await session.refresh(appt)
     # TASK-032 R2: retire the old reminders and plan the new ones; with the

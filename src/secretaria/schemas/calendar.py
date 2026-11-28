@@ -230,6 +230,10 @@ class CalendarEventRead(BaseModel):
     # its Pix (`deposit.pending_difference_mode == "applied"`, D-R5); null otherwise. Display text
     # only - never parse it.
     pending_change_summary: str | None = None
+    # TASK-101 ("horário em aberto"): while the clinic has released this consultation and its
+    # start is in the future, the instant the open state ends (= the start, ISO); None otherwise.
+    # The consultation keeps its status; the Portal draws it dashed orange with "Em aberto".
+    open_until: datetime | None = None
 
 
 class AppointmentCreate(BaseModel):
@@ -409,6 +413,9 @@ class AppointmentRead(BaseModel):
     # persistent appointment attribute like `deposit_status` above; it exists
     # purely so the hub can show what just happened to the money.
     deposit_outcome: str | None = None
+    # TASK-101: the instant the "em aberto" state ends (= the start) while the clinic has
+    # released this consultation; None otherwise. Same meaning as CalendarEventRead.open_until.
+    open_until: datetime | None = None
 
 
 class AppointmentWriteRead(AppointmentRead):
@@ -465,10 +472,11 @@ class CalendarHealthRead(BaseModel):
 
 
 class AppointmentRelease(BaseModel):
-    """POST /appointments/{id}/release (TASK-032 R4, spec 4.4).
+    """POST /appointments/{id}/release (TASK-032 R4, spec 4.4; TASK-101).
 
-    Freeing the slot of an unconfirmed appointment. Every flag defaults to the
-    cautious side, so a client that does not know a flag can never trigger the
+    Since TASK-101 the release leaves the consultation "em aberto" (it stays on the agenda, its
+    slot is offered to other patients, nothing is sent); the body is unchanged. Every flag
+    defaults to the cautious side, so a client that does not know a flag can never trigger the
     risky behavior by accident.
     """
 
@@ -476,10 +484,9 @@ class AppointmentRelease(BaseModel):
     acknowledge_retention: bool = False
     # The patient confirmed in the meantime; release anyway (the clinic's call).
     release_confirmed: bool = False
-    # Authorises the BILLED template notice when the patient is outside Meta's
-    # 24 h window (same meaning as AppointmentCancel.notify_outside_window).
+    # TASK-101: IGNORED - nothing is sent when the slot is released (kept for the old client).
     notify_outside_window: bool = False
-    # Optional reason quoted in the patient notice; blank = the standard sentence.
+    # TASK-101: accepted and not sent (the patient is not told at the release).
     justification: str | None = Field(default=None, max_length=1000)
 
 
@@ -557,12 +564,8 @@ class AppointmentCancelRead(AppointmentActionRead):
 
 
 class AppointmentReleaseRead(AppointmentRead):
-    """The released appointment, plus what happened to the patient notice.
-
-    `patient_notice` is one of: whatsapp_queued, whatsapp_outside_window,
-    portal_chat, portal_chat_email, no_channel, queue_unavailable, notice_failed.
-    `whatsapp_link` (TASK-032 R7) is the free `wa.me` link, only with
-    whatsapp_outside_window.
+    """The released appointment (TASK-101: still live, `open_until` set), plus what happened to
+    the patient notice - since TASK-101 always "not_attempted" (nothing is sent at the release).
     """
 
     patient_notice: str = "not_attempted"

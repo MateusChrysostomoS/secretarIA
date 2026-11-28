@@ -574,6 +574,22 @@ async def test_inside_the_window_the_notice_is_free_and_carries_the_buttons(
     assert metered == []  # free window => no meter tick
 
 
+async def test_task101_body_override_replaces_the_doctor_sentence(db, tenant, wa, metered):
+    """An open slot taken by another booking: only "Sua consulta de ... foi cancelada.", the
+    rebooking invitation and its buttons - no doctor's name, no justification."""
+    appt = await _seed(db, tenant, last_inbound=datetime.now(UTC) - timedelta(hours=2))
+    text = "Sua consulta de 08/03 às 10:00 foi cancelada."
+
+    await tasks.send_cancellation_notice(
+        {}, str(appt.tenant_id), str(appt.id), None, None, None, False, body_override=text
+    )
+
+    [sent] = wa.buttons
+    assert sent["body"].startswith(text)
+    assert "desmarcou" not in sent["body"] and "Justificativa" not in sent["body"]
+    assert [bid for bid, _ in sent["buttons"]][0] == f"rebooksame|{appt.id}"
+
+
 async def test_outside_the_window_without_authorisation_sends_nothing_but_says_so(
     db, tenant, wa, metered, capsys
 ):

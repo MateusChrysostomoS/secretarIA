@@ -404,7 +404,8 @@ async def _on_whatsapp(
             payload_buttons = (
                 release_offer.check_buttons(offer.released_appointment_id)
                 if kind == EMAIL_PATIENT_CHECK
-                else release_offer.offer_buttons(offer.released_appointment_id)
+                # TASK-101: the offer's own buttons - no "Manter" once it is not allowed.
+                else release_offer.offer_buttons_for(offer)
             )
             await client.send_template(
                 to=patient.wa_id,

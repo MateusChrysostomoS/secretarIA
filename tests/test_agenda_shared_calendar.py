@@ -549,7 +549,12 @@ async def test_the_no_agenda_exclusive_write_does_exactly_one_extra_pk_read(db):
         stop()
     agenda_reads = [s for s in seen if "FROM professionals" in s]
     assert len(agenda_reads) == 1 and "agenda_id" in agenda_reads[0]
-    assert not any("appointments" in s or "booking_holds" in s for s in seen)
+    # TASK-101: the overlap check itself carries a correlated "em aberto" EXISTS on
+    # appointments - inside the same calendar_events statement, never a statement of its own.
+    assert not any(
+        ("appointments" in s and "calendar_events" not in s) or "booking_holds" in s
+        for s in seen
+    )
 
     # The clinic's own agenda (no professional) does not even read that.
     clinic = await _clinic_calendar(db, await seed_tenant(db, name="Outra"))

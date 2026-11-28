@@ -31,7 +31,7 @@ from secretaria.models import (
 )
 from secretaria.models.deposit_release_offer import CARRY_CHECK_REFUNDED, CARRY_CHECK_UNKNOWN
 from secretaria.plugins.post_booking import enqueue_post_booking_hooks
-from secretaria.services import release_carry_check, release_offer, reminder_hooks
+from secretaria.services import open_slot, release_carry_check, release_offer, reminder_hooks
 from secretaria.services.appointment_replacement import (
     ReplacedAppointment,
     cancel_replaced_appointment,
@@ -475,6 +475,9 @@ async def _promote_booking_hold(
                         waba_token=waba_token,
                     )
                     conversation.flow_replaces_appointment_id = None
+                # TASK-101: an open consultation on this window is cancelled here - after the
+                # "Marcar outra" replacement above (the patient's own, never "taken").
+                await open_slot.take_slot(session, appointment)
     except Exception as exc:
         # The event EXISTS on Google and the row does not. Same answer the
         # flow path gives in the same situation: never tell the patient it is

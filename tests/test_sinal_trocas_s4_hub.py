@@ -24,10 +24,10 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 
-from secretaria.api.hub import calendar as hub_calendar
 from secretaria.models import AppointmentStatus, BookingHold, PixDeposit
 from secretaria.models.deposit_adjustment import DepositAdjustment
 from secretaria.models.pix_deposit import PixDepositStatus
+from secretaria.services import brain_staff
 from secretaria.services.payments import (
     adjustment_suspension,
     deposit_lifecycle,
@@ -209,7 +209,7 @@ async def test_liberar_horario_no_longer_ends_a_suspended_change(
     async def no_secretary(tenant_id):
         return None
 
-    monkeypatch.setattr(hub_calendar.brain_staff, "fetch_has_secretary", no_secretary)
+    monkeypatch.setattr(brain_staff, "fetch_has_secretary", no_secretary)
     world = await _suspended_world(db, acting, client)
 
     response = await client.post(

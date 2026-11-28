@@ -38,7 +38,7 @@ from secretaria.models import (
     Tenant,
 )
 from secretaria.models.deposit_adjustment import DepositAdjustment
-from secretaria.services import reminder_hooks
+from secretaria.services import brain_staff, reminder_hooks
 from secretaria.services.agenda_visibility import AgendaViewer
 from secretaria.services.calendar import CalendarUnavailableError, GoogleTokenRevokedError
 from secretaria.services.local_calendar import LocalCalendarService
@@ -406,7 +406,7 @@ async def test_liberar_horario_no_longer_closes_a_suspended_change(
     async def no_secretary(tenant_id):
         raise AssertionError("never asked: the release is refused before")
 
-    monkeypatch.setattr(hub_calendar.brain_staff, "fetch_has_secretary", no_secretary)
+    monkeypatch.setattr(brain_staff, "fetch_has_secretary", no_secretary)
     world = await _suspended_world(db, acting, client)
 
     response = await client.post(

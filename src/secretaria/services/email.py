@@ -733,6 +733,31 @@ _TEMPLATES: dict[str, EmailTemplate] = {
             "— {clinic_name}"
         ),
     ),
+    # TASK-101 (owner decisions 1 and 3): the clinic had left this consultation "em aberto" and
+    # another patient booked the slot. Only "cancelled" + "quer remarcar?" - no reason, no
+    # doctor's text. `link_line` arrives pre-rendered (the Portal link, or a sentence).
+    "open_slot_taken_patient": EmailTemplate(
+        subject="Sua consulta foi cancelada — {clinic_name}",
+        body=(
+            "Olá!\n\n"
+            "Sua consulta de {when} na {clinic_name} foi cancelada.\n\n"
+            "Quer remarcar? Abra a sua conversa com a clínica:\n"
+            "{link_line}\n\n"
+            "— {clinic_name}"
+        ),
+    ),
+    # The same, when the patient had PAID the sinal: remarcar or receber o sinal de volta.
+    "open_slot_taken_paid_patient": EmailTemplate(
+        subject="Sua consulta foi cancelada — {clinic_name}",
+        body=(
+            "Olá!\n\n"
+            "Sua consulta de {when} na {clinic_name} foi cancelada.\n\n"
+            "Como você já pagou o sinal, escolha na sua conversa com a clínica se quer remarcar "
+            "ou receber o sinal de volta:\n"
+            "{link_line}\n\n"
+            "— {clinic_name}"
+        ),
+    ),
     # TASK-085 R (D-R14): the clinic changed a price and this consultation's sinal moves. NO
     # amount in the e-mail: it is computed when the patient OPENS the link (the price in force
     # then), and the first message of the conversation is the action (Pix, refund question, ...).

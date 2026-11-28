@@ -25,6 +25,7 @@ from pseudonymize_core import has_unresolved_tokens
 from secretaria.ai.formatter import whatsapp_markup
 from secretaria.config import get_settings
 from secretaria.core.logging import get_logger
+from secretaria.services import open_slot
 from secretaria.services.availability import (
     booking_buffer_minutes,
     buffer_taken_at_confirm,
@@ -1205,6 +1206,8 @@ async def _persist_appointment(
                     attendee_name=attendee_name or None,
                 )
                 session.add(appointment)
+                # TASK-101: an open consultation on this window is cancelled here.
+                await open_slot.take_slot(session, appointment)
                 # TASK-032 R2: read the clinic's reminder switch in this same
                 # transaction; the hook itself runs after the commit, below.
                 plan_reminders = reminder_hooks.enabled_for(await session.get(Tenant, tenant_id))
