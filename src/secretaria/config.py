@@ -270,6 +270,12 @@ class Settings(BaseSettings):
     RATE_LIMIT_WINDOW_SECONDS: int = 60
     RATE_LIMIT_SILENCE_SECONDS: int = 300
 
+    # Portal worker admission, shared across worker processes via Redis.
+    PORTAL_RATE_LIMIT_MAX_MESSAGES: int = Field(default=10, gt=0)
+    PORTAL_RATE_LIMIT_UNVERIFIED_MAX_MESSAGES: int = Field(default=60, gt=0)
+    PORTAL_RATE_LIMIT_WINDOW_SECONDS: int = Field(default=60, gt=0)
+    PORTAL_RATE_LIMIT_SILENCE_SECONDS: int = Field(default=60, gt=0)
+
     # --- Admin endpoint ---
     # Shared secret required on the X-Admin-Token header for POST /admin/reset.
     # Leave empty to keep the endpoint disabled (returns 503).

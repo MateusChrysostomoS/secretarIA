@@ -1,11 +1,14 @@
 """inbound - split out of workers/tasks.py (TASK-023)."""
 
-from uuid import UUID
+from hashlib import sha256
+from uuid import UUID, uuid4
 
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from secretaria.config import Settings, get_settings
 from secretaria.core.attachments import attachment_body
 from secretaria.core.database import async_session_factory
 from secretaria.core.logging import get_logger
@@ -25,6 +28,7 @@ from secretaria.services.channel_sender import (
 )
 from secretaria.services.flow_router import calendar_day_row_id
 from secretaria.services.payments.service_change import CHOICE_ACTIONS, REFUND_ACTIONS
+from secretaria.services.pending_identity import IdentityState, probe_identity
 from secretaria.services.release_offer import RELEASE_OFFER_ACTIONS
 from secretaria.services.reminder_text import REMINDER_ROW_ACTIONS
 from secretaria.workers.orchestrator import (
@@ -45,6 +49,80 @@ from secretaria.workers.turn_router import (
 )
 
 logger = get_logger(__name__)
+
+# Use Redis's clock and update each bucket atomically across worker processes.
+# The silence key preserves the count at the time the bucket was exceeded.
+_ADMIT_PORTAL_MESSAGE = """
+local silence_count = redis.call('GET', KEYS[2])
+if silence_count then
+    return {0, tonumber(silence_count), 0}
+end
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+local window = tonumber(ARGV[2]) * 1000
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window)
+local count = redis.call('ZCARD', KEYS[1])
+if count >= tonumber(ARGV[1]) then
+    redis.call('SET', KEYS[2], count, 'EX', ARGV[3])
+    return {0, count, 1}
+end
+redis.call('ZADD', KEYS[1], now, ARGV[4])
+redis.call('PEXPIRE', KEYS[1], window)
+return {1, count + 1, 0}
+"""
+
+
+async def _portal_bucket_allows(
+    redis, *, tenant_id: UUID, key: str, limit: int, settings: Settings
+) -> bool:
+    allowed, count, entered_silence = await redis.eval(
+        _ADMIT_PORTAL_MESSAGE,
+        2,
+        f"{key}:window",
+        f"{key}:silence",
+        limit,
+        settings.PORTAL_RATE_LIMIT_WINDOW_SECONDS,
+        settings.PORTAL_RATE_LIMIT_SILENCE_SECONDS,
+        uuid4().hex,
+    )
+    if entered_silence:
+        logger.info("portal_rate_limited", tenant_id=str(tenant_id), count=count)
+    return bool(allowed)
+
+
+async def _admit_portal_message(redis, tenant_id: UUID, external_id: str) -> bool:
+    if redis is None:
+        logger.warning("portal_rate_limit_unavailable", tenant_id=str(tenant_id))
+        return False
+
+    settings = get_settings()
+    # The hash avoids placing the raw patient handle in Redis. The braces
+    # colocate each tenant's keys when Redis uses hash slots.
+    scope = f"ratelimit:portal:{{{tenant_id}}}"
+    subject = sha256(external_id.encode()).hexdigest()
+    try:
+        if not await _portal_bucket_allows(
+            redis,
+            tenant_id=tenant_id,
+            key=f"{scope}:subject:{subject}",
+            limit=settings.PORTAL_RATE_LIMIT_MAX_MESSAGES,
+            settings=settings,
+        ):
+            return False
+        # Consent and existing local patient rows do not prove Portal identity.
+        # Only brain-api's explicit verification exempts a visit from the clinic cap.
+        if await probe_identity(tenant_id, external_id) is IdentityState.VERIFIED:
+            return True
+        return await _portal_bucket_allows(
+            redis,
+            tenant_id=tenant_id,
+            key=f"{scope}:unverified",
+            limit=settings.PORTAL_RATE_LIMIT_UNVERIFIED_MAX_MESSAGES,
+            settings=settings,
+        )
+    except RedisError:
+        logger.warning("portal_rate_limit_unavailable", tenant_id=str(tenant_id))
+        return False
 
 
 # How far back a Brain-Message tap may reach: the option must be on one of
@@ -353,8 +431,19 @@ async def process_brain_message_inbound(
     connection open for seconds of model latency - so the new channel follows it
     rather than taking an exception for itself.
     """
+    tenant = UUID(tenant_id)
+    redis = ctx.get("redis")
+    # arq supplies job_id on every execution. The attachment branch has its
+    # own quota before upload and ends in a fixed receipt, including captions.
+    if (
+        "job_id" in ctx
+        and attachment is None
+        and not await _admit_portal_message(redis, tenant, external_id)
+    ):
+        return
+
     reply = await _persist_brain_message_inbound(
-        tenant_id=UUID(tenant_id),
+        tenant_id=tenant,
         external_id=external_id,
         text=text,
         patient_name=patient_name,
@@ -363,4 +452,4 @@ async def process_brain_message_inbound(
         attachment=attachment,
     )
     if reply is not None:
-        await _send_bot_reply(reply, redis=ctx.get("redis"))
+        await _send_bot_reply(reply, redis=redis)

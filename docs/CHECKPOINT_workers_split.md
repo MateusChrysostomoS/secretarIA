@@ -2,6 +2,8 @@
 
 Estado: construído e commitado no branch `task/TASK-023-split-workers`; **não** integrado em `main`, **não** deployado.
 
+A TASK-099 adicionou [a cota de mensagens do Portal](CHECKPOINT_portal_limite_turnos.md) antes do processamento do turno.
+
 ## 1. Objetivo e o que não mudou
 
 `workers/tasks.py` (8.788 linhas, 165 nomes) foi dividido por responsabilidade e por canal. Só movimentação: corpo,
