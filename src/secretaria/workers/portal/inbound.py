@@ -3,7 +3,6 @@
 from hashlib import sha256
 from uuid import UUID, uuid4
 
-from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -51,11 +50,13 @@ from secretaria.workers.turn_router import (
 logger = get_logger(__name__)
 
 # Use Redis's clock and update each bucket atomically across worker processes.
-# The silence key preserves the count at the time the bucket was exceeded.
+# The silence key preserves the count at the time the bucket was exceeded and
+# returns its remaining lifetime in ms so auxiliary flood caches expire with it.
 _ADMIT_PORTAL_MESSAGE = """
 local silence_count = redis.call('GET', KEYS[2])
 if silence_count then
-    return {0, tonumber(silence_count), 0}
+    local ttl_ms = redis.call('PTTL', KEYS[2])
+    return {0, tonumber(silence_count), 0, ttl_ms}
 end
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
@@ -63,66 +64,139 @@ local window = tonumber(ARGV[2]) * 1000
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window)
 local count = redis.call('ZCARD', KEYS[1])
 if count >= tonumber(ARGV[1]) then
-    redis.call('SET', KEYS[2], count, 'EX', ARGV[3])
-    return {0, count, 1}
+    local silence = tonumber(ARGV[3])
+    if silence > 0 then
+        redis.call('SET', KEYS[2], count, 'EX', silence)
+        return {0, count, 1, silence * 1000}
+    end
+    return {0, count, 1, 0}
 end
 redis.call('ZADD', KEYS[1], now, ARGV[4])
 redis.call('PEXPIRE', KEYS[1], window)
-return {1, count + 1, 0}
+return {1, count + 1, 0, 0}
 """
+
+# Verified Portal identities are monotonic (once an e-mail is proven at brain-api
+# it does not revert to pending); caching avoids an internal HTTP round-trip on
+# every conversational turn of a logged-in patient.
+_PORTAL_VERIFIED_CACHE_TTL_SECONDS = 300
 
 
 async def _portal_bucket_allows(
-    redis, *, tenant_id: UUID, key: str, limit: int, settings: Settings
-) -> bool:
-    allowed, count, entered_silence = await redis.eval(
+    redis,
+    *,
+    tenant_id: UUID,
+    key: str,
+    bucket_scope: str,
+    limit: int,
+    settings: Settings,
+) -> tuple[bool, int]:
+    allowed, count, entered_silence, silence_ttl_ms = await redis.eval(
         _ADMIT_PORTAL_MESSAGE,
         2,
         f"{key}:window",
         f"{key}:silence",
         limit,
         settings.PORTAL_RATE_LIMIT_WINDOW_SECONDS,
-        settings.PORTAL_RATE_LIMIT_SILENCE_SECONDS,
+        max(settings.PORTAL_RATE_LIMIT_SILENCE_SECONDS, 0),
         uuid4().hex,
     )
     if entered_silence:
-        logger.info("portal_rate_limited", tenant_id=str(tenant_id), count=count)
-    return bool(allowed)
+        logger.info(
+            "portal_rate_limited",
+            tenant_id=str(tenant_id),
+            scope=bucket_scope,
+            count=count,
+        )
+    return bool(allowed), max(int(silence_ttl_ms), 0)
 
 
 async def _admit_portal_message(redis, tenant_id: UUID, external_id: str) -> bool:
-    if redis is None:
-        logger.warning("portal_rate_limit_unavailable", tenant_id=str(tenant_id))
-        return False
+    """Sliding-window inbound rate limit for Brain-Message text/tap turns.
+
+    Mirrors `workers/whatsapp/rate_limit.py::_is_rate_limited` in two ways:
+    - Silence on flood: returns False so the caller drops the turn before writing
+      an inbound Message row or invoking any LLM/flow path.
+    - Fail-open on Redis absence/error: an accepted 202 job must never silently
+      lose a real patient's message when Redis is absent (tests) or hiccups.
+    """
+    if redis is None or not hasattr(redis, "eval"):
+        return True
 
     settings = get_settings()
+    window = settings.PORTAL_RATE_LIMIT_WINDOW_SECONDS
+    max_per_patient = settings.PORTAL_RATE_LIMIT_MAX_MESSAGES
+    max_unverified = settings.PORTAL_RATE_LIMIT_UNVERIFIED_MAX_MESSAGES
+    if window <= 0 or (max_per_patient <= 0 and max_unverified <= 0):
+        return True
+
     # The hash avoids placing the raw patient handle in Redis. The braces
     # colocate each tenant's keys when Redis uses hash slots.
     scope = f"ratelimit:portal:{{{tenant_id}}}"
     subject = sha256(external_id.encode()).hexdigest()
+    verified_key = f"{scope}:verified:{subject}"
+    blocked_unclaimed_key = f"{scope}:blocked_unclaimed:{subject}"
     try:
-        if not await _portal_bucket_allows(
-            redis,
-            tenant_id=tenant_id,
-            key=f"{scope}:subject:{subject}",
-            limit=settings.PORTAL_RATE_LIMIT_MAX_MESSAGES,
-            settings=settings,
-        ):
+        if max_per_patient > 0:
+            allowed, _ = await _portal_bucket_allows(
+                redis,
+                tenant_id=tenant_id,
+                key=f"{scope}:subject:{subject}",
+                bucket_scope="patient",
+                limit=max_per_patient,
+                settings=settings,
+            )
+            if not allowed:
+                return False
+
+        if max_unverified <= 0:
+            return True
+
+        if await redis.exists(verified_key):
+            return True
+        # An unclaimed visit blocked during clinic silence never ran a turn that
+        # could claim an e-mail, so it cannot verify until silence ends.
+        if await redis.exists(blocked_unclaimed_key):
             return False
+
+        try:
+            state = await probe_identity(tenant_id, external_id)
+        except Exception as exc:
+            logger.warning(
+                "portal_rate_limit_identity_probe_failed",
+                tenant_id=str(tenant_id),
+                error_type=type(exc).__name__,
+            )
+            state = IdentityState.UNAVAILABLE
+
         # Consent and existing local patient rows do not prove Portal identity.
         # Only brain-api's explicit verification exempts a visit from the clinic cap.
-        if await probe_identity(tenant_id, external_id) is IdentityState.VERIFIED:
+        if state is IdentityState.VERIFIED:
+            await redis.set(verified_key, "1", ex=_PORTAL_VERIFIED_CACHE_TTL_SECONDS)
             return True
-        return await _portal_bucket_allows(
+
+        allowed, silence_ttl_ms = await _portal_bucket_allows(
             redis,
             tenant_id=tenant_id,
             key=f"{scope}:unverified",
-            limit=settings.PORTAL_RATE_LIMIT_UNVERIFIED_MAX_MESSAGES,
+            bucket_scope="clinic_unverified",
+            limit=max_unverified,
             settings=settings,
         )
-    except RedisError:
-        logger.warning("portal_rate_limit_unavailable", tenant_id=str(tenant_id))
-        return False
+        if (
+            not allowed
+            and silence_ttl_ms > 0
+            and state in (IdentityState.PENDING_UNCLAIMED, IdentityState.UNKNOWN)
+        ):
+            await redis.set(blocked_unclaimed_key, "1", px=silence_ttl_ms)
+        return allowed
+    except Exception as exc:
+        logger.warning(
+            "portal_rate_limit_check_failed",
+            tenant_id=str(tenant_id),
+            error_type=type(exc).__name__,
+        )
+        return True
 
 
 # How far back a Brain-Message tap may reach: the option must be on one of
@@ -433,13 +507,10 @@ async def process_brain_message_inbound(
     """
     tenant = UUID(tenant_id)
     redis = ctx.get("redis")
-    # arq supplies job_id on every execution. The attachment branch has its
-    # own quota before upload and ends in a fixed receipt, including captions.
-    if (
-        "job_id" in ctx
-        and attachment is None
-        and not await _admit_portal_message(redis, tenant, external_id)
-    ):
+    # The attachment branch has its own pre-upload quota and ends in a fixed
+    # receipt (including captions), never reaching the LLM; skipping here avoids
+    # orphaning bytes the API already stored in R2.
+    if attachment is None and not await _admit_portal_message(redis, tenant, external_id):
         return
 
     reply = await _persist_brain_message_inbound(
