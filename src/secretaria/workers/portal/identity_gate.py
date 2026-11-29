@@ -200,7 +200,7 @@ async def run_identity_gate(
         )
         held = await live_hold_in(session, conversation.id)
         if held is None and pre_consent:
-            # The KNOWN-address wait (`_continue_after_email_claim`): asked before
+            # A code wait persisted by an older worker: asked before
             # consent, so there is no appointment and no hold behind it. Dropping it here
             # used to send a returning patient into the NEW-visitor LGPD notice, one stray
             # message away from their account. The card is repeated instead and the

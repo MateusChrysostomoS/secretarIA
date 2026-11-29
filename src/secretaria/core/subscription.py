@@ -205,10 +205,9 @@ async def verify_subscription_token(token: str, *, fresh: bool = False) -> Subsc
 
     role, is_owner, is_manager = _parse_role_claims(body)
     raw_scope = body.get("agenda_scope")
-    agenda_scope = (
-        raw_scope if isinstance(raw_scope, str) and raw_scope in _AGENDA_SCOPES else None
-    )
-    if raw_scope is not None and agenda_scope is None:
+    known_scope = isinstance(raw_scope, str) and raw_scope in _AGENDA_SCOPES
+    agenda_scope = raw_scope if known_scope else AGENDA_SCOPE_OWN
+    if raw_scope is not None and not known_scope:
         logger.warning("subscription_verify_unknown_agenda_scope")
     claim = SubscriptionClaim(
         tenant_id=tenant_id,

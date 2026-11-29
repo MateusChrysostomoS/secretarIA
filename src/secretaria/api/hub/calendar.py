@@ -821,7 +821,11 @@ async def _read_agendas(sources: list[_AgendaSource], start: datetime, end: date
                 continue
             if event_id:
                 seen.add(event_id)
-            events.append({**event, "calendar_backend": backend})
+            events.append({
+                **event,
+                "calendar_backend": backend,
+                "source_professional_id": source.professional_id,
+            })
     if len(sources) > 1:
         events.sort(key=_event_start)
     return events
@@ -987,6 +991,11 @@ async def list_events(
     # At most ONE tenant-scoped query for the page's doctor names; a professional id
     # of another clinic on a row never resolves (shown as no doctor).
     owner_ids = {row.professional_id for row in booked.values() if row.professional_id}
+    owner_ids.update(
+        event["source_professional_id"]
+        for event in events
+        if event.get("source_professional_id") is not None
+    )
     professional_names: dict[UUID, str] = {}
     if owner_ids:
         named = await session.execute(
@@ -1074,7 +1083,8 @@ async def list_events(
             else None
         )
         state = reminder_schedule.display_state(row, current) if row is not None else None
-        owner_name = professional_names.get(row.professional_id) if row is not None else None
+        owner_id = row.professional_id if row is not None else e.get("source_professional_id")
+        owner_name = professional_names.get(owner_id)
         waived = failure_reason.coerce(row.deposit_waived_reason) if row is not None else None
         reads.append(
             CalendarEventRead(
@@ -1095,7 +1105,7 @@ async def list_events(
                 if state is not None
                 else None,
                 reminders=[_reminder_read(r) for r in current] if current is not None else None,
-                professional_id=str(row.professional_id) if owner_name is not None else None,
+                professional_id=str(owner_id) if owner_name is not None else None,
                 professional_name=owner_name,
                 service=row.appointment_type if row is not None else None,
                 attendee_name=row.attendee_name if row is not None else None,

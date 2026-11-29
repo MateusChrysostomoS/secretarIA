@@ -40,12 +40,15 @@ class FakeMeta:
         self.exchange_status = exchange_status
         self.exchange_body = {"access_token": TOKEN} if exchange_body is None else exchange_body
         self.subscribe_status = subscribe_status
+        self.numbers = [{"id": PHONE}]
         self.unreachable = False
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         if self.unreachable:
             raise httpx.ConnectError("down", request=request)
+        if request.url.path.endswith(f"/{WABA}/phone_numbers"):
+            return httpx.Response(200, json={"data": self.numbers})
         if request.url.path.endswith("/oauth/access_token"):
             return httpx.Response(self.exchange_status, json=self.exchange_body)
         if request.url.path.endswith(f"/{WABA}/subscribed_apps"):
@@ -118,7 +121,9 @@ async def test_connects_exchanging_the_code_and_subscribing_the_waba(db, meta):
         assert tenant.connected_at is not None
         assert await get_waba_token(session, tenant.id) == TOKEN
 
-    exchange, subscribe = meta.requests
+    exchange, verification, subscribe = meta.requests
+    assert verification.url.path.endswith(f"/{WABA}/phone_numbers")
+    assert verification.headers["Authorization"] == f"Bearer {TOKEN}"
     assert exchange.method == "GET"
     assert exchange.url.path.endswith("/oauth/access_token")
     assert exchange.url.params["client_id"] == "app-123"
@@ -216,6 +221,18 @@ async def test_unconfigured_app_fails_without_calling_meta(db, meta, monkeypatch
             await _complete(session, tenant)
         assert caught.value.code == "code_exchange_failed"
     assert meta.requests == []
+
+
+async def test_meta_must_confirm_the_number_before_subscription(db, meta):
+    meta.numbers = []
+    async with db() as session:
+        tenant = await _tenant(session)
+        with pytest.raises(ConnectError) as caught:
+            await _complete(session, tenant)
+        await session.commit()
+        assert caught.value.code == "phone_number_not_verified"
+        await _assert_nothing_stored(session, tenant)
+    assert all(not request.url.path.endswith("/subscribed_apps") for request in meta.requests)
 
 
 async def test_waba_subscription_failure_stores_nothing(db, meta):

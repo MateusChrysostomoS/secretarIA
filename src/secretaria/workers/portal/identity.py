@@ -31,7 +31,6 @@ from secretaria.services.pending_identity import (
     IDENTITY_BACK_ACTION,
     IDENTITY_CHANGE_EMAIL_ACTION,
     IDENTITY_RESEND_ACTION,
-    ClaimResult,
     IdentityState,
     RequestCodeOutcome,
     RequestCodeResult,
@@ -80,7 +79,7 @@ async def _send_code_notice(
 ) -> None:
     """The code notice, as the button card, naming the masked inbox.
 
-    `pre_consent` picks the KNOWN-ADDRESS wording
+    `pre_consent` picks wording for a pre-consent code wait
     (`existing_account_code_body`): a code asked before consent, for an
     e-mail that already had an account, with no appointment to mention. It
     also picks the two-button card (`EXISTING_ACCOUNT_CODE_BUTTONS`, owner,
@@ -171,55 +170,11 @@ async def _code_appointment_stands_in(
 
 async def _continue_after_email_claim(
     reply: _ReplyContext,
-    claim: ClaimResult,
     *,
     tenant: Tenant,
     waba_token: str | None,
 ) -> None:
-    """Pick the question that follows an acknowledged e-mail, before consent.
-
-    The e-mail is what tells a new visitor from a known one (owner,
-    2026-09-20), so this is the Portal half of the name step's channel
-    decision — the WhatsApp half is `_asks_name_at_first_contact`.
-
-      * `account_exists` -> NO name question: the code, straight away, on the
-        existing three-button card, naming the inbox with the mask brain-api
-        returned on the claim (falling back to the one the code request
-        returns — brain-api guarantees they are the same string). The wait
-        reuses AWAITING_EMAIL_CODE and `verify_code` as they are; what differs
-        is only what a success and a dead end lead to, and that is decided by
-        consent (`_finish_account_code_before_consent`), not by a new state.
-        If the code could not be mailed there is nothing to wait for: the
-        conversation carries on to the LGPD notice, still without asking a
-        known person their name.
-      * a new address -> AWAITING_NAME and the name question; the LGPD notice
-        follows the answer (`name_captured`).
-    """
-    if claim.account_exists:
-        result = RequestCodeResult(RequestCodeOutcome.UNAVAILABLE)
-        if reply.tenant_id is not None:
-            result = await request_code(reply.tenant_id, reply.patient_ref)
-        if result.outcome is RequestCodeOutcome.SENT:
-            await _write_flow_state(reply.conversation_id, FlowState.AWAITING_EMAIL_CODE)
-            await _send_code_notice(
-                reply,
-                tenant=tenant,
-                waba_token=waba_token,
-                email_masked=claim.email_masked or result.email_masked,
-                event="existing_account_code_requested",
-                pre_consent=True,
-            )
-            return
-        logger.warning(
-            "existing_account_code_unavailable",
-            outcome=result.outcome.value,
-            conversation_id=str(reply.conversation_id),
-            tenant_id=str(reply.tenant_id),
-        )
-        await _write_flow_state(reply.conversation_id, FlowState.IDLE)
-        await _send_consent_notice(reply, tenant=tenant, waba_token=waba_token)
-        return
-
+    """Use the same name and consent flow for every unproven address."""
     await _write_flow_state(reply.conversation_id, FlowState.AWAITING_NAME)
     # With "📩 Mudar e-mail": the address was typed a message ago and may be wrong.
     await _send_name_question(
@@ -233,7 +188,6 @@ async def _continue_after_email_claim(
 
 async def _continue_after_email_change(
     reply: _ReplyContext,
-    claim: ClaimResult,
     *,
     tenant: Tenant,
     waba_token: str | None,
@@ -261,7 +215,7 @@ async def _continue_after_email_change(
             reply,
             tenant=tenant,
             waba_token=waba_token,
-            email_masked=result.email_masked or claim.email_masked,
+            email_masked=result.email_masked,
             event="pending_email_changed_code_sent",
         )
         return

@@ -259,9 +259,7 @@ async def test_provision_tenant_creates_with_caller_supplied_id(client: AsyncCli
     assert tenant.is_active is False
 
 
-async def test_provision_tenant_is_idempotent_no_mutation_on_retry(
-    client: AsyncClient, db
-) -> None:
+async def test_provision_tenant_is_idempotent_no_mutation_on_retry(client: AsyncClient, db) -> None:
     tenant_id = uuid4()
     first = await client.post(
         "/internal/tenants",
@@ -301,17 +299,29 @@ async def test_provision_tenant_defaults_timezone_when_omitted(client: AsyncClie
 # --------------------------------------------------------------------------
 
 
-async def test_whatsapp_connection_unknown_tenant_is_404(client: AsyncClient) -> None:
+@pytest.fixture
+def meta_number_confirmed(monkeypatch):
+    from secretaria.services import whatsapp_connect
+
+    async def confirms(*args):
+        return True
+
+    monkeypatch.setattr(whatsapp_connect, "token_controls_number", confirms)
+
+
+async def test_whatsapp_connection_unknown_tenant_is_404(
+    client: AsyncClient, meta_number_confirmed
+) -> None:
     response = await client.post(
         f"/internal/tenants/{uuid4()}/whatsapp-connection",
-        json={"phone_number_id": "555"},
+        json={"phone_number_id": "555", "waba_id": "111", "access_token": "test-token"},
         headers=HEADERS,
     )
     assert response.status_code == 404
 
 
 async def test_whatsapp_connection_connects_and_sets_connected_at(
-    client: AsyncClient, db
+    client: AsyncClient, db, meta_number_confirmed
 ) -> None:
     tenant = await _seed_tenant(db)
     response = await client.post(
@@ -324,21 +334,25 @@ async def test_whatsapp_connection_connects_and_sets_connected_at(
 
     async with db() as session:
         refreshed = await session.get(Tenant, tenant.id)
-        connected = await session.scalar(
-            select(Tenant.connected_at).where(Tenant.id == tenant.id)
-        )
+        connected = await session.scalar(select(Tenant.connected_at).where(Tenant.id == tenant.id))
     assert refreshed.phone_number_id == "5511900001111"
     assert refreshed.waba_id == "waba-1"
     assert connected is not None
 
 
-async def test_whatsapp_connection_stores_token_encrypted(client: AsyncClient, db) -> None:
+async def test_whatsapp_connection_stores_token_encrypted(
+    client: AsyncClient, db, meta_number_confirmed
+) -> None:
     from secretaria.services.tenant_config import get_waba_token, has_waba_token
 
     tenant = await _seed_tenant(db)
     response = await client.post(
         f"/internal/tenants/{tenant.id}/whatsapp-connection",
-        json={"phone_number_id": "5511900002222", "access_token": "super-secret-token"},
+        json={
+            "phone_number_id": "5511900002222",
+            "waba_id": "111",
+            "access_token": "super-secret-token",
+        },
         headers=HEADERS,
     )
     assert response.status_code == 200
@@ -349,22 +363,26 @@ async def test_whatsapp_connection_stores_token_encrypted(client: AsyncClient, d
         assert await get_waba_token(session, tenant.id) == "super-secret-token"
 
 
-async def test_whatsapp_connection_conflict_when_number_taken(client: AsyncClient, db) -> None:
+async def test_whatsapp_connection_conflict_when_number_taken(
+    client: AsyncClient, db, meta_number_confirmed
+) -> None:
     await _seed_tenant(db, phone_number_id="5511900003333")
     other = await _seed_tenant(db)
 
     response = await client.post(
         f"/internal/tenants/{other.id}/whatsapp-connection",
-        json={"phone_number_id": "5511900003333"},
+        json={"phone_number_id": "5511900003333", "waba_id": "111", "access_token": "test-token"},
         headers=HEADERS,
     )
     assert response.status_code == 409
     assert response.json()["detail"] == "phone_number_conflict"
 
 
-async def test_whatsapp_connection_idempotent_for_same_values(client: AsyncClient, db) -> None:
+async def test_whatsapp_connection_idempotent_for_same_values(
+    client: AsyncClient, db, meta_number_confirmed
+) -> None:
     tenant = await _seed_tenant(db)
-    body = {"phone_number_id": "5511900004444", "waba_id": "waba-x"}
+    body = {"phone_number_id": "5511900004444", "waba_id": "111", "access_token": "test-token"}
 
     first = await client.post(
         f"/internal/tenants/{tenant.id}/whatsapp-connection", json=body, headers=HEADERS
@@ -380,6 +398,50 @@ async def test_whatsapp_connection_idempotent_for_same_values(client: AsyncClien
     async with db() as session:
         refreshed = await session.get(Tenant, tenant.id)
     assert refreshed.connected_at == first_connected_at  # preserved, not bumped
+
+
+@pytest.mark.parametrize("resource", ["appointments", "patients"])
+async def test_scoped_calendar_lists_only_the_professionals_rows(client, db, resource):
+    from secretaria.models import Appointment, Patient
+
+    tenant = await _seed_tenant(db)
+    other_tenant = await _seed_tenant(db)
+    async with db() as session:
+        first = Professional(tenant_id=tenant.id, name="First")
+        second = Professional(tenant_id=tenant.id, name="Second")
+        foreign = Professional(tenant_id=other_tenant.id, name="Foreign")
+        session.add_all([first, second, foreign])
+
+        ids = {}
+        for clinician, clinic in [(first, tenant), (second, tenant), (foreign, other_tenant)]:
+            patient = Patient(
+                tenant_id=clinic.id, channel="brain_message", external_id=str(uuid4())
+            )
+            session.add(patient)
+            await session.flush()
+            appointment = Appointment(
+                tenant_id=clinic.id,
+                patient_id=patient.id,
+                professional_id=clinician.id,
+                google_event_id=str(uuid4()),
+            )
+            session.add(appointment)
+            await session.flush()
+            ids[clinician.id] = str(appointment.id if resource == "appointments" else patient.id)
+        await session.commit()
+
+    response = await client.get(
+        f"/internal/tenants/{tenant.id}/professionals/{first.id}/{resource}",
+        headers=HEADERS,
+    )
+    assert response.status_code == 200
+    assert [row["id"] for row in response.json()["data"]] == [ids[first.id]]
+    response = await client.get(
+        f"/internal/tenants/{tenant.id}/professionals/{foreign.id}/{resource}",
+        headers=HEADERS,
+    )
+    assert response.status_code == 200
+    assert response.json() == {"data": []}
 
 
 # --------------------------------------------------------------------------

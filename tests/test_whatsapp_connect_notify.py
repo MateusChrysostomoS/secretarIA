@@ -137,6 +137,8 @@ def hub(db, monkeypatch):
     install_fake_brain_api(monkeypatch)
 
     def meta(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(f"/{WABA}/phone_numbers"):
+            return httpx.Response(200, json={"data": [{"id": PHONE}]})
         if request.url.path.endswith("/oauth/access_token"):
             return httpx.Response(200, json={"access_token": "EAAG-token"})
         return httpx.Response(200, json={"success": True})

@@ -157,7 +157,8 @@ async def provision_tenant(
     summary="Wire a tenant's WhatsApp connection (internal)",
     description=(
         "Sets phone_number_id/waba_id/connected_at; stores the access token via "
-        "set_waba_token when provided. 404 unknown tenant; 409 phone_number_conflict "
+        "set_waba_token after Meta confirms the number belongs to the WABA. "
+        "404 unknown tenant; 409 phone_number_conflict "
         "when another tenant already holds that phone_number_id. Idempotent for the "
         "same values."
     ),
@@ -171,6 +172,14 @@ async def whatsapp_connection(
     body: WhatsappConnectionIn,
     session: AsyncSession = Depends(get_session),
 ) -> WhatsappConnectionOut:
+    from secretaria.services.whatsapp_connect import token_controls_number
+
+    if (
+        not body.waba_id
+        or not body.access_token
+        or not await token_controls_number(body.waba_id, body.phone_number_id, body.access_token)
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "phone_number_not_verified")
     outcome = await provisioning.connect_whatsapp(
         session,
         tenant_id=tenant_id,

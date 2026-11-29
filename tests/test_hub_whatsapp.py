@@ -77,6 +77,8 @@ class FakeMeta:
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if request.url.path.endswith(f"/{WABA}/phone_numbers"):
+            return httpx.Response(200, json={"data": [{"id": PHONE}]})
         if request.url.path.endswith("/oauth/access_token"):
             return httpx.Response(self.exchange_status, json={"access_token": TOKEN})
         return httpx.Response(200, json={"success": True})
