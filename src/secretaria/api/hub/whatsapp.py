@@ -38,6 +38,7 @@ from secretaria.services import operating_channel, whatsapp_connect
 from secretaria.services.whatsapp_connect import (
     CODE_EXCHANGE_FAILED,
     PHONE_NUMBER_CONFLICT,
+    PHONE_NUMBER_NOT_VERIFIED,
     WABA_SUBSCRIBE_FAILED,
     ConnectError,
 )
@@ -66,6 +67,10 @@ _FAILURES: dict[str, tuple[int, str]] = {
     CODE_EXCHANGE_FAILED: (
         status.HTTP_502_BAD_GATEWAY,
         "Não foi possível confirmar a conexão com a Meta. Tente conectar de novo.",
+    ),
+    PHONE_NUMBER_NOT_VERIFIED: (
+        status.HTTP_403_FORBIDDEN,
+        "A Meta não confirmou que esse número pertence à conta conectada.",
     ),
     WABA_SUBSCRIBE_FAILED: (
         status.HTTP_502_BAD_GATEWAY,

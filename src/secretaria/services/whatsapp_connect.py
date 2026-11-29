@@ -26,6 +26,7 @@ is recorded.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -49,6 +50,7 @@ logger = get_logger(__name__)
 CODE_EXCHANGE_FAILED = "code_exchange_failed"
 WABA_SUBSCRIBE_FAILED = "waba_subscribe_failed"
 PHONE_NUMBER_CONFLICT = "phone_number_conflict"
+PHONE_NUMBER_NOT_VERIFIED = "phone_number_not_verified"
 
 _TOKEN_EXCHANGE_PATH = "/oauth/access_token"
 _TIMEOUT_SECONDS = 10.0
@@ -61,6 +63,7 @@ _AsyncClient = httpx.AsyncClient
 __all__ = [
     "CODE_EXCHANGE_FAILED",
     "PHONE_NUMBER_CONFLICT",
+    "PHONE_NUMBER_NOT_VERIFIED",
     "WABA_SUBSCRIBE_FAILED",
     "ConnectError",
     "complete_attempt",
@@ -122,6 +125,43 @@ async def exchange_code_for_token(code: str) -> str | None:
         logger.warning("whatsapp_connect_exchange_malformed_response")
         return None
     return token
+
+
+
+async def token_controls_number(waba_id: str, phone_number_id: str, access_token: str) -> bool:
+    """Check the WABA's phone-number edge using only the clinic's exchanged token."""
+    if not all(value.isascii() and value.isdecimal() for value in (waba_id, phone_number_id)):
+        return False
+    params = {"fields": "id", "limit": "100"}
+    try:
+        async with asyncio.timeout(_TIMEOUT_SECONDS), _graph_client() as client:
+            for _ in range(10):
+                response = await client.get(
+                    f"/{waba_id}/phone_numbers",
+                    params=params,
+                    headers={"Authorization": f"Bearer {access_token}"},
+                )
+                if response.status_code != 200:
+                    return False
+                page = response.json()
+                if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+                    return False
+                if any(
+                    isinstance(number, dict) and number.get("id") == phone_number_id
+                    for number in page["data"]
+                ):
+                    return True
+                paging = page.get("paging")
+                if not isinstance(paging, dict) or not paging.get("next"):
+                    return False
+                cursors = paging.get("cursors")
+                after = cursors.get("after") if isinstance(cursors, dict) else None
+                if not isinstance(after, str) or not after or after == params.get("after"):
+                    return False
+                params["after"] = after
+    except (httpx.HTTPError, ValueError, TimeoutError):
+        logger.warning("meta_number_verification_unavailable")
+    return False
 
 
 async def subscribe_app_to_waba(waba_id: str, access_token: str) -> bool:
@@ -222,6 +262,9 @@ async def complete_attempt(
     access_token = await exchange_code_for_token(code)
     if access_token is None:
         raise await _fail(attempt, CODE_EXCHANGE_FAILED)
+
+    if not await token_controls_number(waba_id, phone_number_id, access_token):
+        raise await _fail(attempt, PHONE_NUMBER_NOT_VERIFIED)
 
     if not await subscribe_app_to_waba(waba_id, access_token):
         raise await _fail(attempt, WABA_SUBSCRIBE_FAILED)

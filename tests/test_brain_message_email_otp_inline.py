@@ -423,9 +423,6 @@ async def test_wire_contract_matches_brain_api_internal_endpoints(monkeypatch) -
     )
     claim = await pending_service.claim_email(tenant_id, EXTERNAL_ID, EMAIL)
     assert claim.outcome is ClaimOutcome.CLAIMED
-    # A brain-api that predates `account_exists` (this handler sends only a
-    # status) reads as a NEW address, never as an error.
-    assert claim.account_exists is False and claim.email_masked is None
     request = await pending_service.request_code(tenant_id, EXTERNAL_ID)
     assert request.outcome is RequestCodeOutcome.SENT
     result = await pending_service.verify_code(tenant_id, EXTERNAL_ID, "123456")

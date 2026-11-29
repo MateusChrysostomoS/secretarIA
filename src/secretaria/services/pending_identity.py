@@ -174,7 +174,7 @@ CODE_NOTICE_BUTTONS: tuple[tuple[str, str], ...] = (
     (IDENTITY_CHANGE_EMAIL_ACTION, "📩 Mudar e-mail"),
 )
 
-# The pre-consent twin of the card above, for a KNOWN address (`account_exists`,
+# The pre-consent twin of the card above, for existing waits (since
 # asked before consent — see `workers/tasks.py::_send_code_notice`). "Voltar"
 # is dropped here on purpose (owner, 2026-09-25): its only destination for this
 # card was the LGPD notice — i.e. forward, into the same consent step the
@@ -399,27 +399,14 @@ BOOKING_SLOT_TAKEN_MESSAGE = (
 
 
 # ---------------------------------------------------------------------------
-# The KNOWN-ADDRESS wording (2026-09-21) — the e-mail already has an account
-# ---------------------------------------------------------------------------
-#
-# A third wording for the same three-button card, and like the two above it is
-# NOT interchangeable with them: here there is no appointment at all (not
-# committed, not reserved) and no consent yet — the visitor just typed an
-# address brain-api recognised (`ClaimResult.account_exists`). So the card must
-# not mention a consultation. The first sentence is the owner's ("seu e-mail já
-# está no nosso sistema, digite o código de 6 dígitos que mandamos para ...").
-# It names the inbox with the MASK brain-api returned on the claim, never with
-# the address this conversation captured: the mask is the only form allowed in
-# the transcript, and it is the same string the code request returns.
-EXISTING_ACCOUNT_SENTENCE = "📧 Seu e-mail já está no nosso sistema! 🙌"
-
+# Neutral wording for pre-consent waits left in progress by an older worker.
 _EXISTING_ACCOUNT_CODE_LINE = (
     "🔐 Para confirmar que é você, enviei um *código de 6 dígitos* para {inbox}."
 )
 
 
 def existing_account_code_body(email_masked: str | None) -> str:
-    """The code card for a visitor whose address already has an account.
+    """The code card for a visit already waiting on a pre-consent code.
 
     Pure. Names the masked inbox when there is a valid one and says "o seu
     e-mail" otherwise — never a guess, same degradation as `code_notice_body`.
@@ -428,7 +415,6 @@ def existing_account_code_body(email_masked: str | None) -> str:
     """
     masked = masked_email_or_none(email_masked)
     parts = [
-        EXISTING_ACCOUNT_SENTENCE,
         _EXISTING_ACCOUNT_CODE_LINE.format(inbox=masked or "o seu e-mail"),
     ]
     provider = provider_link(masked)
@@ -635,25 +621,9 @@ class IdentityState(StrEnum):
 
 @dataclass(frozen=True)
 class ClaimResult:
-    """The outcome of one `claim_email` call, plus whether the inbox is known.
-
-    `account_exists` is brain-api's answer to "does this address already
-    belong to a `MessagePatientAccount`?" — a PLATFORM fact, asked before the
-    claim was written and in the same transaction (brain-api CHECKPOINT §2).
-    It decides the NEXT question the conversation asks, nothing about the
-    claim itself: True skips the name question and goes straight to the code
-    (`existing_account_code_body`); False is a new person, who is asked their
-    name before the LGPD notice (`services/patient_name.py`).
-
-    `email_masked` is present only with `account_exists=True` and only when it
-    survives `masked_email_or_none` — the same rule, and the same shape, as
-    `RequestCodeResult.email_masked`, which brain-api guarantees is byte for
-    byte the same string for the same visit.
-    """
+    """The outcome of recording an unproven address on a visit."""
 
     outcome: ClaimOutcome
-    account_exists: bool = False
-    email_masked: str | None = None
 
 
 @dataclass(frozen=True)
@@ -809,13 +779,8 @@ async def claim_email(tenant_id: UUID, external_id: str, email: str) -> ClaimRes
     Never logs the address (module docstring). Re-claiming overwrites, which is
     what a chat needs: the patient corrected a typo.
 
-    Reads brain-api's two OPTIONAL fields off a 200
-    (`brain-api/docs/CHECKPOINT_portal_email_ja_cadastrado.md` §3):
-    `account_exists` and, only with it, `email_masked`. Best-effort in the same
-    way `request_code` reads its mask — an absent, non-boolean or unreadable
-    field is "a brain-api that predates the field", never an error, and it
-    reads as `account_exists=False`, i.e. exactly the behaviour before the
-    field existed. The claim itself succeeded either way.
+    The HTTP status acknowledges the claim, including when an older brain-api returns
+    additional fields. The conversation uses the same next step for every address.
     """
     response = await _post(
         "/internal/brain-message/pending-email",
@@ -836,26 +801,8 @@ async def claim_email(tenant_id: UUID, external_id: str, email: str) -> ClaimRes
             tenant_id=str(tenant_id),
         )
         return ClaimResult(ClaimOutcome.UNAVAILABLE)
-    try:
-        payload = response.json()
-    except ValueError:
-        payload = None
-    if not isinstance(payload, dict):
-        payload = {}
-    account_exists = payload.get("account_exists") is True
-    raw_mask = payload.get("email_masked")
-    masked = (
-        masked_email_or_none(raw_mask) if account_exists and isinstance(raw_mask, str) else None
-    )
-    logger.info(
-        "pending_email_claimed",
-        tenant_id=str(tenant_id),
-        # A fact about a clinic's visit, not about a person — brain-api logs it
-        # too. Whether the inbox can be named, never which one it is.
-        account_exists=account_exists,
-        has_email_mask=masked is not None,
-    )
-    return ClaimResult(ClaimOutcome.CLAIMED, account_exists=account_exists, email_masked=masked)
+    logger.info("pending_email_claimed", tenant_id=str(tenant_id))
+    return ClaimResult(ClaimOutcome.CLAIMED)
 
 
 async def request_code(tenant_id: UUID, external_id: str) -> RequestCodeResult:

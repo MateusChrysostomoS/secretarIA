@@ -118,7 +118,7 @@ async def test_active_true_returns_claim_with_tenant_uuid(
         monkeypatch, status_code=200, body={"active": True, "tenant_id": str(tenant_id)}
     )
     claim = await subscription.verify_subscription_token("some-token")
-    assert claim == SubscriptionClaim(tenant_id=tenant_id, active=True)
+    assert claim == SubscriptionClaim(tenant_id=tenant_id, active=True, agenda_scope="own")
 
 
 async def test_active_false_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,7 +180,9 @@ async def test_positive_cache_makes_one_http_call_within_ttl(
     token = "same-token"
     first = await subscription.verify_subscription_token(token)
     second = await subscription.verify_subscription_token(token)
-    assert first == second == SubscriptionClaim(tenant_id=tenant_id, active=True)
+    assert (
+        first == second == SubscriptionClaim(tenant_id=tenant_id, active=True, agenda_scope="own")
+    )
     assert len(calls["posts"]) == 1
 
 
@@ -234,7 +236,7 @@ async def test_claim_is_frozen_dataclass() -> None:
 
 def test_tenant_id_type() -> None:
     tenant_id = uuid4()
-    claim = SubscriptionClaim(tenant_id=tenant_id, active=True)
+    claim = SubscriptionClaim(tenant_id=tenant_id, active=True, agenda_scope="own")
     assert isinstance(claim.tenant_id, UUID)
 
 
@@ -270,8 +272,8 @@ async def test_r7_an_older_brain_api_without_the_new_keys_still_authenticates(
 
     claim = await subscription.verify_subscription_token("old-token")
 
-    assert claim == SubscriptionClaim(tenant_id=tenant_id, active=True)
-    assert claim.agenda_scope is None and claim.professional_id is None
+    assert claim == SubscriptionClaim(tenant_id=tenant_id, active=True, agenda_scope="own")
+    assert claim.agenda_scope == "own" and claim.professional_id is None
 
 
 @pytest.mark.parametrize("raw", ["everyone", "", "CLINIC", 7, ["clinic"], {"x": 1}])
@@ -284,7 +286,7 @@ async def test_r7_an_unknown_scope_reads_as_not_said(
 
     claim = await subscription.verify_subscription_token(f"token-{raw!r}")
 
-    assert claim is not None and claim.agenda_scope is None
+    assert claim is not None and claim.agenda_scope == "own"
 
 
 @pytest.mark.parametrize("raw", ["nope", 12, ["x"], ""])

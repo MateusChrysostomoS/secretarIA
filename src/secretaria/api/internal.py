@@ -197,10 +197,15 @@ def _patient_dto(row: Patient) -> InternalPatient:
     ),
     responses=_INTERNAL_RESPONSES,
 )
+@router.get(
+    "/tenants/{tenant_id}/professionals/{professional_id}/appointments",
+    response_model=InternalAppointmentList,
+)
 async def list_tenant_appointments(
     tenant_id: Annotated[UUID, Path(description="Tenant UUID — the only scope.")],
     limit: Annotated[int, Query(ge=1, le=_MAX_PAGE)] = _DEFAULT_PAGE,
     offset: Annotated[int, Query(ge=0)] = 0,
+    professional_id: UUID | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> InternalAppointmentList:
     stmt = (
@@ -217,6 +222,8 @@ async def list_tenant_appointments(
         .limit(limit)
         .offset(offset)
     )
+    if professional_id is not None:
+        stmt = stmt.where(Appointment.professional_id == professional_id)
     rows = (await session.execute(stmt)).scalars().all()
     logger.info("internal_appointments_listed", tenant_id=str(tenant_id), count=len(rows))
     return InternalAppointmentList(data=[_appointment_dto(row) for row in rows])
@@ -232,10 +239,15 @@ async def list_tenant_appointments(
     ),
     responses=_INTERNAL_RESPONSES,
 )
+@router.get(
+    "/tenants/{tenant_id}/professionals/{professional_id}/patients",
+    response_model=InternalPatientList,
+)
 async def list_tenant_patients(
     tenant_id: Annotated[UUID, Path(description="Tenant UUID — the only scope.")],
     limit: Annotated[int, Query(ge=1, le=_MAX_PAGE)] = _DEFAULT_PAGE,
     offset: Annotated[int, Query(ge=0)] = 0,
+    professional_id: UUID | None = None,
     session: AsyncSession = Depends(get_session),
 ) -> InternalPatientList:
     stmt = (
@@ -245,6 +257,16 @@ async def list_tenant_patients(
         .limit(limit)
         .offset(offset)
     )
+    if professional_id is not None:
+        stmt = stmt.where(
+            select(Appointment.id)
+            .where(
+                Appointment.tenant_id == tenant_id,
+                Appointment.professional_id == professional_id,
+                Appointment.patient_id == Patient.id,
+            )
+            .exists()
+        )
     rows = (await session.execute(stmt)).scalars().all()
     logger.info("internal_patients_listed", tenant_id=str(tenant_id), count=len(rows))
     return InternalPatientList(data=[_patient_dto(row) for row in rows])

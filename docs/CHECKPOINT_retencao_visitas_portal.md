@@ -1,5 +1,11 @@
 # Retenção de visitas vazias + espera de código de conta conhecida — TASK-042 (lado secretarIA)
 
+TASK-100 mudou o início do chat. Depois de registrar um e-mail ainda não
+comprovado, o worker sempre pede o nome e segue para o aviso de privacidade.
+Conversas que já estavam esperando um código antes do aviso podem concluí-lo
+com um cartão neutro. Atualize a API e o worker da Secretaria junto com a
+correção correspondente do brain-api.
+
 Registro da tarefa: `BRAIN/tasks/TASK-042/`. Lado brain-api (o job, a regra completa, o risco LGPD):
 `brain-api/docs/CHECKPOINT_retencao_visitas_portal.md`.
 
