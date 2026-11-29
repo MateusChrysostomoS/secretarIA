@@ -270,6 +270,17 @@ class Settings(BaseSettings):
     RATE_LIMIT_WINDOW_SECONDS: int = 60
     RATE_LIMIT_SILENCE_SECONDS: int = 300
 
+    # --- Portal inbound rate limiting (workers/portal/inbound.py, Redis-backed) ---
+    # Sliding-window + silence flood protection for Brain-Message inbound turns,
+    # keyed by (tenant_id, external_id) plus a shared per-tenant cap across
+    # unverified visitors (brain-api mints a fresh external_id per pending visit).
+    # <= 0 on a cap or on the window disables that check (repo convention); <= 0
+    # on silence keeps only the sliding window without an extra cooldown key.
+    PORTAL_RATE_LIMIT_MAX_MESSAGES: int = 10
+    PORTAL_RATE_LIMIT_UNVERIFIED_MAX_MESSAGES: int = 60
+    PORTAL_RATE_LIMIT_WINDOW_SECONDS: int = 60
+    PORTAL_RATE_LIMIT_SILENCE_SECONDS: int = 60
+
     # --- Admin endpoint ---
     # Shared secret required on the X-Admin-Token header for POST /admin/reset.
     # Leave empty to keep the endpoint disabled (returns 503).
