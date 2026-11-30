@@ -619,3 +619,119 @@ async def test_carried_consent_leaves_an_audit_record_for_the_account(db) -> Non
     carried = [event for event in events if event.kind == "visit_terms_carried"]
     assert len(carried) == 1
     assert VISIT in carried[0].legal_basis
+
+
+# --- Re-review findings (Codex, tasks/TASK-103/REVIEW.md §Re-revisão) -----------------------
+
+
+async def test_the_hold_a_paid_pix_still_needs_moves(db) -> None:
+    """N2: a PAID charge whose consultation is not created yet keeps its slot protected (the
+    webhook extends the hold for the promotion); the hold must not go with the visit."""
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    account, account_conv = await _portal_patient(db, tenant, ACCOUNT)
+    start = datetime.now(UTC) + timedelta(days=2)
+    async with db() as session:
+        hold = BookingHold(
+            tenant_id=tenant.id,
+            patient_id=visit.id,
+            conversation_id=visit_conv.id,
+            start_at=start,
+            end_at=start + timedelta(minutes=30),
+            expires_at=datetime.now(UTC) + timedelta(minutes=20),
+        )
+        session.add(hold)
+        await session.flush()
+        session.add(
+            PixDeposit(
+                tenant_id=tenant.id,
+                patient_id=visit.id,
+                conversation_id=visit_conv.id,
+                amount_cents=6000,
+                percent_applied=30,
+                status=PixDepositStatus.PAID,
+                provider="asaas",
+                provider_charge_id="pay_paid_pending",
+                deposit_timing=DEPOSIT_TIMING_BEFORE,
+                hold_id=hold.id,
+                created_at=_recent(300),
+                booking_snapshot={
+                    "conversation_id": str(visit_conv.id),
+                    "start_at": start.isoformat(),
+                    "end_at": (start + timedelta(minutes=30)).isoformat(),
+                },
+            )
+        )
+        await session.commit()
+    async with db() as session:
+        await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    async with db() as session:
+        moved = await session.scalar(select(BookingHold))
+    assert moved is not None
+    assert (moved.patient_id, moved.conversation_id) == (account.id, account_conv.id)
+
+
+async def test_plain_code_notices_after_the_booking_stay_behind(db) -> None:
+    """M2: on the paths that book BEFORE the code, the code's plain-text notices (wrong code,
+    dead end) come after the booking; they belong to the thrown-away code exchange."""
+    from secretaria.services.pending_identity import (
+        CODE_GIVE_UP_MESSAGE,
+        CODE_INVALID_MESSAGE,
+    )
+
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    await _portal_patient(db, tenant, ACCOUNT)
+    booked = _recent(120)
+    await _book(db, tenant, visit, visit_conv, created_at=booked)
+    await _add_message(
+        db, visit_conv, created_at=booked + timedelta(seconds=5), body=CODE_INVALID_MESSAGE
+    )
+    await _add_message(
+        db, visit_conv, created_at=booked + timedelta(seconds=9), body=CODE_GIVE_UP_MESSAGE
+    )
+    async with db() as session:
+        result = await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    assert result.carried_messages == 1
+
+
+async def test_carry_leaves_an_open_flow_of_the_account_alone(db) -> None:
+    """H3: the same rule the Portal entry uses - a flow left open within the clinic's
+    reactivation gap (6 h by default) is still the account's, not a stale step."""
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    _, account_conv = await _portal_patient(db, tenant, ACCOUNT)
+    await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
+    await _add_message(db, account_conv, created_at=_recent(45 * 60), body="Qual dia?")
+    async with db() as session:
+        (await session.get(Conversation, visit_conv.id)).flow_state = FlowState.AWAITING_DEPOSIT
+        (await session.get(Conversation, account_conv.id)).flow_state = FlowState.MANAGE_BOOKING
+        await session.commit()
+    async with db() as session:
+        await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    async with db() as session:
+        conversation = await session.get(Conversation, account_conv.id)
+    assert conversation.flow_state == FlowState.MANAGE_BOOKING
+
+
+async def test_carry_takes_over_an_idle_account_step(db) -> None:
+    """H3 (guard): an account conversation resting at the menu is not 'in use' past the quiet
+    window, so the visit's Pix wait still carries over."""
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    _, account_conv = await _portal_patient(db, tenant, ACCOUNT)
+    await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
+    await _add_message(db, account_conv, created_at=_recent(45 * 60), body="Como posso ajudar?")
+    async with db() as session:
+        (await session.get(Conversation, visit_conv.id)).flow_state = FlowState.AWAITING_DEPOSIT
+        (await session.get(Conversation, account_conv.id)).flow_state = FlowState.MENU
+        await session.commit()
+    async with db() as session:
+        await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    async with db() as session:
+        conversation = await session.get(Conversation, account_conv.id)
+    assert conversation.flow_state == FlowState.AWAITING_DEPOSIT

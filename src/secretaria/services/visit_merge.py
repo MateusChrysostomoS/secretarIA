@@ -58,13 +58,18 @@ from secretaria.models import (
     PaymentAttentionItem,
     PixDeposit,
     PixDepositStatus,
+    Tenant,
 )
 from secretaria.models.appointment import Appointment
 from secretaria.models.booking_hold import BookingHold
 from secretaria.models.conversation_pii_token_map import ConversationPiiTokenMap
 from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
+from secretaria.services.flow_router import reactivation_gap_minutes
 from secretaria.services.patient_context import as_utc
 from secretaria.services.pending_identity import (
+    CODE_GIVE_UP_MESSAGE,
+    CODE_GIVE_UP_UNCONFIRMED_MESSAGE,
+    CODE_INVALID_MESSAGE,
     IDENTITY_BACK_ACTION,
     IDENTITY_CHANGE_EMAIL_ACTION,
     IDENTITY_RESEND_ACTION,
@@ -79,6 +84,10 @@ _IDENTITY_STATES = frozenset(
 # The code card's buttons: a card carrying any of them is the code exchange, never carried.
 _IDENTITY_CARD_ACTIONS = frozenset(
     {IDENTITY_BACK_ACTION, IDENTITY_RESEND_ACTION, IDENTITY_CHANGE_EMAIL_ACTION}
+)
+# The code exchange's plain-text notices (wrong code, dead end): thrown away like the card.
+_IDENTITY_NOTICES = frozenset(
+    {CODE_INVALID_MESSAGE, CODE_GIVE_UP_MESSAGE, CODE_GIVE_UP_UNCONFIRMED_MESSAGE}
 )
 # A charge that can still be paid, or was paid: the booking it stands for is the patient's.
 _LIVE_DEPOSIT_STATUSES = frozenset({PixDepositStatus.AWAITING, PixDepositStatus.PAID})
@@ -106,32 +115,9 @@ async def discard_visit(
     *,
     into_external_id: str | None = None,
 ) -> VisitDiscard:
-    # FOR UPDATE on the visit's patient and conversations (Postgres; SQLite ignores it): any
-    # concurrent writer that points a NEW row at them - a paid Pix promoting its booking, a
-    # hook's message - needs a key-share lock on these rows, so it either committed before
-    # this read (and is seen below, and carried) or waits for this transaction and then fails
-    # its foreign key and retries against the rows already moved to the account. Without it
-    # an appointment committed between the reads below and the delete lost its patient.
-    patient = await session.scalar(
-        select(Patient)
-        .where(
-            Patient.tenant_id == tenant_id,
-            Patient.channel == CHANNEL_BRAIN_MESSAGE,
-            Patient.external_id == visit_external_id,
-        )
-        .with_for_update()
-    )
+    patient, conversations = await _lock_visit(session, tenant_id, visit_external_id)
     if patient is None:
         return VisitDiscard(status="absent")
-
-    conversations = list(
-        await session.scalars(
-            select(Conversation)
-            .where(Conversation.patient_id == patient.id)
-            .order_by(Conversation.created_at)
-            .with_for_update()
-        )
-    )
     conversation_ids = [conversation.id for conversation in conversations]
     carried = _Carried()
     if into_external_id is not None and into_external_id != visit_external_id:
@@ -165,6 +151,42 @@ async def discard_visit(
         carried_appointments=carried.appointments,
         carried_messages=carried.messages,
     )
+
+
+async def _lock_visit(
+    session: AsyncSession, tenant_id: UUID, external_id: str
+) -> tuple[Patient | None, list[Conversation]]:
+    """The visit's patient and conversations, locked FOR UPDATE (Postgres; SQLite ignores it).
+
+    Any concurrent writer that points a NEW row at them - a paid Pix promoting its booking, a
+    hook's message, an inbound turn - needs a key-share lock on these rows, so it either
+    committed before this read (and is seen by what follows: carried, or counted by the
+    retention check) or waits for this transaction and then fails its foreign key and retries
+    against the rows already moved to the account. Without it an appointment committed between
+    the merge's reads and its delete lost its patient. The lock orders differently from the
+    payment writers (deposit row first, then the patient's key): Postgres breaks such a
+    deadlock by aborting one side, and both sides retry (the merge job, the payment sweep).
+    """
+    patient = await session.scalar(
+        select(Patient)
+        .where(
+            Patient.tenant_id == tenant_id,
+            Patient.channel == CHANNEL_BRAIN_MESSAGE,
+            Patient.external_id == external_id,
+        )
+        .with_for_update()
+    )
+    if patient is None:
+        return None, []
+    conversations = list(
+        await session.scalars(
+            select(Conversation)
+            .where(Conversation.patient_id == patient.id)
+            .order_by(Conversation.created_at)
+            .with_for_update()
+        )
+    )
+    return patient, conversations
 
 
 async def _carry_into_account(
@@ -212,7 +234,7 @@ async def _carry_into_account(
     booked_at = min(as_utc(row.created_at) for row in (*appointments, *live_deposits))
 
     account, account_conversation = await _account_rows(session, tenant_id, into_external_id)
-    account_busy = await _conversation_in_use(session, account_conversation)
+    account_busy = await _conversation_in_use(session, tenant_id, account_conversation)
     visit_conversations = {str(conversation_id) for conversation_id in conversation_ids}
 
     for row in (*appointments, *deposits):
@@ -253,10 +275,12 @@ async def _carry_into_account(
         )
         # Only the slot an awaiting deposit is paying for moves into the account's
         # conversation; any other hold of the visit (an abandoned pick) goes with it, as before.
+        # Awaiting: the Pix wait. Paid with no consultation yet: the webhook extended the hold so
+        # the promotion still finds the slot free.
         paid_for = [
             deposit.hold_id
-            for deposit in deposits
-            if deposit.status == PixDepositStatus.AWAITING and deposit.hold_id is not None
+            for deposit in live_deposits
+            if deposit.appointment_id is None and deposit.hold_id is not None
         ]
         if paid_for:
             await session.execute(
@@ -284,6 +308,7 @@ async def _carry_into_account(
                 Message.created_at,
                 Message.direction,
                 Message.sender,
+                Message.body,
                 Message.attachment,
                 Message.interactive,
             ).where(Message.conversation_id.in_(conversation_ids))
@@ -389,8 +414,12 @@ def _carry_patient_facts(session: AsyncSession, visit: Patient, account: Patient
     account.asaas_customer_id = account.asaas_customer_id or visit.asaas_customer_id
 
 
-async def _conversation_in_use(session: AsyncSession, conversation: Conversation) -> bool:
-    """A person of the clinic is handling it, or it spoke within the quiet window."""
+async def _conversation_in_use(
+    session: AsyncSession, tenant_id: UUID, conversation: Conversation
+) -> bool:
+    """The same "do not talk over it" rule as the Portal entry (`workers/portal/open.py`): a
+    person of the clinic is handling it, it spoke within the quiet window, or a flow is open
+    there within the clinic's reactivation gap (6 h by default)."""
     if conversation.handover_state == HandoverState.HUMAN_ACTIVE:
         return True
     latest = await session.scalar(
@@ -398,17 +427,25 @@ async def _conversation_in_use(session: AsyncSession, conversation: Conversation
     )
     if latest is None:
         return False
-    quiet = timedelta(minutes=get_settings().PORTAL_ENTRY_QUIET_MINUTES)
-    return datetime.now(UTC) - as_utc(latest) < quiet
+    age = datetime.now(UTC) - as_utc(latest)
+    if age < timedelta(minutes=get_settings().PORTAL_ENTRY_QUIET_MINUTES):
+        return True
+    if conversation.flow_state in (FlowState.IDLE, FlowState.MENU):
+        return False
+    tenant = await session.get(Tenant, tenant_id)
+    return tenant is not None and age < timedelta(minutes=reactivation_gap_minutes(tenant))
 
 
 def _carried_message(row) -> bool:
     """What the patient must find in the account: the bot's own words after the booking (the
-    confirmation, the Pix card). Never the code exchange (the patient's code, the code card)
-    and never a file, whose storage key is scoped to the visit's patient."""
+    confirmation, the Pix card). Never the code exchange (the patient's code, the code card, the
+    plain "wrong code" / dead-end notices) and never a file, whose storage key is scoped to the
+    visit's patient."""
     if row.direction != MessageDirection.OUTBOUND or row.sender != MessageSender.BOT:
         return False
     if row.attachment is not None:
+        return False
+    if row.body in _IDENTITY_NOTICES:
         return False
     options = (row.interactive or {}).get("options") if isinstance(row.interactive, dict) else None
     ids = {option.get("id") for option in options or () if isinstance(option, dict)}
@@ -445,15 +482,12 @@ async def discard_empty_visit(
     `not_empty`, and nothing is deleted. What an empty visit has is the bot's own opening
     (and maybe its menu), which `discard_visit` removes with the same scope as a merge.
 
-    The caller owns the commit, like `discard_visit`.
+    The caller owns the commit, like `discard_visit`. The visit is locked BEFORE the emptiness
+    check (`_lock_visit`): a patient message being written right now either landed before the
+    count (and refuses the discard) or waits and then finds the visit gone - the check and the
+    delete see the same visit.
     """
-    patient = await session.scalar(
-        select(Patient).where(
-            Patient.tenant_id == tenant_id,
-            Patient.channel == CHANNEL_BRAIN_MESSAGE,
-            Patient.external_id == external_id,
-        )
-    )
+    patient, _ = await _lock_visit(session, tenant_id, external_id)
     if patient is None:
         return EmptyVisitDiscard(status="absent")
     conversation_ids = select(Conversation.id).where(Conversation.patient_id == patient.id)

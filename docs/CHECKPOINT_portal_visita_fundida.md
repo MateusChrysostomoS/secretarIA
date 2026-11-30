@@ -48,28 +48,44 @@ confirmação. Decisão do dono (2026-11-30): levar para a conta.
   consultas, sinais (inclusive `booking_snapshot.conversation_id`, lido pela promoção paga), `deposit_release_offers`,
   `appointment_reminders`, `payment_attention_items`, `patient_payment_customers` (o da visita só se a conta não
   tiver um do mesmo provedor), o paciente de TODAS as reservas (a de ajuste de serviço não tem conversa) e, para a
-  conversa da conta, só a reserva viva que um sinal aguardando paga (`pix_deposits.hold_id`); outras reservas da
-  visita vão com ela. A conta herda o consentimento LGPD se não tiver (com `consent_events` próprio,
-  `kind="visit_terms_carried"`, citando a visita) e nome/e-mail/`asaas_customer_id` vazios. Os campos `flow_*` da
-  conversa da visita (e `reactivation_origin = None`) só passam se a conversa da conta não estiver em uso
-  (`HUMAN_ACTIVE` ou mensagem dentro de `PORTAL_ENTRY_QUIET_MINUTES`) e a visita não estiver num estado de
-  identidade. Mensagens levadas: só as do robô, de saída, sem anexo e sem cartão de código (`identity_*`), criadas a
-  partir da primeira consulta/sinal — a confirmação e o cartão do Pix. Saudação, e-mail, código e arquivos continuam
-  apagados (a chave de um anexo é do paciente da visita e travaria a limpeza da clínica). Ficha e conversa da conta
-  são criadas aqui se a conta nunca falou com a clínica (só no canal Portal e só nesta clínica).
+  conversa da conta, só a reserva viva que um sinal vivo ainda sem consulta protege (`pix_deposits.hold_id`:
+  aguardando o Pix, ou pago à espera da promoção); outras reservas da visita vão com ela. A conta herda o
+  consentimento LGPD se não tiver (com `consent_events` próprio, `kind="visit_terms_carried"`, citando a visita) e
+  nome/e-mail/`asaas_customer_id` vazios. Os campos `flow_*` da conversa da visita (e `reactivation_origin = None`)
+  só passam se a conversa da conta não estiver em uso — mesma regra da entrada do Portal (`workers/portal/open.py`):
+  `HUMAN_ACTIVE`, mensagem dentro de `PORTAL_ENTRY_QUIET_MINUTES`, ou fluxo aberto (nem IDLE nem MENU) dentro de
+  `reactivation_gap_minutes` da clínica — e a visita não estiver num estado de identidade. Mensagens levadas: só as
+  do robô, de saída, sem anexo, sem cartão de código (`identity_*`) e sem os avisos de código em texto
+  (`CODE_INVALID_MESSAGE`, `CODE_GIVE_UP_*`), criadas a partir da primeira consulta/sinal — a confirmação e o cartão
+  do Pix. Saudação, e-mail, código e arquivos continuam apagados (a chave de um anexo é do paciente da visita e
+  travaria a limpeza da clínica). Ficha e conversa da conta são criadas aqui se a conta nunca falou com a clínica
+  (só no canal Portal e só nesta clínica).
+- `discard_empty_visit` (retenção, TASK-042) trava a visita ANTES de contar se ela está vazia: a checagem e o
+  descarte veem a mesma visita.
 - Visita sem consulta nem sinal vivo: comportamento idêntico ao de 2026-10-01 (nada criado, nada movido).
 - No job, se mensagens foram levadas, nenhuma abertura é empilhada, qualquer que seja a idade delas
   (`brain_message_merge_opening_carried`): a paciente cai na confirmação ou no Pix, e uma espera de Pix não vira menu.
 - Log: `visit_discarded carried_appointments=N carried_messages=M` e `brain_message_merge_discarded
   carried_appointments=N` (sem dados pessoais).
-- Testes: `tests/test_visit_merge_carry.py` (17). Prova local (kit sintético, e-mail desligado no início): consulta
+- Testes: `tests/test_visit_merge_carry.py` (21). Prova local (kit sintético, e-mail desligado no início): consulta
   na ficha da conta, listada em "Suas consultas", confirmação na conversa da conta, agenda com o nome —
   `C:/TECH/BRAIN/tasks/TASK-103/`. Revisão Codex e respostas: `tasks/TASK-103/REVIEW.md`.
-- Não coberto / risco aceito: o caminho com sinal Pix só foi provado em teste automatizado (sem provedor de pagamento
-  local). Um poll incremental do Portal já adiantado durante a transação da fusão pode não trazer a confirmação até
-  recarregar (janela de milissegundos; a mensagem está lá). Trabalhos ainda rodando na conversa da visita quando ela
-  some (ganchos pós-agendamento, mensagem na fila) podem perder um aviso ou recriar a visita — corrida que já existia
-  antes desta tarefa; a trava só a torna explícita (falha de chave em vez de gravação silenciosa).
+- Não coberto / risco aceito (detalhe e veredito do revisor em `tasks/TASK-103/REVIEW.md`):
+  - o caminho com sinal Pix só foi provado em teste automatizado (sem provedor de pagamento local);
+  - um poll incremental do Portal já adiantado durante a transação da fusão pode não trazer a confirmação até
+    recarregar (a mensagem está gravada na conta);
+  - trabalhos ainda rodando na conversa da visita quando ela some (ganchos pós-agendamento, mensagem na fila) podem
+    perder um aviso ou recriar a visita — corrida anterior a esta tarefa; não há trava por conversa no processamento
+    das mensagens para a fusão esperar. Resolver pede serializar a fusão com o turno em andamento da visita (melhoria
+    separada);
+  - a trava pode entrar em impasse com o webhook de pagamento (ordens de trava opostas); o Postgres aborta um lado e
+    os dois repetem (Retry do job, varredura de pagamentos);
+  - um Pix expirado que o provedor confirma DEPOIS da fusão fica com o vínculo antigo e vira atenção para a clínica —
+    igual antes desta tarefa;
+  - a falha de chave que a trava provoca numa promoção concorrente sai no log do worker com os parâmetros do INSERT
+    (o motor do banco não esconde parâmetros) — risco de nome do atendido em log, anterior a esta tarefa; corrigir é
+    `hide_parameters` no motor (mudança global, separada);
+  - duas reservas vivas na mesma conversa se visita e conta aguardavam Pix ao mesmo tempo.
 
 ## Revisão independente e correções
 
