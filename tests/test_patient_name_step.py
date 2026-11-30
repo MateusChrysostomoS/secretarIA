@@ -750,6 +750,39 @@ async def test_portal_known_email_skips_the_name_and_asks_the_code(db, calls) ->
     assert (await _conversation(db, tenant)).flow_state == FlowState.MENU
 
 
+async def test_portal_known_email_code_not_sent_goes_to_the_lgpd_without_the_name(
+    db, calls, monkeypatch
+) -> None:
+    """TASK-102: a known address whose code could not be mailed is not a dead end.
+
+    There is nothing to wait for, so the conversation goes on to the LGPD notice — still
+    without asking a person the platform already knows for their name, and without the
+    code card that would promise a code that never left.
+    """
+    calls.claim_result = ClaimResult(
+        ClaimOutcome.CLAIMED, account_exists=True, email_masked=EMAIL_MASKED
+    )
+
+    async def _unavailable(tenant_id, external_id):
+        calls.code_requests.append(external_id)
+        return RequestCodeResult(RequestCodeOutcome.UNAVAILABLE)
+
+    monkeypatch.setattr(workers_ns, "request_code", _unavailable)
+    tenant = await _seed_tenant(db)
+
+    await _bm_turn(tenant, "oi")
+    await _bm_turn(tenant, EMAIL)
+
+    sent = await _outbound(db, tenant)
+    assert calls.code_requests == [EXTERNAL_ID]
+    assert NAME_REQUEST_AFTER_EMAIL_MESSAGE not in sent
+    assert NAME_REQUEST_MESSAGE not in sent
+    assert all(EXISTING_ACCOUNT_SENTENCE not in body for body in sent), "a code was promised"
+    assert sent[-1] == LGPD_ROW
+    assert all(EMAIL not in body for body in sent), "the raw address reached the transcript"
+    assert (await _conversation(db, tenant)).flow_state == FlowState.IDLE
+
+
 async def test_portal_known_email_non_code_message_repeats_the_card_not_the_lgpd(
     db, calls, monkeypatch
 ) -> None:
