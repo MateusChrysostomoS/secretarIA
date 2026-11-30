@@ -1022,14 +1022,14 @@ async def _send_bot_reply_inner(reply: _ReplyContext, redis=None) -> None:
             await _remember_claimed_email(reply, reply.pending_email_claim)
         if outcome is ClaimOutcome.CLAIMED and patient_owes_consent:
             # The opening: brain-api just told us whether this inbox is new.
-            await _continue_after_email_claim(reply, tenant=tenant, waba_token=waba_token)
+            await _continue_after_email_claim(reply, claim, tenant=tenant, waba_token=waba_token)
             return
         if outcome is ClaimOutcome.CLAIMED:
             # A patient who already consented re-typing an address ("📩 Mudar
             # e-mail" on the code card). TASK-072: this used to send the LGPD
             # notice again and drop the booking in progress (the "Ivo" report);
             # now the code goes to the new address, the booking stays.
-            await _continue_after_email_change(reply, tenant=tenant, waba_token=waba_token)
+            await _continue_after_email_change(reply, claim, tenant=tenant, waba_token=waba_token)
             return
         # A second browser may have completed the same account between the
         # first-contact probe and this claim. Re-read only on the authoritative

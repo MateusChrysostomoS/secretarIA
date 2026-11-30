@@ -31,6 +31,8 @@ from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE, interactiv
 from secretaria.services.pending_identity import (
     CODE_ACCEPTED_MESSAGE,
     EXISTING_ACCOUNT_CODE_BUTTONS,
+    ClaimOutcome,
+    ClaimResult,
     IdentityState,
     existing_account_code_body,
 )
@@ -39,13 +41,14 @@ from secretaria.workers import tasks
 from secretaria.workers.portal import identity_gate
 from tests.test_patient_name_step import (  # noqa: F401 - fixtures + harness
     EMAIL,
+    EMAIL_MASKED,
+    EXTERNAL_ID,
     LGPD_ROW,
     _age_conversation,
     _bm_turn,
     _conversation,
     _outbound,
     _patient,
-    _seed_legacy_preconsent_code_wait,
     _seed_tenant,
     _wire,
     calls,
@@ -67,9 +70,13 @@ URL = "/internal/brain-message/visits/discard"
 
 
 async def _in_known_account_code_wait(db, calls):
-    """An existing pre-consent wait persisted before the rollout."""
+    """greeting -> known e-mail -> AWAITING_EMAIL_CODE, before any consent."""
+    calls.claim_result = ClaimResult(
+        ClaimOutcome.CLAIMED, account_exists=True, email_masked=EMAIL_MASKED
+    )
     tenant = await _seed_tenant(db)
-    await _seed_legacy_preconsent_code_wait(db, tenant)
+    await _bm_turn(tenant, "oi")
+    await _bm_turn(tenant, EMAIL)
     assert (await _conversation(db, tenant)).flow_state == FlowState.AWAITING_EMAIL_CODE
     assert (await _patient(db, tenant, CHANNEL_BRAIN_MESSAGE)).lgpd_accepted_at is None
     return tenant
@@ -96,7 +103,7 @@ async def test_j_any_non_code_message_repeats_the_card_keeps_the_wait_and_never_
     assert (await _conversation(db, tenant)).flow_state == FlowState.AWAITING_EMAIL_CODE
     assert (await _patient(db, tenant, CHANNEL_BRAIN_MESSAGE)).lgpd_accepted_at is None
     assert calls.verified == [], "a non-code is never sent to brain-api as a code"
-    assert calls.code_requests == [], "no extra e-mail is sent for a stray message"
+    assert calls.code_requests == [EXTERNAL_ID], "no extra e-mail is sent for a stray message"
 
     calls.probe_states = [IdentityState.VERIFIED]
     await _bm_turn(tenant, "123456")
@@ -186,7 +193,7 @@ async def test_j_the_post_consent_code_wait_keeps_its_old_behaviour_and_abandons
     assert CARD not in new, "the pre-consent card must not leak into the post-consent wait"
     assert LGPD_ROW not in new
     assert (await _conversation(db, tenant)).flow_state != FlowState.AWAITING_EMAIL_CODE
-    assert calls.code_requests == []
+    assert calls.code_requests == [EXTERNAL_ID]
 
 
 async def test_j_a_live_hold_before_consent_keeps_the_booking_reprompt_not_the_new_card(

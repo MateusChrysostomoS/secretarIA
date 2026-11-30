@@ -5,7 +5,8 @@ owner's decisions, pinned here one test at a time:
 
     WhatsApp:  greeting -> NAME -> LGPD      (always on a first contact, even
                                               with a Meta profile name)
-    Portal:    greeting -> e-mail -> NAME -> LGPD for unproven addresses
+    Portal:    greeting -> e-mail -> NAME -> LGPD   (new address)
+               greeting -> e-mail -> CODE            (address already an account)
 
 and the requirement that made the owner ask for this explicitly: the name the
 patient types must pass through `pseudonymize-core` before any LLM prompt.
@@ -86,6 +87,7 @@ from secretaria.services.pending_identity import (  # noqa: E402
     CODE_ACCEPTED_MESSAGE,
     EMAIL_REQUEST_MESSAGE,
     EXISTING_ACCOUNT_CODE_BUTTONS,
+    EXISTING_ACCOUNT_SENTENCE,
     IDENTITY_CHANGE_EMAIL_ACTION,
     ClaimOutcome,
     ClaimResult,
@@ -136,7 +138,7 @@ class _Calls:
         self.claimed: list[str] = []
         self.verified: list[str] = []
         self.code_requests: list[str] = []
-        # What the next claim answers.
+        # What the NEXT claim answers; tests flip it to "already an account".
         self.claim_result = ClaimResult(ClaimOutcome.CLAIMED)
         self.probe_states: list[IdentityState] = []
         # The name brain-api returns with a verified code (the ACCOUNT's, from
@@ -420,7 +422,7 @@ def test_the_known_address_card_names_the_mask_and_no_consultation() -> None:
     """The KNOWN-address wording: owner's sentence, the mask, no appointment."""
     body = existing_account_code_body(EMAIL_MASKED)
 
-    assert "nosso sistema" not in body
+    assert body.startswith(EXISTING_ACCOUNT_SENTENCE)
     assert EMAIL_MASKED in body
     assert "consulta" not in body.casefold()
     # A raw address handed in by mistake is refused, never rendered.
@@ -428,7 +430,7 @@ def test_the_known_address_card_names_the_mask_and_no_consultation() -> None:
     assert "o seu e-mail" in existing_account_code_body(EMAIL)
 
 
-async def test_claim_email_ignores_legacy_recognition_fields(monkeypatch) -> None:
+async def test_claim_email_reads_account_exists_and_the_mask_best_effort(monkeypatch) -> None:
     """The consumer side of brain-api's CHECKPOINT §3, over a mocked wire."""
     bodies = iter(
         [
@@ -460,10 +462,19 @@ async def test_claim_email_ignores_legacy_recognition_fields(monkeypatch) -> Non
     )
     tid = uuid4()
 
-    for _ in range(5):
-        assert await pending_service.claim_email(tid, EXTERNAL_ID, EMAIL) == ClaimResult(
-            ClaimOutcome.CLAIMED
-        )
+    known = await pending_service.claim_email(tid, EXTERNAL_ID, EMAIL)
+    assert (known.outcome, known.account_exists, known.email_masked) == (
+        ClaimOutcome.CLAIMED,
+        True,
+        EMAIL_MASKED,
+    )
+    new = await pending_service.claim_email(tid, EXTERNAL_ID, EMAIL)
+    assert (new.account_exists, new.email_masked) == (False, None)
+    leaky = await pending_service.claim_email(tid, EXTERNAL_ID, EMAIL)
+    assert (leaky.account_exists, leaky.email_masked) == (True, None)
+    for _ in range(2):
+        old = await pending_service.claim_email(tid, EXTERNAL_ID, EMAIL)
+        assert (old.outcome, old.account_exists) == (ClaimOutcome.CLAIMED, False)
 
 
 # --------------------------------------------------------------------------
@@ -683,16 +694,38 @@ async def test_portal_new_email_asks_the_name_before_the_lgpd(db, calls) -> None
     assert (await _conversation(db, tenant)).flow_state == FlowState.IDLE
 
 
-async def _seed_legacy_preconsent_code_wait(db, tenant):
-    """Prepare a visit already parked on the old pre-consent code state at rollout."""
-    await _bm_turn(tenant, "oi")
-    conversation = await _conversation(db, tenant)
-    await tasks._write_flow_state(conversation.id, FlowState.AWAITING_EMAIL_CODE)
+async def test_portal_known_email_skips_the_name_and_asks_the_code(db, calls) -> None:
+    """CHECKLIST: no name question; the code, citing the MASKED inbox, not the raw one.
 
-
-async def test_legacy_preconsent_code_can_still_be_verified(db, calls) -> None:
+    Owner, 2026-09-25: this card has no "Voltar" — its only destination was
+    forward, into the same LGPD notice the patient would reach anyway, which
+    read as the button doing nothing (confirmed live in the Portal).
+    """
+    calls.claim_result = ClaimResult(
+        ClaimOutcome.CLAIMED, account_exists=True, email_masked=EMAIL_MASKED
+    )
     tenant = await _seed_tenant(db)
-    await _seed_legacy_preconsent_code_wait(db, tenant)
+
+    await _bm_turn(tenant, "oi")
+    await _bm_turn(tenant, EMAIL)
+
+    sent = await _outbound(db, tenant)
+    assert NAME_REQUEST_AFTER_EMAIL_MESSAGE not in sent
+    assert NAME_REQUEST_MESSAGE not in sent
+    assert LGPD_ROW not in sent
+    assert [title for _, title in EXISTING_ACCOUNT_CODE_BUTTONS] == [
+        "↩️ Reenviar código",
+        "📩 Mudar e-mail",
+    ], "no Voltar on the known-address code card"
+    assert sent[2] == interactive_history_body(
+        existing_account_code_body(EMAIL_MASKED),
+        [title for _, title in EXISTING_ACCOUNT_CODE_BUTTONS],
+    )
+    assert EMAIL_MASKED in sent[2]
+    assert all(EMAIL not in body for body in sent), "the raw address reached the transcript"
+    assert "consulta" not in sent[2].casefold()
+    assert calls.code_requests == [EXTERNAL_ID]
+    assert (await _conversation(db, tenant)).flow_state == FlowState.AWAITING_EMAIL_CODE
 
     # The right code makes the visit a verified account: the account's consent
     # is mirrored (never forged as a click here) and the menu opens. brain-api
@@ -738,8 +771,12 @@ async def test_portal_known_email_non_code_message_repeats_the_card_not_the_lgpd
     # Recorded directly: structlog caches loggers on first use, so captured output depends
     # on test order (same reason as test_brain_message_attachments::_recording_loggers).
     monkeypatch.setattr(identity_gate, "logger", _Spy())
+    calls.claim_result = ClaimResult(
+        ClaimOutcome.CLAIMED, account_exists=True, email_masked=EMAIL_MASKED
+    )
     tenant = await _seed_tenant(db)
-    await _seed_legacy_preconsent_code_wait(db, tenant)
+    await _bm_turn(tenant, "oi")
+    await _bm_turn(tenant, EMAIL)
     before = len(await _outbound(db, tenant))
 
     await _bm_turn(tenant, "não chegou nada ainda")
@@ -752,7 +789,7 @@ async def test_portal_known_email_non_code_message_repeats_the_card_not_the_lgpd
         )
     ]
     assert LGPD_ROW not in new
-    assert calls.code_requests == [], "repeating the card mails no new code"
+    assert calls.code_requests == [EXTERNAL_ID], "repeating the card mails no new code"
     assert (await _conversation(db, tenant)).flow_state == FlowState.AWAITING_EMAIL_CODE
     assert (await _patient(db, tenant, CHANNEL_BRAIN_MESSAGE)).lgpd_accepted_at is None
     unrecognized = [
@@ -773,8 +810,12 @@ async def test_portal_known_email_whose_account_has_no_name_is_asked_it_after_th
     db, calls
 ) -> None:
     """The clinic needs the name (owner, 2026-09-24): asked once, then the menu — no LGPD."""
+    calls.claim_result = ClaimResult(
+        ClaimOutcome.CLAIMED, account_exists=True, email_masked=EMAIL_MASKED
+    )
     tenant = await _seed_tenant(db)
-    await _seed_legacy_preconsent_code_wait(db, tenant)
+    await _bm_turn(tenant, "oi")
+    await _bm_turn(tenant, EMAIL)
     calls.probe_states = [IdentityState.VERIFIED]
 
     await _bm_turn(tenant, "123456")
@@ -797,6 +838,9 @@ async def test_portal_known_email_whose_code_cannot_be_checked_continues_to_cons
     db, calls, monkeypatch
 ) -> None:
     """A dead end never promises a consultation that does not exist."""
+    calls.claim_result = ClaimResult(
+        ClaimOutcome.CLAIMED, account_exists=True, email_masked=EMAIL_MASKED
+    )
 
     async def _down(tenant_id, external_id, code):
         calls.verified.append(code)
@@ -804,7 +848,8 @@ async def test_portal_known_email_whose_code_cannot_be_checked_continues_to_cons
 
     monkeypatch.setattr(workers_ns, "verify_code", _down)
     tenant = await _seed_tenant(db)
-    await _seed_legacy_preconsent_code_wait(db, tenant)
+    await _bm_turn(tenant, "oi")
+    await _bm_turn(tenant, EMAIL)
 
     await _bm_turn(tenant, "123456")
 

@@ -13,9 +13,12 @@ often a nickname, an emoji or a business name — and that the product asks.
     WhatsApp:  greeting -> NAME -> LGPD                  (always on a first contact)
     Portal:    greeting -> e-mail -> NAME -> LGPD        (only when the e-mail is new)
 
-On WhatsApp the verified phone number is the identity. On the Portal a first
-contact captures the address, then asks the name before consent. An already
-authenticated patient can still arrive with an account name.
+On WhatsApp the phone number is already the identity, so there is no e-mail
+step at all and the name question takes the slot right after the greeting. On
+the Portal the e-mail stays first because it is the e-mail that tells a new
+visitor from a known one: an address that already belongs to an account skips
+this step entirely and goes straight to the 6-digit code
+(`services/pending_identity.py::existing_account_code_body`).
 
 ## Why the answer is written to `Patient.name` and nowhere else
 
