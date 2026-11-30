@@ -1,0 +1,333 @@
+# ruff: noqa: F811 - `db`/`_worker` are pytest fixtures imported from test_visit_merge
+"""TASK-103: a Portal visit that BOOKED before it merged into an existing account.
+
+The rare path the 2026-10-01 decision did not foresee: the e-mail belongs to an account, the
+code could not be mailed at the start, so the visitor went on to consent and booked as a
+visitor; the code proven at the end merges the visit into the account. Before this task the
+merge deleted the visit's patient row and the consultation was left on the clinic's agenda
+with no patient (ON DELETE SET NULL), invisible to the patient, its confirmation gone with the
+visit's conversation (TASK-102 evidence 10..15).
+
+Owner, 2026-11-30: carry it into the account. Everything that points at the visit's patient
+or conversation moves to the account's before the visit is deleted, and so do the messages
+written from the booking on (the confirmation, the Pix card) - the greeting, e-mail and code
+before it are still thrown away.
+"""
+
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import select
+
+from secretaria.models import (
+    Conversation,
+    FlowState,
+    Message,
+    MessageDirection,
+    MessageSender,
+    Patient,
+    PaymentAttentionItem,
+    PixDeposit,
+    PixDepositStatus,
+)
+from secretaria.models.appointment import Appointment
+from secretaria.models.appointment_reminder import AppointmentReminder
+from secretaria.models.booking_hold import BookingHold
+from secretaria.models.patient_payment_customer import PatientPaymentCustomer
+from secretaria.models.pix_deposit import DEPOSIT_TIMING_BEFORE
+from secretaria.services.patient_context import load_upcoming_appointments
+from secretaria.services.visit_merge import discard_visit
+from secretaria.workers import tasks
+from tests.test_visit_merge import (  # noqa: F401 - fixtures
+    ACCOUNT,
+    VISIT,
+    _count,
+    _portal_patient,
+    _tenant,
+    _worker,
+    db,
+)
+
+CONFIRMATION = "Pronto! Seu agendamento está confirmado. ✅"
+
+
+def _recent(seconds: int) -> datetime:
+    return datetime.now(UTC) - timedelta(seconds=seconds)
+
+
+async def _book(db, tenant, patient, conversation, *, created_at: datetime) -> Appointment:
+    """What `_promote_booking_hold` leaves behind: the appointment, then its confirmation."""
+    start = datetime.now(UTC) + timedelta(days=3)
+    async with db() as session:
+        appointment = Appointment(
+            tenant_id=tenant.id,
+            patient_id=patient.id,
+            conversation_id=conversation.id,
+            google_event_id="local-evt-1",
+            appointment_type="Consulta",
+            start_at=start,
+            end_at=start + timedelta(minutes=30),
+            created_at=created_at,
+        )
+        session.add(appointment)
+        session.add(
+            Message(
+                conversation_id=conversation.id,
+                direction=MessageDirection.OUTBOUND,
+                sender=MessageSender.BOT,
+                body=CONFIRMATION,
+                created_at=created_at + timedelta(seconds=1),
+                updated_at=created_at + timedelta(seconds=1),
+            )
+        )
+        await session.commit()
+        return appointment
+
+
+async def test_merge_carries_a_booked_visit_into_the_account(db, _worker) -> None:
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT, messages=3)
+    account, account_conv = await _portal_patient(db, tenant, ACCOUNT, messages=5)
+    appointment = await _book(db, tenant, visit, visit_conv, created_at=_recent(30))
+
+    await tasks.merge_brain_message_visit({"redis": None}, str(tenant.id), VISIT, ACCOUNT)
+
+    async with db() as session:
+        assert await session.scalar(select(Patient).where(Patient.external_id == VISIT)) is None
+        moved = await session.get(Appointment, appointment.id)
+        assert moved.patient_id == account.id
+        assert moved.conversation_id == account_conv.id
+        # "Gerenciar consulta" / "Suas consultas" lists exactly this query.
+        upcoming = await load_upcoming_appointments(session, tenant.id, account.id)
+        assert [row["id"] for row in upcoming] == [str(appointment.id)]
+        rows = list(
+            await session.scalars(
+                select(Message)
+                .where(Message.conversation_id == account_conv.id)
+                .order_by(Message.created_at)
+            )
+        )
+    # The account's history + the confirmation; the visit's greeting/e-mail/code are gone and,
+    # the confirmation being seconds old, no menu is stacked on top of it.
+    assert len(rows) == 6
+    assert rows[-1].body == CONFIRMATION
+    assert await _count(db, Message) == 6
+
+
+async def test_carry_moves_every_row_that_points_at_the_visit(db) -> None:
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    account, account_conv = await _portal_patient(db, tenant, ACCOUNT)
+    appointment = await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
+    async with db() as session:
+        deposit = PixDeposit(
+            tenant_id=tenant.id,
+            patient_id=visit.id,
+            conversation_id=visit_conv.id,
+            amount_cents=6000,
+            percent_applied=30,
+            status=PixDepositStatus.AWAITING,
+            provider="asaas",
+            provider_charge_id="pay_carry",
+            deposit_timing=DEPOSIT_TIMING_BEFORE,
+            booking_snapshot={
+                "conversation_id": str(visit_conv.id),
+                "start_at": "2026-12-03T13:30:00+00:00",
+                "end_at": "2026-12-03T14:00:00+00:00",
+            },
+        )
+        session.add(deposit)
+        await session.flush()
+        session.add(
+            PaymentAttentionItem(
+                tenant_id=tenant.id,
+                deposit_id=deposit.id,
+                patient_id=visit.id,
+                provider="asaas",
+                reason="amount_under",
+                dedupe_key="asaas:pay_carry:amount_under",
+            )
+        )
+        session.add(
+            AppointmentReminder(
+                tenant_id=tenant.id,
+                appointment_id=appointment.id,
+                patient_id=visit.id,
+                kind="day",
+                appointment_start_at=appointment.start_at,
+                due_at=appointment.start_at - timedelta(days=1),
+            )
+        )
+        session.add(
+            PatientPaymentCustomer(
+                tenant_id=tenant.id,
+                patient_id=visit.id,
+                provider="asaas",
+                provider_customer_id="cus_visit",
+            )
+        )
+        session.add(
+            BookingHold(
+                tenant_id=tenant.id,
+                patient_id=visit.id,
+                conversation_id=visit_conv.id,
+                start_at=appointment.start_at + timedelta(hours=2),
+                end_at=appointment.start_at + timedelta(hours=3),
+                expires_at=datetime.now(UTC) + timedelta(minutes=10),
+            )
+        )
+        await session.commit()
+
+    async with db() as session:
+        result = await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+
+    assert result.status == "discarded"
+    assert result.carried_appointments == 1
+    async with db() as session:
+        moved_deposit = await session.get(PixDeposit, deposit.id)
+        assert moved_deposit.patient_id == account.id
+        assert moved_deposit.conversation_id == account_conv.id
+        # The paid promotion reads the conversation from the snapshot, not the column.
+        assert moved_deposit.booking_snapshot["conversation_id"] == str(account_conv.id)
+        assert moved_deposit.booking_snapshot["start_at"] == "2026-12-03T13:30:00+00:00"
+        item = await session.scalar(select(PaymentAttentionItem))
+        assert item.patient_id == account.id
+        reminder = await session.scalar(select(AppointmentReminder))
+        assert reminder.patient_id == account.id
+        customer = await session.scalar(select(PatientPaymentCustomer))
+        assert (customer.patient_id, customer.provider_customer_id) == (account.id, "cus_visit")
+        hold = await session.scalar(select(BookingHold))
+        assert (hold.patient_id, hold.conversation_id) == (account.id, account_conv.id)
+
+
+async def test_carry_keeps_the_account_payment_customer(db) -> None:
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    account, _ = await _portal_patient(db, tenant, ACCOUNT)
+    await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
+    async with db() as session:
+        for patient, customer_id in ((visit, "cus_visit"), (account, "cus_account")):
+            session.add(
+                PatientPaymentCustomer(
+                    tenant_id=tenant.id,
+                    patient_id=patient.id,
+                    provider="asaas",
+                    provider_customer_id=customer_id,
+                )
+            )
+        await session.commit()
+    async with db() as session:
+        await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    async with db() as session:
+        customers = list(await session.scalars(select(PatientPaymentCustomer)))
+    assert [(c.patient_id, c.provider_customer_id) for c in customers] == [
+        (account.id, "cus_account")
+    ]
+
+
+async def test_carry_continues_the_visit_step_in_the_account(db) -> None:
+    """A visit waiting for its Pix keeps waiting - in the conversation the patient is now in."""
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    _, account_conv = await _portal_patient(db, tenant, ACCOUNT)
+    await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
+    async with db() as session:
+        live = await session.get(Conversation, visit_conv.id)
+        live.flow_state = FlowState.AWAITING_DEPOSIT
+        live.flow_selected_slot = "2026-12-03T13:30:00+00:00"
+        live.flow_selected_type = "Consulta"
+        stale = await session.get(Conversation, account_conv.id)
+        stale.flow_state = FlowState.AWAITING_EMAIL_CODE
+        await session.commit()
+    async with db() as session:
+        await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    async with db() as session:
+        conversation = await session.get(Conversation, account_conv.id)
+    assert conversation.flow_state == FlowState.AWAITING_DEPOSIT
+    assert conversation.flow_selected_slot == "2026-12-03T13:30:00+00:00"
+    assert conversation.flow_selected_type == "Consulta"
+
+
+async def test_carry_gives_the_account_the_consent_the_visit_gave(db) -> None:
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    account, _ = await _portal_patient(db, tenant, ACCOUNT)
+    await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
+    async with db() as session:
+        row = await session.get(Patient, account.id)
+        row.lgpd_accepted_at = None
+        row.lgpd_accepted = False
+        await session.commit()
+    async with db() as session:
+        await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    async with db() as session:
+        row = await session.get(Patient, account.id)
+    assert row.lgpd_accepted is True
+    assert row.lgpd_accepted_at is not None
+
+
+async def test_carry_opens_the_account_here_when_it_has_no_patient_yet(db) -> None:
+    """The account exists in brain-api but never talked to THIS clinic: its row is created
+    here, in this tenant only - the same handle at another clinic is never touched."""
+    tenant = await _tenant(db)
+    other = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    elsewhere, _ = await _portal_patient(db, other, ACCOUNT)
+    appointment = await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
+    async with db() as session:
+        await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    async with db() as session:
+        account = await session.scalar(
+            select(Patient).where(Patient.tenant_id == tenant.id, Patient.external_id == ACCOUNT)
+        )
+        assert account is not None and account.id != elsewhere.id
+        assert account.channel == "brain_message"
+        assert account.lgpd_accepted is True
+        conversation = await session.scalar(
+            select(Conversation).where(Conversation.patient_id == account.id)
+        )
+        moved = await session.get(Appointment, appointment.id)
+        assert (moved.patient_id, moved.conversation_id) == (account.id, conversation.id)
+        confirmation = await session.scalar(
+            select(Message).where(Message.conversation_id == conversation.id)
+        )
+        assert confirmation.body == CONFIRMATION
+        assert (
+            await session.scalar(
+                select(Patient).where(Patient.tenant_id == other.id, Patient.external_id == ACCOUNT)
+            )
+            is not None
+        )
+
+
+async def test_visit_without_a_booking_carries_nothing(db) -> None:
+    """The 2026-10-01 path is unchanged: nothing booked, nothing carried, nothing created."""
+    tenant = await _tenant(db)
+    await _portal_patient(db, tenant, VISIT, messages=3)
+    async with db() as session:
+        result = await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    assert (result.status, result.carried_appointments) == ("discarded", 0)
+    assert await _count(db, Patient) == 0
+    assert await _count(db, Conversation) == 0
+    assert await _count(db, Message) == 0
+
+
+async def test_carry_target_is_looked_up_on_the_portal_channel_only(db) -> None:
+    """A WhatsApp patient whose number equals the handle string is never the target."""
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    whatsapp, _ = await _portal_patient(db, tenant, ACCOUNT, channel="whatsapp")
+    appointment = await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
+    async with db() as session:
+        await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    async with db() as session:
+        moved = await session.get(Appointment, appointment.id)
+        target = await session.get(Patient, moved.patient_id)
+    assert target.id != whatsapp.id
+    assert target.channel == "brain_message"

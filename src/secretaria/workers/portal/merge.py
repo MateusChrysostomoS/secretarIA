@@ -43,6 +43,12 @@ async def merge_brain_message_visit(
     staring at a stale step. An account that never had a conversation here gets the normal
     opening instead (that IS its first time).
 
+    A visit that BOOKED before the merge (TASK-103: the code could not be mailed at the start)
+    keeps its consultation: `discard_visit` carries it, its payment rows, its step and the
+    messages from the booking on into the account first. The confirmation then is the
+    account's newest message, seconds old, so the quiet window below lets the patient land on
+    it instead of stacking the menu on top.
+
     Idempotent through a ledger key, like the open job. The discard is committed BEFORE
     anything is sent, so a send failure can never resurrect the visit.
     """
@@ -74,9 +80,16 @@ async def _finish_merge(
     ctx: dict, tenant_uuid: UUID, tenant_id: str, visit_external_id: str, into_external_id: str
 ) -> None:
     async with async_session_factory() as session:
-        discarded = await discard_visit(session, tenant_uuid, visit_external_id)
+        discarded = await discard_visit(
+            session, tenant_uuid, visit_external_id, into_external_id=into_external_id
+        )
         await session.commit()
-    logger.info("brain_message_merge_discarded", tenant_id=tenant_id, status=discarded.status)
+    logger.info(
+        "brain_message_merge_discarded",
+        tenant_id=tenant_id,
+        status=discarded.status,
+        carried_appointments=discarded.carried_appointments,
+    )
 
     async with async_session_factory() as session:
         account = await session.scalar(

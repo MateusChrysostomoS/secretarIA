@@ -1,4 +1,4 @@
-"""Throw away a Portal VISIT that was merged into an existing account.
+"""Throw away a Portal VISIT that was merged into an existing account - keeping what it booked.
 
 A visit is the conversation a person has BEFORE the clinic knows who they are (greeting,
 e-mail, code). When the address turns out to belong to an account that already has its own
@@ -8,8 +8,22 @@ is left orphaned: nobody can reach it, and every signup used to leave one behind
 What is deleted is the conversation's own data: messages, the pseudonym map, booking holds,
 the conversation and the patient row. What is NOT deleted: `consent_events` (keyed by the
 visit's string handle, an audit trail on purpose) and `processed_events` (idempotence ledger).
-No appointment guard (owner's decision, 2026-10-01): a visit that merges into an existing
-account has by construction never booked - the code is asked BEFORE consent and booking.
+
+What a visit BOOKED is carried into the account first (owner, 2026-11-30, TASK-103). The
+2026-10-01 decision assumed a merging visit never booked, because the code is asked BEFORE
+consent and booking. That holds only while the code can be mailed at the start: when it
+cannot (mail service down, code limit reached, brain-api briefly unreachable), the visitor
+goes on to consent and books as a visitor, and the code proven at the end merges the visit.
+Deleting the patient row then left the consultation on the agenda with no patient (ON DELETE
+SET NULL), invisible to the patient, its confirmation gone with the conversation. Given
+`into_external_id`, `discard_visit` now moves every row that points at the visit's patient or
+conversation (appointments, Pix deposits and their booking snapshot, release offers,
+reminders, payment attention items, the payment customer, live holds) to the account's - its
+patient and conversation are created here when the account never talked to this clinic - and
+the account inherits the visit's consent, its current step and the messages written from the
+first booking on (the confirmation, the Pix card). The greeting, e-mail and code before it are
+still thrown away, so the opening still shows once. A visit that booked nothing carries
+nothing and is discarded exactly as before.
 
 The function does not commit: the caller owns the transaction. Children are deleted
 explicitly because SQLite (tests) does not enforce ON DELETE CASCADE.
@@ -22,27 +36,56 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, inspect, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.core.logging import get_logger
-from secretaria.models import Conversation, Message, MessageDirection, Patient
+from secretaria.models import (
+    AppointmentReminder,
+    Conversation,
+    DepositReleaseOffer,
+    FlowState,
+    Message,
+    MessageDirection,
+    Patient,
+    PatientPaymentCustomer,
+    PaymentAttentionItem,
+    PixDeposit,
+)
 from secretaria.models.appointment import Appointment
 from secretaria.models.booking_hold import BookingHold
 from secretaria.models.conversation_pii_token_map import ConversationPiiTokenMap
 from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
+from secretaria.services.patient_context import as_utc
 
 logger = get_logger(__name__)
+
+# A visit caught waiting on its own identity has no step worth continuing in the account.
+_IDENTITY_STATES = frozenset(
+    {FlowState.AWAITING_EMAIL, FlowState.AWAITING_EMAIL_CODE, FlowState.AWAITING_NAME}
+)
 
 
 @dataclass(frozen=True)
 class VisitDiscard:
     status: Literal["discarded", "absent"]
     messages: int = 0
+    carried_appointments: int = 0
+    carried_messages: int = 0
+
+
+@dataclass(frozen=True)
+class _Carried:
+    appointments: int = 0
+    messages: int = 0
 
 
 async def discard_visit(
-    session: AsyncSession, tenant_id: UUID, visit_external_id: str
+    session: AsyncSession,
+    tenant_id: UUID,
+    visit_external_id: str,
+    *,
+    into_external_id: str | None = None,
 ) -> VisitDiscard:
     patient = await session.scalar(
         select(Patient).where(
@@ -54,9 +97,19 @@ async def discard_visit(
     if patient is None:
         return VisitDiscard(status="absent")
 
-    conversation_ids = list(
-        await session.scalars(select(Conversation.id).where(Conversation.patient_id == patient.id))
+    conversations = list(
+        await session.scalars(
+            select(Conversation)
+            .where(Conversation.patient_id == patient.id)
+            .order_by(Conversation.created_at)
+        )
     )
+    conversation_ids = [conversation.id for conversation in conversations]
+    carried = _Carried()
+    if into_external_id is not None and into_external_id != visit_external_id:
+        carried = await _carry_into_account(
+            session, tenant_id, patient, conversations, into_external_id
+        )
     message_count = 0
     if conversation_ids:
         message_count = (
@@ -71,8 +124,208 @@ async def discard_visit(
             await session.execute(delete(child).where(child.conversation_id.in_(conversation_ids)))
         await session.execute(delete(Conversation).where(Conversation.id.in_(conversation_ids)))
     await session.execute(delete(Patient).where(Patient.id == patient.id))
-    logger.info("visit_discarded", tenant_id=str(tenant_id), messages=message_count)
-    return VisitDiscard(status="discarded", messages=message_count)
+    logger.info(
+        "visit_discarded",
+        tenant_id=str(tenant_id),
+        messages=message_count,
+        carried_appointments=carried.appointments,
+        carried_messages=carried.messages,
+    )
+    return VisitDiscard(
+        status="discarded",
+        messages=message_count,
+        carried_appointments=carried.appointments,
+        carried_messages=carried.messages,
+    )
+
+
+async def _carry_into_account(
+    session: AsyncSession,
+    tenant_id: UUID,
+    visit: Patient,
+    conversations: list[Conversation],
+    into_external_id: str,
+) -> _Carried:
+    """Move what the visit booked onto the account's patient and conversation.
+
+    Triggered by an appointment or a Pix deposit of the visit; everything else that can point
+    at a visit (reminders, release offers, attention items, payment customer, holds) only
+    exists alongside one of those. Nothing here deletes the visit: `discard_visit` does that
+    afterwards, and what was moved is no longer the visit's.
+    """
+    conversation_ids = [conversation.id for conversation in conversations]
+
+    def owned_by_visit(model):
+        clause = model.patient_id == visit.id
+        if conversation_ids:
+            clause = or_(clause, model.conversation_id.in_(conversation_ids))
+        return clause
+
+    appointments = list(
+        await session.scalars(
+            select(Appointment).where(
+                Appointment.tenant_id == tenant_id, owned_by_visit(Appointment)
+            )
+        )
+    )
+    deposits = list(
+        await session.scalars(
+            select(PixDeposit).where(PixDeposit.tenant_id == tenant_id, owned_by_visit(PixDeposit))
+        )
+    )
+    if not appointments and not deposits:
+        return _Carried()
+
+    account, account_conversation = await _account_rows(session, tenant_id, into_external_id)
+    visit_conversations = {str(conversation_id) for conversation_id in conversation_ids}
+
+    for row in (*appointments, *deposits):
+        if row.patient_id == visit.id:
+            row.patient_id = account.id
+        if row.conversation_id in conversation_ids:
+            row.conversation_id = account_conversation.id
+    for deposit in deposits:
+        # The paid promotion of a `before` deposit reads the conversation from its snapshot.
+        snapshot = deposit.booking_snapshot
+        if isinstance(snapshot, dict) and snapshot.get("conversation_id") in visit_conversations:
+            deposit.booking_snapshot = {
+                **snapshot,
+                "conversation_id": str(account_conversation.id),
+            }
+
+    for model in (DepositReleaseOffer, AppointmentReminder, PaymentAttentionItem):
+        await session.execute(
+            update(model)
+            .where(model.tenant_id == tenant_id, model.patient_id == visit.id)
+            .values(patient_id=account.id)
+        )
+    if conversation_ids:
+        await session.execute(
+            update(DepositReleaseOffer)
+            .where(
+                DepositReleaseOffer.tenant_id == tenant_id,
+                DepositReleaseOffer.conversation_id.in_(conversation_ids),
+            )
+            .values(conversation_id=account_conversation.id)
+        )
+        # A live hold is a slot still protected for this patient (a `before` deposit waiting
+        # for its Pix); an expired one is deleted with the visit, as before.
+        await session.execute(
+            update(BookingHold)
+            .where(
+                BookingHold.conversation_id.in_(conversation_ids),
+                BookingHold.expires_at > datetime.now(UTC),
+            )
+            .values(patient_id=account.id, conversation_id=account_conversation.id)
+        )
+
+    await _carry_payment_customers(session, tenant_id, visit, account)
+    _carry_patient_facts(visit, account)
+    if conversations and conversations[-1].flow_state not in _IDENTITY_STATES:
+        _carry_flow_step(conversations[-1], account_conversation)
+
+    booked_at = min(as_utc(row.created_at) for row in (*appointments, *deposits))
+    moved_messages = 0
+    if conversation_ids:
+        rows = await session.execute(
+            select(Message.id, Message.created_at).where(
+                Message.conversation_id.in_(conversation_ids)
+            )
+        )
+        message_ids = [
+            message_id for message_id, created_at in rows if as_utc(created_at) >= booked_at
+        ]
+        if message_ids:
+            await session.execute(
+                update(Message)
+                .where(Message.id.in_(message_ids))
+                .values(conversation_id=account_conversation.id)
+            )
+        moved_messages = len(message_ids)
+    await session.flush()
+    return _Carried(appointments=len(appointments), messages=moved_messages)
+
+
+async def _account_rows(
+    session: AsyncSession, tenant_id: UUID, into_external_id: str
+) -> tuple[Patient, Conversation]:
+    """The account's Portal patient and conversation at THIS clinic, created when missing.
+
+    An account that never talked to this clinic has no row here yet; the merge job would open
+    it next, and `process_brain_message_open` reuses what this creates (same unique keys, so a
+    concurrent open fails one transaction and the job retries).
+    """
+    account = await session.scalar(
+        select(Patient).where(
+            Patient.tenant_id == tenant_id,
+            Patient.channel == CHANNEL_BRAIN_MESSAGE,
+            Patient.external_id == into_external_id,
+        )
+    )
+    if account is None:
+        account = Patient(
+            tenant_id=tenant_id,
+            channel=CHANNEL_BRAIN_MESSAGE,
+            external_id=into_external_id,
+        )
+        session.add(account)
+        await session.flush()
+    conversation = await session.scalar(
+        select(Conversation).where(
+            Conversation.tenant_id == tenant_id, Conversation.patient_id == account.id
+        )
+    )
+    if conversation is None:
+        conversation = Conversation(tenant_id=tenant_id, patient_id=account.id)
+        session.add(conversation)
+        await session.flush()
+    return account, conversation
+
+
+async def _carry_payment_customers(
+    session: AsyncSession, tenant_id: UUID, visit: Patient, account: Patient
+) -> None:
+    """The visit's provider customer moves unless the account already has its own."""
+    customers = list(
+        await session.scalars(
+            select(PatientPaymentCustomer).where(
+                PatientPaymentCustomer.tenant_id == tenant_id,
+                PatientPaymentCustomer.patient_id == visit.id,
+            )
+        )
+    )
+    for customer in customers:
+        taken = await session.scalar(
+            select(PatientPaymentCustomer.id).where(
+                PatientPaymentCustomer.tenant_id == tenant_id,
+                PatientPaymentCustomer.patient_id == account.id,
+                PatientPaymentCustomer.provider == customer.provider,
+            )
+        )
+        if taken is None:
+            customer.patient_id = account.id
+        else:
+            await session.delete(customer)
+
+
+def _carry_patient_facts(visit: Patient, account: Patient) -> None:
+    """Fill what the account lacks from the visit - the same person, proven by the code."""
+    if visit.lgpd_accepted and not account.lgpd_accepted:
+        account.lgpd_accepted_at = visit.lgpd_accepted_at or datetime.now(UTC)
+        account.lgpd_accepted = True
+    account.name = account.name or visit.name
+    account.email = account.email or visit.email
+    account.asaas_customer_id = account.asaas_customer_id or visit.asaas_customer_id
+
+
+def _carry_flow_step(source: Conversation, target: Conversation) -> None:
+    """The account's conversation continues at the visit's step (e.g. waiting for the Pix).
+
+    Its own step is stale by construction - the patient was in the visit until now.
+    """
+    for attribute in inspect(Conversation).column_attrs:
+        if attribute.key.startswith("flow_"):
+            setattr(target, attribute.key, getattr(source, attribute.key))
 
 
 @dataclass(frozen=True)

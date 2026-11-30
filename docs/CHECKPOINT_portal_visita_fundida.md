@@ -31,6 +31,34 @@ L2 de `docs/LACUNAS_PORTAL_2026-10-01.md` e decisão do dono de 2026-10-01.
   seus polls atrasados não podem repopular a instância da conta. Identidade igual
   conserva a instância e o rascunho do paciente.
 
+## TASK-103 (2026-11-30) — visita que já marcou é levada para a conta
+
+A decisão de 2026-10-01 ("visita que se funde nunca marcou") só vale quando o código sai no início. Se o envio
+falha (serviço de e-mail, limite de códigos, brain-api fora por instantes), o ramo `account_exists` de
+`workers/portal/identity.py::_continue_after_email_claim` segue para a LGPD, a pessoa marca como visitante e prova o
+código no fim; o descarte deixava a consulta sem paciente (`ON DELETE SET NULL`), fora de "Gerenciar consulta" e sem
+confirmação. Decisão do dono (2026-11-30): levar para a conta.
+
+- `discard_visit(..., into_external_id=...)` (só o job de fusão passa o argumento) chama `_carry_into_account` quando
+  a visita tem consulta (`appointments`) ou sinal (`pix_deposits`), por `patient_id` OU `conversation_id`. Move para a
+  ficha/conversa da conta: consultas, sinais (inclusive `booking_snapshot.conversation_id`, lido pela promoção paga),
+  `deposit_release_offers`, `appointment_reminders`, `payment_attention_items`, `patient_payment_customers` (o da
+  visita só se a conta não tiver um do mesmo provedor) e reservas VIVAS. A conta herda o consentimento LGPD se não
+  tiver, nome/e-mail/`asaas_customer_id` vazios, os campos `flow_*` da conversa da visita (salvo estados de
+  identidade) e as mensagens criadas a partir da primeira consulta/sinal (confirmação, cartão do Pix). Saudação,
+  e-mail e código continuam apagados. Ficha e conversa da conta são criadas aqui se a conta nunca falou com a
+  clínica (só no canal Portal e só nesta clínica).
+- Visita sem consulta nem sinal: comportamento idêntico ao de 2026-10-01 (nada criado, nada movido).
+- No job, a confirmação movida é a mensagem mais nova da conta (segundos), então a janela de silêncio
+  (`PORTAL_ENTRY_QUIET_MINUTES`) evita empilhar o menu: a paciente cai na confirmação.
+- Log: `visit_discarded carried_appointments=N carried_messages=M` e `brain_message_merge_discarded
+  carried_appointments=N` (sem dados pessoais).
+- Testes: `tests/test_visit_merge_carry.py`. Prova local (kit sintético, e-mail desligado no início): consulta
+  na ficha da conta, listada em "Suas consultas", confirmação na conversa da conta, agenda com o nome —
+  `C:/TECH/BRAIN/tasks/TASK-103/`.
+- Não coberto: o caminho com sinal Pix só foi provado em teste automatizado (sem provedor de pagamento local); a
+  corrida entre ganchos pós-agendamento ainda rodando e o descarte é a mesma de antes.
+
 ## Revisão independente e correções
 
 A revisão final apontou dois achados Important, reproduzidos antes das correções:
