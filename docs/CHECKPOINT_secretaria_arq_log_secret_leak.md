@@ -94,3 +94,14 @@ aspas intacta. Corrigido (o valor aceita prefixo `[bBrRuU]{0,2}` antes da aspa) 
 aninhados, repr com aspas duplas, aspas escapadas, a linha `● result`, truncamento no meio do
 valor e da chave, ausência de ReDoS, e o filtro instalado antes do loop de jobs. Decisão: READY
 após o fix. Suíte final: 2385 passed.
+
+## 7. Erros de banco (TASK-105, 2026-11-30)
+
+Outro caminho, fora do filtro acima: quando um INSERT/UPDATE falha (ex.: chave estrangeira na
+promoção de consulta paga, que grava `attendee_name`), o texto da exceção do SQLAlchemy trazia
+`[parameters: (...)]` com os valores gravados, e o arq loga a exceção com traceback (`exc_info`) —
+o filtro redige a mensagem, nunca o texto da exceção. Correção: `hide_parameters=True` no motor de
+`core/database.py` (único `create_async_engine` de `src/`); o comando SQL continua no erro, os
+valores não. Teste: `tests/test_database_hide_parameters.py`. Fora do alcance: o `DETAIL` do
+Postgres em violação de unicidade ("Key (col)=(valor) already exists") vem do próprio banco e não
+é coberto por essa opção; e `migrations/env.py` (Alembic) tem motor próprio, sem a opção.

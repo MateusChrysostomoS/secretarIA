@@ -23,6 +23,9 @@ engine = create_async_engine(
     _settings.DATABASE_URL,
     echo=False,
     pool_pre_ping=True,
+    # LGPD: a failed statement's error text would otherwise carry its bound values
+    # (names, e-mails, phones) into worker tracebacks and logs (TASK-105).
+    hide_parameters=True,
 )
 
 async_session_factory = async_sessionmaker(
