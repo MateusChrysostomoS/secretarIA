@@ -18,12 +18,14 @@ Deleting the patient row then left the consultation on the agenda with no patien
 SET NULL), invisible to the patient, its confirmation gone with the conversation. Given
 `into_external_id`, `discard_visit` now moves every row that points at the visit's patient or
 conversation (appointments, Pix deposits and their booking snapshot, release offers,
-reminders, payment attention items, the payment customer, live holds) to the account's - its
-patient and conversation are created here when the account never talked to this clinic - and
-the account inherits the visit's consent, its current step and the messages written from the
-first booking on (the confirmation, the Pix card). The greeting, e-mail and code before it are
-still thrown away, so the opening still shows once. A visit that booked nothing carries
-nothing and is discarded exactly as before.
+reminders, payment attention items, the payment customer, the holds' patient and the hold a
+waiting deposit pays for) to the account's - its patient and conversation are created here
+when the account never talked to this clinic. The account inherits the visit's consent (with
+its own audit row), the visit's step when the account's own is stale, and the bot's messages
+from the first booking on (the confirmation, the Pix card). The greeting, e-mail, code
+exchange and files are still thrown away, so the opening still shows once. A visit that
+booked nothing (an expired charge alone is not a booking) carries nothing and is discarded
+exactly as before. Codex review of these rules: BRAIN `tasks/TASK-103/REVIEW.md`.
 
 The function does not commit: the caller owns the transaction. Children are deleted
 explicitly because SQLite (tests) does not enforce ON DELETE CASCADE.
@@ -32,31 +34,41 @@ explicitly because SQLite (tests) does not enforce ON DELETE CASCADE.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import delete, func, inspect, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from secretaria.config import get_settings
 from secretaria.core.logging import get_logger
 from secretaria.models import (
     AppointmentReminder,
+    ConsentEvent,
     Conversation,
     DepositReleaseOffer,
     FlowState,
+    HandoverState,
     Message,
     MessageDirection,
+    MessageSender,
     Patient,
     PatientPaymentCustomer,
     PaymentAttentionItem,
     PixDeposit,
+    PixDepositStatus,
 )
 from secretaria.models.appointment import Appointment
 from secretaria.models.booking_hold import BookingHold
 from secretaria.models.conversation_pii_token_map import ConversationPiiTokenMap
 from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.patient_context import as_utc
+from secretaria.services.pending_identity import (
+    IDENTITY_BACK_ACTION,
+    IDENTITY_CHANGE_EMAIL_ACTION,
+    IDENTITY_RESEND_ACTION,
+)
 
 logger = get_logger(__name__)
 
@@ -64,6 +76,13 @@ logger = get_logger(__name__)
 _IDENTITY_STATES = frozenset(
     {FlowState.AWAITING_EMAIL, FlowState.AWAITING_EMAIL_CODE, FlowState.AWAITING_NAME}
 )
+# The code card's buttons: a card carrying any of them is the code exchange, never carried.
+_IDENTITY_CARD_ACTIONS = frozenset(
+    {IDENTITY_BACK_ACTION, IDENTITY_RESEND_ACTION, IDENTITY_CHANGE_EMAIL_ACTION}
+)
+# A charge that can still be paid, or was paid: the booking it stands for is the patient's.
+_LIVE_DEPOSIT_STATUSES = frozenset({PixDepositStatus.AWAITING, PixDepositStatus.PAID})
+CARRIED_CONSENT_KIND = "visit_terms_carried"
 
 
 @dataclass(frozen=True)
@@ -87,12 +106,20 @@ async def discard_visit(
     *,
     into_external_id: str | None = None,
 ) -> VisitDiscard:
+    # FOR UPDATE on the visit's patient and conversations (Postgres; SQLite ignores it): any
+    # concurrent writer that points a NEW row at them - a paid Pix promoting its booking, a
+    # hook's message - needs a key-share lock on these rows, so it either committed before
+    # this read (and is seen below, and carried) or waits for this transaction and then fails
+    # its foreign key and retries against the rows already moved to the account. Without it
+    # an appointment committed between the reads below and the delete lost its patient.
     patient = await session.scalar(
-        select(Patient).where(
+        select(Patient)
+        .where(
             Patient.tenant_id == tenant_id,
             Patient.channel == CHANNEL_BRAIN_MESSAGE,
             Patient.external_id == visit_external_id,
         )
+        .with_for_update()
     )
     if patient is None:
         return VisitDiscard(status="absent")
@@ -102,6 +129,7 @@ async def discard_visit(
             select(Conversation)
             .where(Conversation.patient_id == patient.id)
             .order_by(Conversation.created_at)
+            .with_for_update()
         )
     )
     conversation_ids = [conversation.id for conversation in conversations]
@@ -148,10 +176,11 @@ async def _carry_into_account(
 ) -> _Carried:
     """Move what the visit booked onto the account's patient and conversation.
 
-    Triggered by an appointment or a Pix deposit of the visit; everything else that can point
-    at a visit (reminders, release offers, attention items, payment customer, holds) only
-    exists alongside one of those. Nothing here deletes the visit: `discard_visit` does that
-    afterwards, and what was moved is no longer the visit's.
+    Triggered by an appointment or a LIVE Pix deposit (awaiting or paid) of the visit - an
+    expired, never-paid charge alone is not a booking and changes nothing. Everything else
+    that can point at a visit (reminders, release offers, attention items, payment customer,
+    holds) only exists alongside one of those. Nothing here deletes the visit:
+    `discard_visit` does that afterwards, and what was moved is no longer the visit's.
     """
     conversation_ids = [conversation.id for conversation in conversations]
 
@@ -173,10 +202,17 @@ async def _carry_into_account(
             select(PixDeposit).where(PixDeposit.tenant_id == tenant_id, owned_by_visit(PixDeposit))
         )
     )
-    if not appointments and not deposits:
+    live_deposits = [
+        deposit
+        for deposit in deposits
+        if deposit.status in _LIVE_DEPOSIT_STATUSES or deposit.appointment_id is not None
+    ]
+    if not appointments and not live_deposits:
         return _Carried()
+    booked_at = min(as_utc(row.created_at) for row in (*appointments, *live_deposits))
 
     account, account_conversation = await _account_rows(session, tenant_id, into_external_id)
+    account_busy = await _conversation_in_use(session, account_conversation)
     visit_conversations = {str(conversation_id) for conversation_id in conversation_ids}
 
     for row in (*appointments, *deposits):
@@ -199,6 +235,13 @@ async def _carry_into_account(
             .where(model.tenant_id == tenant_id, model.patient_id == visit.id)
             .values(patient_id=account.id)
         )
+    # Every hold keeps its patient - a service change's difference holds the slot with the
+    # patient and NO conversation, and must not lose it.
+    await session.execute(
+        update(BookingHold)
+        .where(BookingHold.tenant_id == tenant_id, BookingHold.patient_id == visit.id)
+        .values(patient_id=account.id)
+    )
     if conversation_ids:
         await session.execute(
             update(DepositReleaseOffer)
@@ -208,32 +251,45 @@ async def _carry_into_account(
             )
             .values(conversation_id=account_conversation.id)
         )
-        # A live hold is a slot still protected for this patient (a `before` deposit waiting
-        # for its Pix); an expired one is deleted with the visit, as before.
-        await session.execute(
-            update(BookingHold)
-            .where(
-                BookingHold.conversation_id.in_(conversation_ids),
-                BookingHold.expires_at > datetime.now(UTC),
+        # Only the slot an awaiting deposit is paying for moves into the account's
+        # conversation; any other hold of the visit (an abandoned pick) goes with it, as before.
+        paid_for = [
+            deposit.hold_id
+            for deposit in deposits
+            if deposit.status == PixDepositStatus.AWAITING and deposit.hold_id is not None
+        ]
+        if paid_for:
+            await session.execute(
+                update(BookingHold)
+                .where(
+                    BookingHold.id.in_(paid_for),
+                    BookingHold.conversation_id.in_(conversation_ids),
+                    BookingHold.expires_at > datetime.now(UTC),
+                )
+                .values(conversation_id=account_conversation.id)
             )
-            .values(patient_id=account.id, conversation_id=account_conversation.id)
-        )
 
     await _carry_payment_customers(session, tenant_id, visit, account)
-    _carry_patient_facts(visit, account)
-    if conversations and conversations[-1].flow_state not in _IDENTITY_STATES:
+    _carry_patient_facts(session, visit, account)
+    # The account's step is taken over only when it is stale: not while a person of the
+    # clinic is handling it, not while the account is talking there right now.
+    if conversations and conversations[-1].flow_state not in _IDENTITY_STATES and not account_busy:
         _carry_flow_step(conversations[-1], account_conversation)
 
-    booked_at = min(as_utc(row.created_at) for row in (*appointments, *deposits))
     moved_messages = 0
     if conversation_ids:
         rows = await session.execute(
-            select(Message.id, Message.created_at).where(
-                Message.conversation_id.in_(conversation_ids)
-            )
+            select(
+                Message.id,
+                Message.created_at,
+                Message.direction,
+                Message.sender,
+                Message.attachment,
+                Message.interactive,
+            ).where(Message.conversation_id.in_(conversation_ids))
         )
         message_ids = [
-            message_id for message_id, created_at in rows if as_utc(created_at) >= booked_at
+            row.id for row in rows if as_utc(row.created_at) >= booked_at and _carried_message(row)
         ]
         if message_ids:
             await session.execute(
@@ -308,24 +364,68 @@ async def _carry_payment_customers(
             await session.delete(customer)
 
 
-def _carry_patient_facts(visit: Patient, account: Patient) -> None:
-    """Fill what the account lacks from the visit - the same person, proven by the code."""
+def _carry_patient_facts(session: AsyncSession, visit: Patient, account: Patient) -> None:
+    """Fill what the account lacks from the visit - the same person, proven by the code.
+
+    Consent carried over leaves its own audit row under the ACCOUNT's handle, naming the
+    visit whose `consent_events` row (kept, keyed by the visit's handle) holds the original.
+    """
     if visit.lgpd_accepted and not account.lgpd_accepted:
         account.lgpd_accepted_at = visit.lgpd_accepted_at or datetime.now(UTC)
         account.lgpd_accepted = True
+        session.add(
+            ConsentEvent(
+                tenant_id=account.tenant_id,
+                wa_id=account.external_id,
+                kind=CARRIED_CONSENT_KIND,
+                legal_basis=(
+                    "aceite dos Termos de Uso e da Política de Privacidade registrado na "
+                    f"visita {visit.external_id}, unida a esta conta pelo código de e-mail"
+                ),
+            )
+        )
     account.name = account.name or visit.name
     account.email = account.email or visit.email
     account.asaas_customer_id = account.asaas_customer_id or visit.asaas_customer_id
 
 
+async def _conversation_in_use(session: AsyncSession, conversation: Conversation) -> bool:
+    """A person of the clinic is handling it, or it spoke within the quiet window."""
+    if conversation.handover_state == HandoverState.HUMAN_ACTIVE:
+        return True
+    latest = await session.scalar(
+        select(func.max(Message.created_at)).where(Message.conversation_id == conversation.id)
+    )
+    if latest is None:
+        return False
+    quiet = timedelta(minutes=get_settings().PORTAL_ENTRY_QUIET_MINUTES)
+    return datetime.now(UTC) - as_utc(latest) < quiet
+
+
+def _carried_message(row) -> bool:
+    """What the patient must find in the account: the bot's own words after the booking (the
+    confirmation, the Pix card). Never the code exchange (the patient's code, the code card)
+    and never a file, whose storage key is scoped to the visit's patient."""
+    if row.direction != MessageDirection.OUTBOUND or row.sender != MessageSender.BOT:
+        return False
+    if row.attachment is not None:
+        return False
+    options = (row.interactive or {}).get("options") if isinstance(row.interactive, dict) else None
+    ids = {option.get("id") for option in options or () if isinstance(option, dict)}
+    return not (ids & _IDENTITY_CARD_ACTIONS)
+
+
 def _carry_flow_step(source: Conversation, target: Conversation) -> None:
     """The account's conversation continues at the visit's step (e.g. waiting for the Pix).
 
-    Its own step is stale by construction - the patient was in the visit until now.
+    Called only when the account's own step is stale (see `_conversation_in_use`). A pending
+    "quer continuar?" of the account would eat the next reply and wipe the step just carried,
+    so it goes too.
     """
     for attribute in inspect(Conversation).column_attrs:
         if attribute.key.startswith("flow_"):
             setattr(target, attribute.key, getattr(source, attribute.key))
+    target.reactivation_origin = None
 
 
 @dataclass(frozen=True)

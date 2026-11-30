@@ -16,11 +16,14 @@ before it are still thrown away.
 
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from secretaria.models import (
+    ConsentEvent,
     Conversation,
+    DepositReleaseOffer,
     FlowState,
+    HandoverState,
     Message,
     MessageDirection,
     MessageSender,
@@ -165,14 +168,29 @@ async def test_carry_moves_every_row_that_points_at_the_visit(db) -> None:
                 provider_customer_id="cus_visit",
             )
         )
+        # The slot a `before` deposit is paying for: it must stay protected for the patient.
+        hold = BookingHold(
+            tenant_id=tenant.id,
+            patient_id=visit.id,
+            conversation_id=visit_conv.id,
+            start_at=appointment.start_at + timedelta(hours=2),
+            end_at=appointment.start_at + timedelta(hours=3),
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+        )
+        session.add(hold)
+        await session.flush()
+        deposit.hold_id = hold.id
+        now = datetime.now(UTC)
         session.add(
-            BookingHold(
+            DepositReleaseOffer(
                 tenant_id=tenant.id,
+                deposit_id=deposit.id,
+                released_appointment_id=appointment.id,
                 patient_id=visit.id,
                 conversation_id=visit_conv.id,
-                start_at=appointment.start_at + timedelta(hours=2),
-                end_at=appointment.start_at + timedelta(hours=3),
-                expires_at=datetime.now(UTC) + timedelta(minutes=10),
+                released_at=now,
+                decide_by_at=now + timedelta(hours=12),
+                expires_at=now + timedelta(hours=24),
             )
         )
         await session.commit()
@@ -198,6 +216,8 @@ async def test_carry_moves_every_row_that_points_at_the_visit(db) -> None:
         assert (customer.patient_id, customer.provider_customer_id) == (account.id, "cus_visit")
         hold = await session.scalar(select(BookingHold))
         assert (hold.patient_id, hold.conversation_id) == (account.id, account_conv.id)
+        offer = await session.scalar(select(DepositReleaseOffer))
+        assert (offer.patient_id, offer.conversation_id) == (account.id, account_conv.id)
 
 
 async def test_carry_keeps_the_account_payment_customer(db) -> None:
@@ -331,3 +351,271 @@ async def test_carry_target_is_looked_up_on_the_portal_channel_only(db) -> None:
         target = await session.get(Patient, moved.patient_id)
     assert target.id != whatsapp.id
     assert target.channel == "brain_message"
+
+
+# --- Review findings (Codex, tasks/TASK-103/REVIEW.md) -------------------------------------
+
+
+async def _add_message(db, conversation, *, created_at, **fields) -> None:
+    async with db() as session:
+        fields.setdefault("direction", MessageDirection.OUTBOUND)
+        fields.setdefault("sender", MessageSender.BOT)
+        session.add(
+            Message(
+                conversation_id=conversation.id,
+                created_at=created_at,
+                updated_at=created_at,
+                **fields,
+            )
+        )
+        await session.commit()
+
+
+async def test_only_the_bots_own_booking_messages_are_carried(db) -> None:
+    """H2/M2: after the booking the visit may still hold the code card, the patient's (masked)
+    code and a file. Only the bot's plain messages travel: the code exchange stays thrown away
+    and an attachment keyed to the visit's storage prefix never lands in the account."""
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    _, account_conv = await _portal_patient(db, tenant, ACCOUNT)
+    booked = _recent(120)
+    await _book(db, tenant, visit, visit_conv, created_at=booked)
+    await _add_message(
+        db,
+        visit_conv,
+        created_at=booked + timedelta(seconds=5),
+        body="Para confirmar, digite o código",
+        interactive={
+            "kind": "buttons",
+            "body": "Para confirmar, digite o código",
+            "options": [{"id": "identity_resend", "title": "↩️ Reenviar código"}],
+        },
+    )
+    await _add_message(
+        db,
+        visit_conv,
+        created_at=booked + timedelta(seconds=10),
+        direction=MessageDirection.INBOUND,
+        sender=MessageSender.PATIENT,
+        body="••••••",
+    )
+    await _add_message(
+        db,
+        visit_conv,
+        created_at=booked + timedelta(seconds=15),
+        body="arquivo",
+        attachment={
+            "r2_object_key": f"tenants/{tenant.id}/patients/{visit.id}/x.pdf",
+            "content_type": "application/pdf",
+            "size_bytes": 10,
+            "filename": "x.pdf",
+        },
+    )
+    async with db() as session:
+        result = await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    assert result.carried_messages == 1
+    async with db() as session:
+        bodies = list(
+            await session.scalars(
+                select(Message.body).where(Message.conversation_id == account_conv.id)
+            )
+        )
+    assert CONFIRMATION in bodies
+    assert "••••••" not in bodies
+    assert "arquivo" not in bodies
+    assert "Para confirmar, digite o código" not in bodies
+
+
+async def test_carry_leaves_a_conversation_a_human_is_handling_alone(db) -> None:
+    """H3: the clinic's attendant owns that conversation's step; the merge does not take it."""
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    _, account_conv = await _portal_patient(db, tenant, ACCOUNT)
+    await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
+    async with db() as session:
+        (await session.get(Conversation, visit_conv.id)).flow_state = FlowState.AWAITING_DEPOSIT
+        human = await session.get(Conversation, account_conv.id)
+        human.handover_state = HandoverState.HUMAN_ACTIVE
+        human.flow_state = FlowState.MANAGE_BOOKING
+        await session.commit()
+    async with db() as session:
+        await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    async with db() as session:
+        conversation = await session.get(Conversation, account_conv.id)
+    assert conversation.flow_state == FlowState.MANAGE_BOOKING
+
+
+async def test_carry_leaves_an_account_conversation_in_use_alone(db) -> None:
+    """H3: the account is talking right now (another device): its step is live, not stale."""
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    _, account_conv = await _portal_patient(db, tenant, ACCOUNT)
+    await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
+    await _add_message(
+        db,
+        account_conv,
+        created_at=_recent(30),
+        direction=MessageDirection.INBOUND,
+        sender=MessageSender.PATIENT,
+        body="oi",
+    )
+    async with db() as session:
+        (await session.get(Conversation, visit_conv.id)).flow_state = FlowState.AWAITING_DEPOSIT
+        (await session.get(Conversation, account_conv.id)).flow_state = FlowState.MANAGE_BOOKING
+        await session.commit()
+    async with db() as session:
+        await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    async with db() as session:
+        conversation = await session.get(Conversation, account_conv.id)
+    assert conversation.flow_state == FlowState.MANAGE_BOOKING
+
+
+async def test_carried_step_drops_a_stale_reactivation_prompt(db) -> None:
+    """H3: a pending "quer continuar?" of the account would eat the next reply and wipe the
+    step just carried."""
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    _, account_conv = await _portal_patient(db, tenant, ACCOUNT)
+    await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
+    async with db() as session:
+        (await session.get(Conversation, visit_conv.id)).flow_state = FlowState.AWAITING_DEPOSIT
+        (await session.get(Conversation, account_conv.id)).reactivation_origin = "MANAGE_BOOKING"
+        await session.commit()
+    async with db() as session:
+        await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    async with db() as session:
+        conversation = await session.get(Conversation, account_conv.id)
+    assert conversation.flow_state == FlowState.AWAITING_DEPOSIT
+    assert conversation.reactivation_origin is None
+
+
+async def test_job_never_stacks_the_menu_on_a_carried_booking(db, _worker) -> None:
+    """H3: even past the quiet window (a late queue), the patient lands on what was carried
+    and a carried Pix wait is not overwritten by the menu."""
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT, messages=3)
+    _, account_conv = await _portal_patient(db, tenant, ACCOUNT, messages=5)
+    await _book(db, tenant, visit, visit_conv, created_at=_recent(3 * 3600))
+    async with db() as session:
+        (await session.get(Conversation, visit_conv.id)).flow_state = FlowState.AWAITING_DEPOSIT
+        await session.commit()
+
+    await tasks.merge_brain_message_visit({"redis": None}, str(tenant.id), VISIT, ACCOUNT)
+
+    async with db() as session:
+        conversation = await session.get(Conversation, account_conv.id)
+        count = await session.scalar(
+            select(func.count())
+            .select_from(Message)
+            .where(Message.conversation_id == account_conv.id)
+        )
+    assert count == 6  # the account's 5 + the confirmation, no menu on top
+    assert conversation.flow_state == FlowState.AWAITING_DEPOSIT
+
+
+async def test_adjustment_hold_keeps_its_patient(db) -> None:
+    """M1: a hold waiting for a service change's difference has no conversation, only the
+    patient; it must follow the patient, not lose it."""
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    account, _ = await _portal_patient(db, tenant, ACCOUNT)
+    appointment = await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
+    async with db() as session:
+        session.add(
+            BookingHold(
+                tenant_id=tenant.id,
+                patient_id=visit.id,
+                conversation_id=None,
+                start_at=appointment.start_at,
+                end_at=appointment.end_at,
+                expires_at=datetime.now(UTC) + timedelta(minutes=30),
+            )
+        )
+        await session.commit()
+    async with db() as session:
+        await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    async with db() as session:
+        hold = await session.scalar(select(BookingHold))
+    assert hold.patient_id == account.id
+
+
+async def test_only_the_hold_a_deposit_pays_for_moves(db) -> None:
+    """M1: a stray live hold of the visit (an abandoned pick) is not pushed into the account's
+    conversation next to its own; it goes with the visit, as before."""
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    await _portal_patient(db, tenant, ACCOUNT)
+    appointment = await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
+    async with db() as session:
+        session.add(
+            BookingHold(
+                tenant_id=tenant.id,
+                patient_id=visit.id,
+                conversation_id=visit_conv.id,
+                start_at=appointment.start_at + timedelta(hours=1),
+                end_at=appointment.start_at + timedelta(hours=2),
+                expires_at=datetime.now(UTC) + timedelta(minutes=10),
+            )
+        )
+        await session.commit()
+    async with db() as session:
+        await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    assert await _count(db, BookingHold) == 0
+
+
+async def test_abandoned_pix_alone_carries_nothing(db) -> None:
+    """M4: an expired, never-paid charge is not a booking: the visit goes exactly as before."""
+    tenant = await _tenant(db)
+    visit, _ = await _portal_patient(db, tenant, VISIT, messages=3)
+    async with db() as session:
+        session.add(
+            PixDeposit(
+                tenant_id=tenant.id,
+                patient_id=visit.id,
+                conversation_id=None,
+                amount_cents=6000,
+                percent_applied=30,
+                status=PixDepositStatus.EXPIRED,
+                provider="asaas",
+                provider_charge_id="pay_dead",
+                deposit_timing=DEPOSIT_TIMING_BEFORE,
+                created_at=_recent(600),
+            )
+        )
+        await session.commit()
+    async with db() as session:
+        result = await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    assert result.carried_appointments == 0
+    assert await _count(db, Patient) == 0
+    assert await _count(db, Conversation) == 0
+
+
+async def test_carried_consent_leaves_an_audit_record_for_the_account(db) -> None:
+    """M5: the account's acceptance must be findable under the account's own handle, saying
+    where it came from (the visit's record is kept as it was)."""
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    account, _ = await _portal_patient(db, tenant, ACCOUNT)
+    await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
+    async with db() as session:
+        row = await session.get(Patient, account.id)
+        row.lgpd_accepted_at = None
+        row.lgpd_accepted = False
+        await session.commit()
+    async with db() as session:
+        await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    async with db() as session:
+        events = list(
+            await session.scalars(select(ConsentEvent).where(ConsentEvent.wa_id == ACCOUNT))
+        )
+    carried = [event for event in events if event.kind == "visit_terms_carried"]
+    assert len(carried) == 1
+    assert VISIT in carried[0].legal_basis

@@ -45,9 +45,9 @@ async def merge_brain_message_visit(
 
     A visit that BOOKED before the merge (TASK-103: the code could not be mailed at the start)
     keeps its consultation: `discard_visit` carries it, its payment rows, its step and the
-    messages from the booking on into the account first. The confirmation then is the
-    account's newest message, seconds old, so the quiet window below lets the patient land on
-    it instead of stacking the menu on top.
+    bot's messages from the booking on into the account first. When messages were carried the
+    patient lands on them (the confirmation, a Pix card still to pay): no opening is stacked on
+    top, whatever their age - an opening would also reset a carried Pix wait to the menu.
 
     Idempotent through a ledger key, like the open job. The discard is committed BEFORE
     anything is sent, so a send failure can never resurrect the visit.
@@ -90,6 +90,9 @@ async def _finish_merge(
         status=discarded.status,
         carried_appointments=discarded.carried_appointments,
     )
+    if discarded.carried_messages:
+        logger.info("brain_message_merge_opening_carried", tenant_id=tenant_id)
+        return
 
     async with async_session_factory() as session:
         account = await session.scalar(
