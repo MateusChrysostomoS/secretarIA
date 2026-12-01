@@ -47,12 +47,12 @@ class ChannelPolicy:
     # (patient, is_returning_patient) -> ask "qual o seu nome?" at first contact.
     asks_name_at_first_contact: Callable[[Any, bool], bool]
     # The buttons of the Pix waiting card carry the charge they are about in their id
-    # (`deposit_paid|<charge id>`, TASK-107 S5); where the tap arrives by its title (WhatsApp) the ids
-    # stay generic.
+    # (`deposit_paid|<charge id>`, TASK-107 S5); where the tap arrives by its title (WhatsApp) the
+    # ids stay generic.
     names_the_charge_in_pix_buttons: bool
-    # A tap that names no charge of this conversation (a card sent before the buttons carried one) or
-    # that the card validation refused is NEVER run - not even by reading its title as typed text -
-    # while a Pix is open: notice + a new card (TASK-107 S6/S7, H-14/H-17).
+    # A tap that names no charge of this conversation (a card sent before the buttons carried one)
+    # or that the card validation refused is NEVER run - not even by reading its title as typed
+    # text - while a Pix is open: notice + a new card (TASK-107 S6/S7, H-14/H-17).
     refuses_stale_pix_taps: bool
 
 
