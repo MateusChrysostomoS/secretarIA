@@ -5,7 +5,7 @@
 LOCAL, branch `task/TASK-107-juncao-visita` (worktree `C:/TECH/BRAIN-worktrees/TASK-107/secretarIA`), base `8753eb5`
 (= `integracao/103-104`). Sem push, sem deploy. **Com migração aditiva `d3a7e1c5b9f2`** (sobre `b7e2d4f6a8c1`).
 Etapa **S1** (núcleo), etapa **S2** (modo forçado completo + proteções H01/H02/H03/H04/M01/M03/L01) e etapa **S3**
-(correções da revisão independente da S1: H1, M1-M5, L1-L4, L6) e etapa **S6** (3ª rodada: H-14, H-15, M-19, M-20; seção "Correções da 3ª rodada (S6)") e etapa **S5** (2ª rodada: H-10, H-11, H-13, M-16, M-17, M-18, L-06; seção "Correções da 2ª rodada (S5)") e etapa **S4** (correções da 1ª rodada da revisão
+(correções da revisão independente da S1: H1, M1-M5, L1-L4, L6) e etapa **S7** (4ª rodada: H-17, H-18, M-23; seção "Correções da 4ª rodada (S7)") e etapa **S6** (3ª rodada: H-14, H-15, M-19, M-20; seção "Correções da 3ª rodada (S6)") e etapa **S5** (2ª rodada: H-10, H-11, H-13, M-16, M-17, M-18, L-06; seção "Correções da 2ª rodada (S5)") e etapa **S4** (correções da 1ª rodada da revisão
 final do Codex: H-07/H-08/H-09, M-07…M-11, M-13, M-14, L-03, L-04; ver "Correções da revisão final (S4)" abaixo).
 **A migração `d3a7e1c5b9f2` é uma só** (nunca foi aplicada em ambiente real): as colunas `after_state`/
 `after_claimed_at` da S3 e a tabela `portal_orphaned_media` da S4 entraram nela.
@@ -250,6 +250,34 @@ pagamento/pergunta em andamento. Os bloqueios de paciente são ignorados; a leva
   então uma chave deixada por um executor morto acaba em `AFTER_MAX_FAILURES`, sem laço).
 * **A13** - `tests/test_unit_gate_wiring.py`: o dublê do `reply` ganhou `attachment_lost=False` (campo novo do
   `_ReplyContext` da S2); era a única regressão da suíte inteira em `8f185e9`.
+
+## Correções da 4ª rodada da revisão do Codex (S7)
+
+Os três achados eram resíduos nas BORDAS de correções anteriores; cada um ganhou um teste de INVARIANTE.
+
+* **A1 (H-17) - toque rejeitado nunca vira comando com Pix aberto.** `turn_router._route_inbound_turn` intercepta
+  `tap_rejected` (Portal) logo depois da checagem de atendimento humano e dos anexos, ANTES de `/menu`/`is_menu_command`
+  (o título "Voltar" de um cartão antigo de gerenciamento abria o menu e anulava o Pix) e de qualquer caminho que chame
+  `_void_waiting_deposit`: com uma cobrança aberta (ou conversa em `AWAITING_DEPOSIT`) a resposta é `stale_card` (aviso
+  + cartão atual da cobrança), sem executar nada. Sem cobrança aberta o título continua valendo como texto; digitado e
+  WhatsApp não mudam. Invariante: `test_h17_no_rejected_tap_runs_anything_while_a_pix_is_open` percorre TODOS os títulos
+  `LABEL_*` do produto (coletados dos módulos, 70+, "Voltar" incluído) - cobrança, reserva e passo ficam como estavam.
+* **A2 (H-18) - uma só regra para "a pergunta do pagador ainda vale".** `visit_merge.payer_question_alive` (ponteiro
+  `payer_pending` presente, ou passo `AWAITING_PAYER_DATA` com a conversa ativa dentro de `DATA_TTL_SECONDS` = 15 min) é
+  usada pelo bloqueio `account_paying` e por `_flow_is_live`/`account_in_payment_flow` (que antes usavam a janela de
+  reativação, de horas) e, por consequência, por `_inherit_step`. A conta com passo `AWAITING_PAYER_DATA` VENCIDO
+  (passo antigo gravado, ponteiro expirado, conversa quieta) não é fluxo vivo: a junção herda o passo e o ponteiro da
+  visita. Invariante: `test_h18_whenever_the_visits_payer_question_is_carried_the_cpf_issues_its_pix[none|live|
+  expired_by_itself]` - depois de qualquer junção que leva a pergunta, o CPF respondido como a conta emite o Pix da
+  consulta DA VISITA (o estado "vencido" é montado como fica de verdade: passo antigo, mensagem de 40 min, sem ponteiro).
+* **A3 (M-23) - a rota nunca responde `merging` quando o worker vai estacionar.** `account_busy_blocker` agora devolve o
+  motivo: `account_busy` (job da conta escrevendo) ou `busy_unknown` (a marca ocupada da conta não pode ser LIDA: nada
+  avisa os jobs dela, o job não apaga a ficha às cegas, nem depois do teto). É acrescentado DEPOIS do teto do modo
+  forçado em `visit_merge_blockers`, então a rota e o job leem o mesmo bloqueio. Invariante:
+  `test_m23_the_route_never_says_merging_when_the_worker_will_park[...]` (17 estados: tranquilo, ocupada, paga sem
+  confirmar, ajuste restaurando, fluxo, humano, cobrança aberta, reserva, ajuste pendente, ilegível antes/depois do teto,
+  adoção sem coordenação da conta antes/depois do teto, `account_busy`, `account_paying`, `awaiting_browser`) + `failing`
+  e `account_changed` em teste à parte. Nenhuma outra divergência rota x worker apareceu.
 
 ## Correções da 3ª rodada da revisão do Codex (S6)
 

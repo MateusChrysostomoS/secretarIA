@@ -324,6 +324,23 @@ async def _route_inbound_turn(
             attachment_lost=attachment is None,
         )
 
+    # TASK-107 S7 (H-17): on the Portal, a tap the validation REFUSED (the card is old, out of the
+    # window of the last cards) is not a typed message, and with a Pix still open nothing it says
+    # may run - not even through the commands below (`/menu` voids the waiting charge, "Voltar" is
+    # a menu command). It is answered with the notice and the CURRENT card of the open charge.
+    if channel == CHANNEL_BRAIN_MESSAGE and tap_rejected:
+        open_charges = await deposit_wait.open_deposits(session, conversation)
+        if open_charges or conversation.flow_state == FlowState.AWAITING_DEPOSIT:
+            return _ReplyContext(
+                channel=channel,
+                conversation_id=conversation.id,
+                tenant_id=tenant.id,
+                patient_ref=patient_ref,
+                inbound_body=body or "",
+                deposit_wait_action="stale_card",
+                deposit_wait_id=open_charges[0].id if open_charges else None,
+            )
+
     # `/menu` (and /reset, /recomeçar, /inicio): a NON-DESTRUCTIVE
     # request to go back to the main menu (PROMPT_FIX_18). Nothing
     # is deleted: the patient row, their history, appointments,

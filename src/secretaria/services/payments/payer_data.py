@@ -484,6 +484,10 @@ class ConversationKeyMove:
         self._new: list[tuple[str, object]] = []
 
     @property
+    def redis(self):
+        return self._redis
+
+    @property
     def copied(self) -> int:
         return len(self._new)
 

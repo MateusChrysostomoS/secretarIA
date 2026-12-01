@@ -77,7 +77,11 @@ from secretaria.services.booking_hold import BLOCKING_PHASE
 from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.flow_router import reactivation_gap_minutes
 from secretaria.services.patient_context import as_utc
-from secretaria.services.payments.payer_data import ConversationKeyMove
+from secretaria.services.payments.payer_data import (
+    DATA_TTL_SECONDS,
+    ConversationKeyMove,
+    pending_key,
+)
 from secretaria.services.pending_identity import (
     CODE_GIVE_UP_MESSAGE,
     CODE_GIVE_UP_UNCONFIRMED_MESSAGE,
@@ -440,7 +444,12 @@ async def _carry_into_account(
     # H03: is the ACCOUNT already paying for something of its own? Asked BEFORE the visit's rows
     # move: afterwards the Pix, the reservation and the step the visit brings would answer "yes".
     account_paying = await account_in_payment_flow(
-        session, tenant_id, account, account_conversation, now
+        session,
+        tenant_id,
+        account,
+        account_conversation,
+        now,
+        payer_moves.redis if payer_moves is not None else None,
     )
     visit_conversations = {str(conversation_id) for conversation_id in conversation_ids}
     # Every charge follows, whatever its status (N3): the provider still accepts a Pix after
@@ -658,13 +667,54 @@ async def _carry_holds(
         )
 
 
+async def payer_question_alive(
+    session: AsyncSession,
+    redis,
+    tenant_id: UUID,
+    conversations: list[Conversation],
+    now: datetime,
+) -> bool:
+    """THE one rule for "is a payer-data question (the CPF / e-mail the provider asked for) still
+    waiting?" - used by the `account_paying` blocker, by `account_in_payment_flow` / `_flow_is_live`
+    and so by the step hand-over (TASK-107 S6 H-15, S7 H-18; two windows used to disagree).
+
+    Alive = its `payer_pending` pointer is still in Redis, OR the `AWAITING_PAYER_DATA` step has the
+    conversation active inside the question's own life (`DATA_TTL_SECONDS`, 15 min). A question that
+    expired on its own leaves the OLD step behind until the next turn clears it (lazy exit): that
+    old step is NOT a live flow. A pointer that cannot be read counts as absent (the step rules)."""
+    life = timedelta(seconds=DATA_TTL_SECONDS)
+    for conversation in conversations:
+        if conversation.flow_state == FlowState.AWAITING_PAYER_DATA:
+            latest = await session.scalar(
+                select(func.max(Message.created_at)).where(
+                    Message.conversation_id == conversation.id
+                )
+            )
+            if latest is None or now - as_utc(latest) < life:
+                return True
+        if redis is not None:
+            try:
+                if await redis.get(pending_key(tenant_id, conversation.id)) is not None:
+                    return True
+            except Exception as exc:  # noqa: BLE001 - the step above is what is left
+                logger.warning("payer_pointer_read_failed", error_type=type(exc).__name__)
+    return False
+
+
 async def _flow_is_live(
-    session: AsyncSession, tenant_id: UUID, conversation: Conversation, now: datetime
+    session: AsyncSession,
+    tenant_id: UUID,
+    conversation: Conversation,
+    now: datetime,
+    redis=None,
 ) -> bool:
     """A booking/payment step that would still be RESUMED: in progress and inside the clinic's
     reactivation window (an older one is offered "quer continuar?" instead, never resumed)."""
     if conversation.flow_state not in IN_FLIGHT_STATES:
         return False
+    if conversation.flow_state == FlowState.AWAITING_PAYER_DATA:
+        # One rule for the payer question, not the clinic's reactivation window (S7, H-18).
+        return await payer_question_alive(session, redis, tenant_id, [conversation], now)
     latest = await session.scalar(
         select(func.max(Message.created_at)).where(Message.conversation_id == conversation.id)
     )
@@ -682,11 +732,12 @@ async def account_in_payment_flow(
     account: Patient,
     conversation: Conversation,
     now: datetime,
+    redis=None,
 ) -> bool:
     """Is the ACCOUNT already in a booking/payment of its own (H03)? The same criterion that
     holds a visit back in Rule B: a live booking step, a Pix waiting, a payment-phase
     reservation or a pending service-change difference."""
-    if await _flow_is_live(session, tenant_id, conversation, now):
+    if await _flow_is_live(session, tenant_id, conversation, now, redis):
         return True
     return bool(await payment_blockers(session, tenant_id, account, [conversation.id], now))
 

@@ -8,6 +8,7 @@ the logs, A11 (L-03) the account's work in flight, A12 (L-04) the post-commit st
 """
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -43,6 +44,8 @@ from tests.test_visit_merge import (  # noqa: F401 - fixtures
 )
 from tests.test_visit_merge_queue import (  # noqa: F401 - fixtures
     MERGE_URL,
+    PATIENT_CASES,
+    WORKER_CASES,
     _body,
     _deposit,
     _hold,
@@ -706,9 +709,14 @@ async def test_m20_an_unreadable_redis_past_the_ceiling_never_deletes_the_empty_
     long_ago = datetime.now(UTC) - timedelta(seconds=va.UNREADABLE_CEILING_SECONDS + 60)
     await _row(db, tenant, unreadable_since=long_ago)
 
-    await tasks.merge_brain_message_visit(_ctx(_BrokenRedis()), str(tenant.id), VISIT, ACCOUNT)
+    broken = _ctx(_BrokenRedis(), job_try=va.MERGE_BUSY_RETRIES + 1)
+    await tasks.merge_brain_message_visit(broken, str(tenant.id), VISIT, ACCOUNT)
     row = await _the_row(db)
     assert row.state == "waiting" and row.failed_attempts == 0
+    # the public answer agrees (S7, M-23): never "carregando" while the worker will not join
+    async with db() as session:
+        answer = await queue.answer_merge_state(session, _BrokenRedis(), tenant.id, VISIT, ACCOUNT)
+    assert answer.state == "waiting"
     async with db() as session:
         assert await session.get(Patient, account.id) is not None  # NOT deleted blind
         assert (await session.get(Patient, visit.id)).external_id == VISIT
@@ -718,6 +726,183 @@ async def test_m20_an_unreadable_redis_past_the_ceiling_never_deletes_the_empty_
     assert (row.state, row.outcome) == ("merged", "adopted")
     async with db() as session:
         assert await session.get(Patient, account.id) is None
+
+
+# --- S7 (A3, M-23): the public answer never says `merging` when the worker will park -----------
+
+
+async def _adoption_state(db, redis) -> SimpleNamespace:
+    """A visit that accepted by itself, an account with an EMPTY record: Rule A deletes it."""
+    tenant = await _tenant(db)
+    await _portal_patient(db, tenant, VISIT, messages=3)
+    account, _ = await _portal_patient(db, tenant, ACCOUNT, messages=1, lgpd=False)
+    return SimpleNamespace(db=db, tenant=tenant, redis=redis, account=account)
+
+
+async def _case_quiet(db, qapi):
+    return await _scenario(db, qapi), "joins"
+
+
+def _worker_or_patient_case(code):
+    on = {**WORKER_CASES, **PATIENT_CASES}[code][0]
+
+    async def build(db, qapi):
+        ctx = await _scenario(db, qapi)
+        await on(ctx)
+        return ctx, "parks"
+
+    return build
+
+
+async def _case_unreadable_before_the_ceiling(db, qapi):
+    from tests.test_visit_busy_merge import _BrokenRedis
+
+    ctx = await _scenario(db, qapi, redis=_BrokenRedis())
+    return ctx, "parks"
+
+
+async def _case_unreadable_after_the_ceiling(db, qapi):
+    """A CARRY (the account has content): the ceiling lets it go - nothing is deleted blind."""
+    from tests.test_visit_busy_merge import _BrokenRedis
+
+    ctx = await _scenario(db, qapi, redis=_BrokenRedis())
+    long_ago = datetime.now(UTC) - timedelta(seconds=va.UNREADABLE_CEILING_SECONDS + 60)
+    await _row(db, ctx.tenant, unreadable_since=long_ago)
+    return ctx, "joins"
+
+
+async def _case_adoption_without_coordination(db, qapi):
+    from tests.test_visit_busy_merge import _BrokenRedis
+
+    ctx = await _adoption_state(db, _BrokenRedis())
+    long_ago = datetime.now(UTC) - timedelta(seconds=va.UNREADABLE_CEILING_SECONDS + 60)
+    await _row(
+        db,
+        ctx.tenant,
+        unreadable_since=long_ago,
+        browser_completed=True,
+        browser_completed_at=long_ago,
+    )
+    return ctx, "parks"
+
+
+async def _case_adoption_before_the_ceiling(db, qapi):
+    from tests.test_visit_busy_merge import _BrokenRedis
+
+    return await _adoption_state(db, _BrokenRedis()), "parks"
+
+
+async def _case_account_busy(db, qapi):
+    ctx = await _adoption_state(db, qapi.pool)
+    await va.mark_busy(qapi.pool, ctx.tenant.id, ACCOUNT, "open-of-the-account")
+    return ctx, "parks"
+
+
+async def _case_account_paying(db, qapi):
+    ctx = await _scenario(db, qapi)
+    for patient, conversation in (
+        (ctx.visit, ctx.conversation),
+        (ctx.account, ctx.account_conversation),
+    ):
+        await _deposit(
+            db,
+            ctx.tenant,
+            patient,
+            conversation,
+            expires_at=datetime.now(UTC) + timedelta(minutes=20),
+        )
+    await _row(db, ctx.tenant, browser_completed=True)  # forced: the patient blockers are off
+    return ctx, "parks"
+
+
+async def _case_a_simple_visit_before_the_browser(db, qapi):
+    tenant = await _tenant(db)
+    await _portal_patient(db, tenant, VISIT, messages=3, lgpd=False)
+    await _portal_patient(db, tenant, ACCOUNT, messages=5)
+    return SimpleNamespace(db=db, tenant=tenant, redis=qapi.pool), "parks"
+
+
+M23_CASES = {
+    "quiet": _case_quiet,
+    **{code: _worker_or_patient_case(code) for code in (*WORKER_CASES, *PATIENT_CASES)},
+    "busy_unknown_before_the_ceiling": _case_unreadable_before_the_ceiling,
+    "busy_unknown_after_the_ceiling_on_a_carry": _case_unreadable_after_the_ceiling,
+    "adoption_without_the_accounts_coordination": _case_adoption_without_coordination,
+    "adoption_with_the_mark_unreadable_before_the_ceiling": _case_adoption_before_the_ceiling,
+    "account_busy": _case_account_busy,
+    "account_paying": _case_account_paying,
+    "awaiting_browser": _case_a_simple_visit_before_the_browser,
+}
+
+
+@pytest.mark.parametrize("case", sorted(M23_CASES))
+async def test_m23_the_route_never_says_merging_when_the_worker_will_park(
+    db, qapi, _worker, case
+) -> None:
+    """Invariant (route x worker): from the SAME state, if the job parks the row without joining the
+    public answer is `waiting` (or `none` for a simple visit); if it joins it was `merging`.
+    The two read the same blockers - a divergence is what held the Portal on "Carregando"."""
+    ctx, expectation = await M23_CASES[case](db, qapi)
+    async with db() as session:
+        answer = (
+            await queue.answer_merge_state(session, ctx.redis, ctx.tenant.id, VISIT, ACCOUNT)
+        ).state
+
+    await tasks.merge_brain_message_visit(
+        _ctx(ctx.redis, job_try=va.MERGE_BUSY_RETRIES + 1), str(ctx.tenant.id), VISIT, ACCOUNT
+    )
+    row = await _the_row(db)
+    parked = row.state == "waiting"
+    assert parked == (expectation == "parks"), (case, row.state, row.wait_reason)
+    if parked:
+        assert answer in ("waiting", "none"), (case, answer, row.wait_reason)
+    else:
+        assert answer in ("merging", "none"), (case, answer)
+
+
+async def test_m23_failing_rows_answer_waiting_and_an_account_changed_park_is_followed_by_a_join(
+    db, qapi, _worker, monkeypatch
+) -> None:
+    from secretaria.workers.portal import merge as merge_job
+
+    # `failing`: three real failures -> waiting, whatever else is quiet
+    ctx = await _scenario(db, qapi)
+    await _row(db, ctx.tenant, failed_attempts=queue.FAILURES_BEFORE_WAITING_ANSWER)
+    async with db() as session:
+        assert (
+            await queue.answer_merge_state(session, qapi.pool, ctx.tenant.id, VISIT, ACCOUNT)
+        ).state == "waiting"
+
+    # `account_changed`: the record appeared under the job; the very next look is a join and the
+    # route, on the state the job leaves, already says `merging` (it waits for nothing)
+    tenant = await _tenant(db)
+    await _portal_patient(db, tenant, "visit-two", messages=3)
+    real = merge_job._transaction
+    created: list = []
+
+    async def record_appears(*args, **kwargs):
+        if not created:
+            created.append(await _portal_patient(db, tenant, "account-two", messages=1, lgpd=False))
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(merge_job, "_transaction", record_appears)
+    redis = _JoinRedis()
+    await tasks.merge_brain_message_visit(_ctx(redis), str(tenant.id), "visit-two", "account-two")
+    async with db() as session:
+        row = await session.scalar(
+            select(PortalVisitMerge).where(PortalVisitMerge.tenant_id == tenant.id)
+        )
+        assert (row.state, row.wait_reason) == ("waiting", "account_changed")
+        answer = await queue.answer_merge_state(
+            session, redis, tenant.id, "visit-two", "account-two"
+        )
+    assert answer.state == "merging"
+    await tasks.merge_brain_message_visit(_ctx(redis), str(tenant.id), "visit-two", "account-two")
+    async with db() as session:
+        row = await session.scalar(
+            select(PortalVisitMerge).where(PortalVisitMerge.tenant_id == tenant.id)
+        )
+    assert row.state == "merged"
 
 
 _unused = (MERGE_URL, KEY, _body, _scenario, PixDeposit, PortalVisitMerge, uuid4, UTC, datetime)

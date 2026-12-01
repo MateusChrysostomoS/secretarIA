@@ -86,11 +86,7 @@ from secretaria.services import visit_activity
 from secretaria.services.flow_router import reactivation_gap_minutes
 from secretaria.services.greeting_template import CONSENT_EVENT_KIND
 from secretaria.services.patient_context import as_utc
-from secretaria.services.payments.payer_data import (
-    DATA_TTL_SECONDS,
-    ConversationKeyMove,
-    pending_key,
-)
+from secretaria.services.payments.payer_data import ConversationKeyMove
 from secretaria.services.visit_merge import (
     IDENTITY_STATES,
     WAIT_ADJUSTMENT_PENDING,
@@ -101,6 +97,7 @@ from secretaria.services.visit_merge import (
     discard_visit,
     lock_visit,
     owned_by as _owned_by_clause,
+    payer_question_alive,
     payment_blockers,
 )
 
@@ -510,13 +507,19 @@ async def busy_blocker(redis, row: PortalVisitMerge, now: datetime) -> str | Non
     return WAIT_BUSY_UNKNOWN
 
 
-async def account_busy_blocker(redis, row: PortalVisitMerge, plan: Plan) -> bool:
-    """Is a job of the ACCOUNT writing to its record while the adoption is about to DELETE that
-    (empty) record? Only the adoption of a visit into an existing empty record asks. A mark that
-    cannot be read does not hold it (the visit's own unreadable mark already waits)."""
+async def account_busy_blocker(redis, row: PortalVisitMerge, plan: Plan) -> str | None:
+    """Why the ACCOUNT's record cannot be deleted by an adoption right now, or None.
+
+    Only the adoption of a visit into an existing EMPTY record asks. `account_busy`: a job of the
+    account is writing to it. `busy_unknown` (S7, M-23): its busy mark cannot be READ - nothing can
+    tell the account's jobs, and the job never deletes a record it could not coordinate (not even
+    past the visit's own unreadable ceiling), so the route must say `waiting`, never `merging`."""
     if plan.kind != KIND_ADOPT or plan.account is None:
-        return False
-    return bool(await visit_activity.read_busy(redis, row.tenant_id, row.into_external_id))
+        return None
+    busy = await visit_activity.read_busy(redis, row.tenant_id, row.into_external_id)
+    if busy is None:
+        return WAIT_BUSY_UNKNOWN
+    return WAIT_ACCOUNT_BUSY if busy else None
 
 
 class HandshakeNotWritten(Exception):
@@ -635,8 +638,6 @@ async def visit_merge_blockers(
         busy = await busy_blocker(redis, row, now)
         if busy is not None:
             codes.append(busy)
-    if check_busy and await account_busy_blocker(redis, row, plan):
-        codes.append(WAIT_ACCOUNT_BUSY)
     conversation_ids = [c.id for c in plan.conversations]
     codes += await _worker_db_blockers(session, row.tenant_id, plan.visit, conversation_ids)
     forced = forced_since(row, now)
@@ -657,42 +658,17 @@ async def visit_merge_blockers(
                 )
             # A readable "busy" mark is never released by the ceiling (S4, A4a).
             codes = [code for code in codes if code in HONOURED_BUSY]
+    if check_busy:
+        # The account side of an adoption is never released by any ceiling (S6 M-20, S7 M-23).
+        account_blocker = await account_busy_blocker(redis, row, plan)
+        if account_blocker is not None and account_blocker not in codes:
+            codes.append(account_blocker)
     if forced is not None and plan.kind == KIND_CARRY:
         # Neither the browser's switch nor the 24 h cap lifts this one (S4, A3): two live payments
         # in one conversation would let a Pix card act on the wrong charge.
         if await _account_paying_blocker(session, redis, row.tenant_id, plan, now):
             codes.append(WAIT_ACCOUNT_PAYING)
     return codes
-
-
-async def _payer_question_alive(
-    session: AsyncSession,
-    redis,
-    tenant_id: UUID,
-    conversations: list[Conversation],
-    now: datetime,
-) -> bool:
-    """Is a payer-data question (the CPF / e-mail the provider asked for) waiting in one of these
-    conversations? The `AWAITING_PAYER_DATA` step with the conversation active inside the question's
-    own life (`DATA_TTL_SECONDS`, 15 min), or its `payer_pending` pointer still in Redis (S6, H-15).
-    A pointer that cannot be read counts as absent (the step decides then)."""
-    life = timedelta(seconds=DATA_TTL_SECONDS)
-    for conversation in conversations:
-        if conversation.flow_state == FlowState.AWAITING_PAYER_DATA:
-            latest = await session.scalar(
-                select(func.max(Message.created_at)).where(
-                    Message.conversation_id == conversation.id
-                )
-            )
-            if latest is None or now - as_utc(latest) < life:
-                return True
-        if redis is not None:
-            try:
-                if await redis.get(pending_key(tenant_id, conversation.id)) is not None:
-                    return True
-            except Exception as exc:  # noqa: BLE001 - the step above is what is left
-                logger.warning("payer_pointer_read_failed", error_type=type(exc).__name__)
-    return False
 
 
 async def _account_paying_blocker(
@@ -714,9 +690,9 @@ async def _account_paying_blocker(
         return True
     # S6 (H-15): TWO payer questions at once - even with no Pix issued and no reservation yet -
     # would put the visit's question in front of the pointer of ANOTHER consultation: wait for one.
-    return await _payer_question_alive(
+    return await payer_question_alive(
         session, redis, tenant_id, plan.conversations, now
-    ) and await _payer_question_alive(session, redis, tenant_id, plan.account_conversations, now)
+    ) and await payer_question_alive(session, redis, tenant_id, plan.account_conversations, now)
 
 
 # --- the state route ----------------------------------------------------------------------

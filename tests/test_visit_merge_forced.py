@@ -2112,3 +2112,160 @@ async def test_l06_an_original_whose_deletion_fails_stays_recorded_and_the_clean
     assert result.status == "completed"
     assert original in deleted  # the clinic cleanup deletes the leftover original...
     assert left == []  # ...and only then its row
+
+
+# --- S7 (A1, H-17): a REJECTED tap never runs, whatever its title says -------------------------
+
+
+def _every_button_title_of_the_product() -> list[str]:
+    """Every button title the product puts on a card: the `LABEL_*` constants of its modules (the
+    menu, "Voltar", manage / reschedule / cancel, the Pix card, the edit cards, ...), collected from
+    the modules themselves so a NEW label is covered the day it is added."""
+    import importlib
+    import sys
+
+    for name in (
+        "secretaria.services.flow_router",
+        "secretaria.services.appointment_edit",
+        "secretaria.services.payments.deposit_lifecycle",
+        "secretaria.services.payments.service_change",
+        "secretaria.services.release_offer",
+        "secretaria.services.reminder_text",
+        "secretaria.services.pending_identity",
+        "secretaria.services.greeting_template",
+        "secretaria.workers.tasks",
+    ):
+        importlib.import_module(name)
+    titles = {"Voltar", "Menu principal", "menu", "/menu"}
+    for module_name, module in list(sys.modules.items()):
+        if not module_name.startswith("secretaria."):
+            continue
+        for attribute, value in vars(module).items():
+            if attribute.startswith("LABEL_") and isinstance(value, str) and value.strip():
+                titles.add(value)
+    return sorted(titles)
+
+
+async def test_h17_no_rejected_tap_runs_anything_while_a_pix_is_open(db, env) -> None:
+    """Invariant: Portal, a charge open; an entry that BROUGHT an id the validation refused is
+    answered with the stale notice and the current card, for EVERY title of the product - the menu
+    command "Voltar" included - and the charge, the reservation and the step stay exactly as they
+    were."""
+    from secretaria.models.pix_deposit import PixDepositStatus
+
+    titles = _every_button_title_of_the_product()
+    assert {"Voltar", "Menu principal", "Cancelar reserva", "Gerenciar consulta", "Agendar"} <= set(
+        titles
+    )
+    assert len(titles) >= 40  # non-vacuous: the whole product's labels, not a hand-picked few
+
+    redis = FakeRedis()
+    world = await _visit_waiting_for_the_pix(db, env, redis)
+    deposit = await _the_visits_charge(db)
+    async with db() as session:
+        before = await session.get(Conversation, world.conversation.id)
+        step = (before.flow_state, before.flow_step)
+        holds = await session.scalar(select(func.count()).select_from(BookingHold))
+
+    for title in titles:
+        reply = await _tap_as(db, world, world.patient.external_id, "old-card|not-on-screen", title)
+        assert reply is not None and reply.deposit_wait_action == "stale_card", title
+        assert reply.deposit_wait_id == deposit.id, title
+        async with db() as session:
+            charge = await session.get(PixDeposit, deposit.id)
+            after = await session.get(Conversation, world.conversation.id)
+            assert charge.status == PixDepositStatus.AWAITING, title
+            assert (after.flow_state, after.flow_step) == step, title
+            assert await session.scalar(select(func.count()).select_from(BookingHold)) == holds
+
+
+async def test_h17_without_an_open_charge_a_rejected_tap_keeps_being_read_as_text(db, env) -> None:
+    """The interception is only for a conversation with a Pix: otherwise, as before, the title is
+    just text (here: "Voltar" is the menu command)."""
+    redis = FakeRedis()
+    world = await _visit_waiting_for_the_pix(db, env, redis)
+    deposit = await _the_visits_charge(db)
+    async with db() as session:
+        (await session.get(PixDeposit, deposit.id)).status = "cancelado_reembolsado"
+        conversation = await session.get(Conversation, world.conversation.id)
+        conversation.flow_state = FlowState.IDLE
+        await session.commit()
+    reply = await _tap_as(db, world, world.patient.external_id, "old-card|not-on-screen", "Voltar")
+    assert reply is not None and reply.deposit_wait_action is None
+
+
+# --- S7 (A2, H-18): ONE rule for "the payer's question still stands" ---------------------------
+
+
+@pytest.mark.parametrize("account_question", ["none", "live", "expired_by_itself"])
+async def test_h18_whenever_the_visits_payer_question_is_carried_the_cpf_issues_its_pix(
+    db, env, account_question
+) -> None:
+    """Invariant over what the ACCOUNT has: no question, a live one (the join waits until it
+    resolves) or one that EXPIRED BY ITSELF - the state a real conversation is left in: the old step
+    still written, its pointer gone, its last message long ago. In every case the join ending with
+    the visit's question in the account's chat also carries the pointer that answers it: the CPF,
+    sent as the account, issues the Pix of the VISIT's consultation (never "nothing pending")."""
+    redis = _JoinRedis()
+    world, appointment = await _pix_hook_asks_for_the_cpf(db, env, redis)
+    fields = {}
+    if account_question != "none":
+        fields = {
+            "flow_state": FlowState.AWAITING_PAYER_DATA,
+            "flow_step": pdata.step_for("after", "document", 0),
+        }
+    account, account_conversation = await _account(db, world.tenant_id, in_use=False, **fields)
+    age = timedelta(minutes=1) if account_question == "live" else timedelta(minutes=40)
+    if account_question != "none":
+        async with db() as session:
+            session.add(
+                Message(
+                    conversation_id=account_conversation.id,
+                    direction=MessageDirection.OUTBOUND,
+                    sender=MessageSender.BOT,
+                    body="Qual é o seu CPF?",
+                    created_at=datetime.now(UTC) - age,
+                )
+            )
+            await session.commit()
+    own = _keys(world.tenant_id, account_conversation.id)["pending"]
+    if account_question == "live":
+        await redis.set(own, "the-accounts-own-consultation", ex=500)
+    # ("expired_by_itself": the step is still there, the pointer is already gone, the chat is quiet)
+
+    row = await _join(db, world, redis)
+
+    if account_question == "live":
+        assert (row.state, row.wait_reason) == ("waiting", "account_paying")
+        await redis.delete(own)  # it resolves / expires: now the visit's question can be carried
+        async with db() as session:
+            await session.execute(update(PortalVisitMerge).values(next_attempt_at=None))
+            await session.commit()
+            for stale in await session.scalars(
+                select(Conversation).where(Conversation.id == account_conversation.id)
+            ):
+                stale.flow_state, stale.flow_step = FlowState.IDLE, None
+            await session.commit()
+        await tasks.merge_brain_message_visit(
+            _ctx(redis), str(world.tenant_id), world.patient.external_id, ACCOUNT
+        )
+    assert await _row_state(db) == "merged"
+    account, conversation = await _the_account(db, world.tenant_id)
+    # the question the visit asked is the one standing - with the pointer that answers it
+    assert conversation.flow_state == FlowState.AWAITING_PAYER_DATA
+    assert await redis.get(_keys(world.tenant_id, conversation.id)["pending"]) == str(
+        appointment.id
+    )
+
+    reply = await tasks._persist_brain_message_inbound(
+        tenant_id=world.tenant_id, external_id=ACCOUNT, text=TYPED_DOCUMENT
+    )
+    assert reply.payer_data_action == "captured_after"
+    with recorded_logs() as logs:
+        await tasks._handle_payer_data(
+            reply, tenant=await _tenant(db, world), waba_token="wt", redis=redis
+        )
+    async with db() as session:
+        (deposit,) = list(await session.scalars(select(PixDeposit)))
+    assert deposit.appointment_id == appointment.id and deposit.patient_id == account.id
+    assert [log for log in logs if log.get("verdict") == "nothing_pending"] == []

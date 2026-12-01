@@ -175,9 +175,10 @@ async def _run(
             await _park(session, row, [blocker], now)
             _maybe_retry(ctx, [blocker])
             return
-        if await queue.account_busy_blocker(redis, row, plan):
-            await _park(session, row, [queue.WAIT_ACCOUNT_BUSY], now)
-            _maybe_retry(ctx, [queue.WAIT_ACCOUNT_BUSY])
+        account_blocker = await queue.account_busy_blocker(redis, row, plan)
+        if account_blocker is not None:
+            await _park(session, row, [account_blocker], now)
+            _maybe_retry(ctx, [account_blocker])
             return
         if not (started and account_started) and redis is not None and row.unreadable_since is None:
             # S4 (M-10): Redis answers READS (the busy mark was readable) but refused the
