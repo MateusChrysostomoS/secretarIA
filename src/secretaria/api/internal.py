@@ -46,7 +46,7 @@ from secretaria.api.attachment_http import (
 from secretaria.config import get_settings
 from secretaria.core import attachments
 from secretaria.core.database import get_session
-from secretaria.core.logging import get_logger
+from secretaria.core.logging import get_logger, short_ref
 from secretaria.models import (
     Appointment,
     Conversation,
@@ -480,7 +480,7 @@ async def _inbound_with_attachment(
     logger.info(
         "brain_message_inbound_queued",
         tenant_id=str(fields.tenant_id),
-        external_id=fields.external_id,
+        ref=short_ref(fields.external_id),
         attachment_content_type=checked.kind.content_type,
         attachment_size_bytes=checked.size_bytes,
     )
@@ -560,10 +560,8 @@ async def brain_message_inbound(
     logger.info(
         "brain_message_inbound_queued",
         tenant_id=str(payload.tenant_id),
-        # The external_id is the patient's identifier on this channel; logged
-        # whole because — unlike a wa_id — it is an opaque session handle, not
-        # a phone number, so it carries no personal data of its own.
-        external_id=payload.external_id,
+        # Never the identifier itself (TASK-107 S5, M-18): a short, non-reversible reference.
+        ref=short_ref(payload.external_id),
     )
     return BrainMessageAck(status="queued")
 
@@ -681,7 +679,7 @@ async def brain_message_open(
         logger.info(
             "brain_message_open_exists",
             tenant_id=str(payload.tenant_id),
-            external_id=payload.external_id,
+            ref=short_ref(payload.external_id),
         )
         return BrainMessageAck(status="exists")
 
@@ -710,9 +708,7 @@ async def brain_message_open(
     logger.info(
         "brain_message_open_queued",
         tenant_id=str(payload.tenant_id),
-        # Logged whole for the reason `/inbound` gives: an opaque session
-        # handle, not a phone number.
-        external_id=payload.external_id,
+        ref=short_ref(payload.external_id),
     )
     return BrainMessageAck(status="queued")
 

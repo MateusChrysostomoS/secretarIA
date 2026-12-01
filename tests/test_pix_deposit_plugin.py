@@ -192,7 +192,9 @@ async def test_hook_refetches_rows_and_calls_maybe_create_deposit(
         collect_payer_data=False,
         redis=None,
         conversation_id=None,
+        outbox=None,  # TASK-107 S5 (H-13): the hook sends the Pix after its commit
     ):
+        assert outbox == []
         # The rows handed to maybe_create_deposit must be attached to the
         # CURRENT session (re-fetched), not the caller's detached instances.
         assert session.get_bind() is not None

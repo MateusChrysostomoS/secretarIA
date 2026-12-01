@@ -8,7 +8,7 @@
 from collections.abc import Iterable
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.models.portal_orphaned_media import PortalOrphanedMedia
@@ -33,3 +33,13 @@ async def record(
     for key in sorted(fresh):
         session.add(PortalOrphanedMedia(tenant_id=tenant_id, object_key=key, reason=reason))
     return len(fresh)
+
+
+async def forget(session: AsyncSession, tenant_id: UUID, object_key: str) -> None:
+    """Remove the row of a key whose object deletion the storage CONFIRMED. The caller commits."""
+    await session.execute(
+        delete(PortalOrphanedMedia).where(
+            PortalOrphanedMedia.tenant_id == tenant_id,
+            PortalOrphanedMedia.object_key == object_key,
+        )
+    )

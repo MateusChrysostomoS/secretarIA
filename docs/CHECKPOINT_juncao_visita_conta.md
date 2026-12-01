@@ -5,7 +5,7 @@
 LOCAL, branch `task/TASK-107-juncao-visita` (worktree `C:/TECH/BRAIN-worktrees/TASK-107/secretarIA`), base `8753eb5`
 (= `integracao/103-104`). Sem push, sem deploy. **Com migração aditiva `d3a7e1c5b9f2`** (sobre `b7e2d4f6a8c1`).
 Etapa **S1** (núcleo), etapa **S2** (modo forçado completo + proteções H01/H02/H03/H04/M01/M03/L01) e etapa **S3**
-(correções da revisão independente da S1: H1, M1-M5, L1-L4, L6) e etapa **S4** (correções da 1ª rodada da revisão
+(correções da revisão independente da S1: H1, M1-M5, L1-L4, L6) e etapa **S5** (2ª rodada: H-10, H-11, H-13, M-16, M-17, M-18, L-06; seção "Correções da 2ª rodada (S5)") e etapa **S4** (correções da 1ª rodada da revisão
 final do Codex: H-07/H-08/H-09, M-07…M-11, M-13, M-14, L-03, L-04; ver "Correções da revisão final (S4)" abaixo).
 **A migração `d3a7e1c5b9f2` é uma só** (nunca foi aplicada em ambiente real): as colunas `after_state`/
 `after_claimed_at` da S3 e a tabela `portal_orphaned_media` da S4 entraram nela.
@@ -216,7 +216,7 @@ pagamento/pergunta em andamento. Os bloqueios de paciente são ignorados; a leva
   recente da conversa e só então cai na mais recente de qualquer estado; (b) novo bloqueio `account_paying`
   (`visit_merge_queue._account_paying_blocker`): visita com pagamento vivo E conta com pagamento vivo
   (`visit_merge.payment_blockers` nos dois lados) → a junção espera, inclusive forçada e no teto de 24 h (a exceção
-  `HUMAN_ACTIVE` segue como estava: as linhas vão, o passo não); (c) o cartão do Pix e o toque usam ids genéricos
+  `HUMAN_ACTIVE` valia na S4; a S5 a removeu para conta com pagamento vivo); (c) o cartão do Pix e o toque usam ids genéricos
   (`deposit_paid`/`deposit_change`/`deposit_cancel`) que NÃO carregam o id da cobrança, e o toque do WhatsApp chega só
   pelo título - fica (a)+(b), sem mudar o formato dos cartões.
 * **A4 (H-09)** - (a) o teto do modo forçado solta só marca ILEGÍVEL e bloqueios de banco, nunca `busy` legível; (b)
@@ -251,13 +251,52 @@ pagamento/pergunta em andamento. Os bloqueios de paciente são ignorados; a leva
 * **A13** - `tests/test_unit_gate_wiring.py`: o dublê do `reply` ganhou `attachment_lost=False` (campo novo do
   `_ReplyContext` da S2); era a única regressão da suíte inteira em `8f185e9`.
 
+## Correções da 2ª rodada da revisão do Codex (S5)
+
+* **A1 (H-10) - o toque age sobre a cobrança DAQUELE cartão.** No Portal os botões do cartão de espera do Pix levam a
+  cobrança no próprio id (`deposit_paid|<id>`, `deposit_change|<id>`, `deposit_cancel|<id>`; mesmo carregador dos cartões
+  de lembrete e de oferta de liberação; `deposit_lifecycle.wait_buttons`, `deposit_wait.split_tap_id`). O id é validado
+  como sempre contra os cartões recentes da conversa (id exato nas opções do cartão); no WhatsApp nada muda (ids
+  genéricos, o toque chega pelo título). `turn_router`: id com cobrança → age SÓ sobre ela, se é desta clínica, desta
+  conversa e ainda aberta; encerrada (paga: aviso de pagamento; cancelada/vencida) enquanto OUTRA está aberta → aviso
+  `BEFORE_STALE_CARD_TEXT` e nenhuma cobrança tocada; id antigo sem cobrança (cartões já enviados) → como antes
+  (`current_deposit`), mas com MAIS DE UMA aberta na conversa (Portal) → `BEFORE_AMBIGUOUS_CARD_TEXT` pedindo o cartão
+  mais recente. `account_paying` agora vale também com a conta em `HUMAN_ACTIVE` (a exceção "leva as linhas sem herdar o
+  passo" fica só para atendimento humano SEM pagamento vivo da conta).
+* **A2 (H-11) - cópia das chaves do pagador coordenada.** `ConversationKeyMove.copy`: se o `SET NX` do PONTEIRO
+  (`payer_pending`) não grava, a tentativa inteira falha (`PayerKeyMoveFailed`: rollback, nada movido, recuo; a próxima
+  vê o conflito pelo caminho normal e não herda o passo). `undo`/`finish` apagam por comparação atômica (script Lua
+  `_DELETE_IF_EQUAL`: só apaga se o valor ainda é o que a tentativa escreveu / leu na origem).
+* **A3 (H-13) - o código do Pix "depois" só aparece com a cobrança gravada.** `plugins/pix_deposit.py::_post_booking`
+  passa um `outbox` a `maybe_create_deposit`: a mensagem NÃO sai ali; `PendingDepositSend` fica na caixa de saída e o
+  hook a envia DEPOIS do commit. Commit que falha → rollback, a cobrança é cancelada no provedor e o paciente não vê
+  código; cancelamento que também falha → item durável `unseen_charge_to_void` (clínica cancela no painel; sem linha de
+  depósito, sem paciente, só provedor/id da cobrança/valor). Qualquer outra falha ao gravar a linha também cancela.
+  Os outros chamadores de `maybe_create_deposit` (sem `outbox`) e o Pix "antes" não mudaram.
+* **A4 (M-18) - nenhum log com o identificador inteiro.** `core.logging.short_ref` (8 hex do SHA-256, campo `ref`) é
+  a função única; `brain_message_inbound_queued` (JSON e multipart), `brain_message_open_exists` e
+  `brain_message_open_queued` passaram a logar `ref`.
+* **A5 (M-16) - aviso do Pix "depois" pago durante a junção.** `_notify_paid` relê o vínculo da cobrança (`refresh`)
+  antes de enviar (duas leituras se o vínculo muda no meio; se nunca assentar, levanta e o marcador NÃO é gravado);
+  `paid_notice_sent_at` só depois de a entrega não ter levantado (Portal: mensagem gravada).
+* **A6 (M-17) - a adoção só apaga a ficha da conta que participou do aperto de mão.** O job passa à transação o id da
+  ficha marcada (`coordinated_account`); se a ficha encontrada sob o lock é outra, a tentativa é abandonada (`account_changed`,
+  sem falha real, a varredura refaz). Marca do lado da conta que não pôde ser gravada (Redis lê, não escreve) = falha real.
+* **A7 (L-06) - original de anexo copiado.** O original entra em `portal_orphaned_media` (`copied_original`) na MESMA
+  transação que troca a referência; a linha sai só depois de `delete_object_required` confirmar; se falhar, a limpeza da
+  clínica o apaga.
+* **Isolamento de testes:** `test_visit_merge_queue.py::test_the_migration_only_adds_the_table` rodava o `env.py` do
+  alembic, que chama `logging.config.fileConfig` e DESABILITA os loggers existentes (arq inclusive): 5 testes de
+  `test_arq_log_secret_redaction.py` falhavam se rodassem depois. A fixture `_logging_untouched` restaura o estado.
+
 ## Limitações registradas (S4)
 
 * **M-12 - não corrigida nesta tarefa:** a reivindicação do aviso de pagamento (`paid_notice_sent_at` gravado antes de
   entregar) fica abandonada se o processo morre entre "reivindicar" e "enviar"; a varredura de recuperação só vê
   `confirmed` com marcador nulo. É o desenho anterior do envio de avisos (reivindica antes de entregar), independente da
   junção; vira tarefa própria (distinguir reivindicação com prazo de entrega confirmada).
-* **A3 (c):** o toque do Pix não valida a cobrança pelo id - o cartão não carrega o id (ver acima).
+* **A3 (c):** resolvido na S5 (A1): o cartão do Portal agora carrega o id da cobrança; cartões já enviados (ids
+  genéricos) seguem como antes, com o aviso de ambiguidade quando há mais de uma aberta.
 * **A4 (c):** se o cancelamento no provedor também falhar, fica só o log `pix_deposit_orphan_charge_cancel_failed`
   (sem dado pessoal) para o operador.
 * **M-13:** o objeto só é apagado quando a limpeza da clínica roda (o worker continua sem credenciais do armazenamento).

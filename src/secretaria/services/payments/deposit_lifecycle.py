@@ -40,6 +40,7 @@ from secretaria.models.payment_attention_item import (
     REASON_PAID_THEN_CANCELLED,
     REASON_REFUND_DUE_POLICY,
     REASON_SINAL_REQUOTE_FAILED,
+    REASON_UNSEEN_CHARGE_TO_VOID,
     PaymentAttentionItem,
 )
 from secretaria.models.pix_deposit import (
@@ -398,10 +399,23 @@ async def _current_consultation_and_patient(
 
 
 async def _cancel_orphan_charge(
-    provider, account, charge_id: str, *, tenant_id: UUID, appointment_id: UUID
+    provider,
+    account,
+    charge_id: str,
+    *,
+    tenant_id: UUID,
+    appointment_id: UUID,
+    provider_name: str = PROVIDER_ASAAS,
+    amount_cents: int | None = None,
+    session: AsyncSession | None = None,
 ) -> None:
     """A charge the provider created and this side could not record: cancel it (never a charge
-    at the provider without a row here). Logs no payer data."""
+    at the provider without a row here). Logs no payer data.
+
+    TASK-107 S5 (H-13): when the cancellation fails too, the clinic gets a DURABLE item
+    (`unseen_charge_to_void`: the clinic cancels the charge in the provider's panel; no deposit
+    row, no patient) - opened in `session` when the caller has a live one, else in a short
+    transaction of its own. The patient was never shown the code."""
     try:
         await provider.cancel_charge(account, charge_id)
         logger.warning(
@@ -409,12 +423,90 @@ async def _cancel_orphan_charge(
             tenant_id=str(tenant_id),
             appointment_id=str(appointment_id),
         )
+        return
     except Exception as exc:  # noqa: BLE001 - nothing else can be done here
         logger.error(
             "pix_deposit_orphan_charge_cancel_failed",
             error_type=type(exc).__name__,
             tenant_id=str(tenant_id),
             appointment_id=str(appointment_id),
+        )
+    try:
+        if session is not None:
+            await _open_unseen_charge_item(
+                session, tenant_id, provider_name, charge_id, amount_cents
+            )
+        else:
+            async with async_session_factory() as own:
+                await _open_unseen_charge_item(
+                    own, tenant_id, provider_name, charge_id, amount_cents
+                )
+                await own.commit()
+    except Exception as exc:  # noqa: BLE001 - the error log above is all that is left
+        logger.error(
+            "pix_deposit_orphan_charge_item_failed",
+            error_type=type(exc).__name__,
+            tenant_id=str(tenant_id),
+        )
+
+
+async def _open_unseen_charge_item(
+    session: AsyncSession,
+    tenant_id: UUID,
+    provider_name: str,
+    charge_id: str,
+    amount_cents: int | None,
+) -> None:
+    await attention.open_attention_item(
+        session,
+        tenant_id=tenant_id,
+        reason=REASON_UNSEEN_CHARGE_TO_VOID,
+        dedupe_key=attention.attention_dedupe_key(
+            provider_name, charge_id, REASON_UNSEEN_CHARGE_TO_VOID
+        ),
+        provider=provider_name,
+        provider_charge_id=charge_id,
+        amount_cents=amount_cents,
+    )
+
+
+@dataclass
+class PendingDepositSend:
+    """A Pix `after` request whose charge exists at the provider and in the session (TASK-107 S5,
+    H-13) but whose message must NOT reach the patient before the row is COMMITTED. The caller
+    commits, then `send()`s; a commit that fails `cancel()`s the charge instead."""
+
+    tenant_id: UUID
+    appointment_id: UUID
+    deposit_id: UUID
+    provider_name: str
+    charge_id: str
+    amount_cents: int
+    _provider: object
+    _account: object
+    _deliver: object  # async callable(session) -> None
+
+    async def send(self, session: AsyncSession) -> None:
+        try:
+            await self._deliver(session)
+        except Exception as exc:  # noqa: BLE001 - the row stands, the reconciliation finds it
+            logger.warning(
+                "pix_deposit_send_failed",
+                error=str(exc),
+                tenant_id=str(self.tenant_id),
+                deposit_id=str(self.deposit_id),
+            )
+
+    async def cancel(self) -> None:
+        """The row did not survive: cancel the charge, or leave the clinic a durable item."""
+        await _cancel_orphan_charge(
+            self._provider,
+            self._account,
+            self.charge_id,
+            tenant_id=self.tenant_id,
+            appointment_id=self.appointment_id,
+            provider_name=self.provider_name,
+            amount_cents=self.amount_cents,
         )
 
 
@@ -430,6 +522,7 @@ async def maybe_create_deposit(
     conversation_id: UUID | None = None,
     existing_consultation: bool = False,
     opening: str | None = None,
+    outbox: list[PendingDepositSend] | None = None,
 ) -> PixDeposit | None:
     """Best-effort: create a Pix deposit charge for a freshly booked appointment.
 
@@ -455,6 +548,10 @@ async def maybe_create_deposit(
     changed its sinal, so the `before` guard below - which only stops the post-booking hook from
     charging a booking twice - does not apply. The charge is an `after` sinal in both timings
     (the consultation exists). `opening` is the sentence that opens the single Pix message.
+
+    `outbox` (TASK-107 S5, H-13, the post-booking hook only): when given, the Pix message is NOT
+    sent here; a `PendingDepositSend` is appended instead and the CALLER sends it after its commit
+    (or cancels the charge when the commit fails). Without it the message goes at once, as before.
     """
     if not tenant.pix_deposit_enabled:
         _log_deposit_skip(tenant, appointment, DEPOSIT_SKIP_DISABLED)
@@ -619,6 +716,9 @@ async def maybe_create_deposit(
                 created.provider_charge_id,
                 tenant_id=tenant.id,
                 appointment_id=appointment.id,
+                provider_name=provider_name,
+                amount_cents=amount_cents,
+                session=session,
             )
             return None
         logger.info(
@@ -626,19 +726,66 @@ async def maybe_create_deposit(
             tenant_id=str(tenant.id),
             appointment_id=str(appointment.id),
         )
-
-    try:
-        await _send_deposit_request(
-            session, tenant, appointment, patient, amount_cents, copy_paste, waba_token,
-            opening=opening,
-        )
-    except Exception as exc:
-        logger.warning(
-            "pix_deposit_send_failed",
-            error=str(exc),
+    except Exception as exc:  # noqa: BLE001 - anything else that kept the row from being stored
+        # The charge exists at the provider and no row will: it must not live on (S5, H-13).
+        logger.error(
+            "pix_deposit_row_not_stored",
+            error_type=type(exc).__name__,
             tenant_id=str(tenant.id),
-            deposit_id=str(deposit.id),
+            appointment_id=str(appointment.id),
         )
+        await _cancel_orphan_charge(
+            provider,
+            account,
+            created.provider_charge_id,
+            tenant_id=tenant.id,
+            appointment_id=appointment.id,
+            provider_name=provider_name,
+            amount_cents=amount_cents,
+        )
+        return None
+
+    if outbox is not None:
+        sent_patient, sent_appointment = patient, appointment
+
+        async def _deliver(live_session: AsyncSession) -> None:
+            await _send_deposit_request(
+                live_session,
+                tenant,
+                sent_appointment,
+                sent_patient,
+                amount_cents,
+                copy_paste,
+                waba_token,
+                opening=opening,
+            )
+
+        outbox.append(
+            PendingDepositSend(
+                tenant_id=tenant.id,
+                appointment_id=appointment.id,
+                deposit_id=deposit.id,
+                provider_name=provider_name,
+                charge_id=created.provider_charge_id,
+                amount_cents=amount_cents,
+                _provider=provider,
+                _account=account,
+                _deliver=_deliver,
+            )
+        )
+    else:
+        try:
+            await _send_deposit_request(
+                session, tenant, appointment, patient, amount_cents, copy_paste, waba_token,
+                opening=opening,
+            )
+        except Exception as exc:
+            logger.warning(
+                "pix_deposit_send_failed",
+                error=str(exc),
+                tenant_id=str(tenant.id),
+                deposit_id=str(deposit.id),
+            )
 
     logger.info(
         "pix_deposit_created",
@@ -1539,7 +1686,27 @@ async def register_reschedule(
 
 
 async def _notify_paid(session: AsyncSession, tenant: Tenant, deposit: PixDeposit) -> None:
-    appointment = await session.get(Appointment, deposit.appointment_id)
+    """Tell the patient the sinal was received. Raises when it could not be delivered (the caller
+    then leaves `paid_notice_sent_at` empty and the recovery job tries again).
+
+    TASK-107 S5 (M-16): the link of the charge (patient, conversation) is RE-READ right before the
+    send - a Portal visit joined into its account meanwhile moved the charge, and the identifiers
+    the caller loaded would name a record that is gone (no phone, no delivery, and a notice marked
+    as sent). If the link moves under the read it is read again; if it never settles, the notice
+    is NOT marked."""
+    for _attempt in (1, 2):
+        await session.refresh(deposit)
+        appointment = await session.scalar(
+            select(Appointment)
+            .where(Appointment.id == deposit.appointment_id)
+            .execution_options(populate_existing=True)
+        )
+        patient_id = deposit.patient_id or (appointment.patient_id if appointment else None)
+        patient = await session.get(Patient, patient_id) if patient_id else None
+        if patient_id is None or patient is not None:
+            break
+    else:
+        raise RuntimeError("paid_notice_link_unstable")
     text = "Sinal recebido! Sua consulta está garantida."
     if appointment is not None and appointment.start_at is not None:
         when = _as_utc(appointment.start_at).astimezone(_tenant_tz(tenant)).strftime(
@@ -1547,7 +1714,6 @@ async def _notify_paid(session: AsyncSession, tenant: Tenant, deposit: PixDeposi
         )
         text = f"{text} {when}."
 
-    patient = await session.get(Patient, deposit.patient_id) if deposit.patient_id else None
     if patient is not None and patient.channel == CHANNEL_BRAIN_MESSAGE:
         await notify.deliver(session, tenant, patient, [notify.Text(text)])
         return
@@ -1743,6 +1909,15 @@ DEPOSIT_WAIT_BUTTONS: tuple[tuple[str, str], ...] = (
 )
 
 
+def wait_buttons(deposit_id=None) -> list[tuple[str, str]]:
+    """The buttons of the waiting card. With a `deposit_id` (the Portal) each id carries the
+    charge the card is about (`deposit_paid|<id>`, TASK-107 S5 H-10); without it (WhatsApp, where
+    the tap arrives by its title) the generic ids, exactly as before."""
+    if deposit_id is None:
+        return list(DEPOSIT_WAIT_BUTTONS)
+    return [(f"{base}|{deposit_id}", label) for base, label in DEPOSIT_WAIT_BUTTONS]
+
+
 def before_request_text(
     clinic_name: str,
     *,
@@ -1776,6 +1951,17 @@ def before_wait_card_text(until_text: str) -> str:
     )
 
 
+# A tap on a card whose Pix is already over (paid, cancelled, expired) while ANOTHER Pix of the
+# conversation is open, or on an old card with no charge on it while several are open: nothing is
+# touched (TASK-107 S5, H-10).
+BEFORE_STALE_CARD_TEXT = (
+    "Esse botão é de um Pix que já foi encerrado. Use os botões da mensagem mais recente "
+    "sobre o seu Pix."
+)
+BEFORE_AMBIGUOUS_CARD_TEXT = (
+    "Tenho mais de um Pix em aberto nesta conversa. Use os botões da mensagem mais recente "
+    "sobre o seu Pix."
+)
 BEFORE_STILL_WAITING_TEXT = (
     "Ainda não identifiquei o pagamento. Se você já pagou, aguarde um instante: "
     "assim que ele cair, confirmo a sua consulta por aqui."

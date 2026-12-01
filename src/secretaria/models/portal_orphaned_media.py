@@ -23,6 +23,9 @@ from secretaria.core.database import Base
 
 REASON_VISIT_DELETED = "visit_deleted"  # a message with a file was deleted with its visit
 REASON_RESCOPE_UNAVAILABLE = "rescope_unavailable"  # the file could not be moved to the account
+REASON_COPIED_ORIGINAL = (
+    "copied_original"  # the file was copied; its original awaits a confirmed delete
+)
 REASON_NOT_WRITTEN = "message_not_written"  # the turn was dropped before its row was written
 
 

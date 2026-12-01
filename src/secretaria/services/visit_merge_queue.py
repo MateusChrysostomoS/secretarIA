@@ -666,12 +666,11 @@ async def _account_paying_blocker(
 ) -> bool:
     """Does the visit hold a live payment while the account has one of its own? Both sides use the
     ONE criterion of `payment_blockers` (a Pix waiting, a payment-phase reservation, a pending
-    service-change difference). An account a person of the clinic is handling keeps the older rule
-    (H03): the lines go, the step does not."""
+    service-change difference). No exception for an account a person of the clinic is handling (S5,
+    H-10): two open Pix must never share a conversation; the older "the lines go, the step does not"
+    (H03) stays only for a human WITHOUT a live payment of the account."""
     account = plan.account
     if plan.visit is None or account is None or not plan.account_conversations:
-        return False
-    if any(c.handover_state == HandoverState.HUMAN_ACTIVE for c in plan.account_conversations):
         return False
     visit_ids = [c.id for c in plan.conversations]
     if not await payment_blockers(session, tenant_id, plan.visit, visit_ids, now):

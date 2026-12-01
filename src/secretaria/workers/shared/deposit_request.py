@@ -21,7 +21,7 @@ from secretaria.models import Conversation, PixDeposit, PixDepositStatus, Tenant
 from secretaria.models.conversation import FlowState
 from secretaria.services import deposit_wait
 from secretaria.services.booking_hold import latest_hold_in
-from secretaria.services.channel_sender import sender_persists_outbound
+from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE, sender_persists_outbound
 from secretaria.services.flow_router import (
     LABEL_RETRY_MENU,
     LABEL_RETRY_YES,
@@ -84,7 +84,10 @@ async def _send_deposit_request_notice(
         for attempt in (1, 2):
             try:
                 if kind == "buttons":
-                    buttons = list(deposit_lifecycle.DEPOSIT_WAIT_BUTTONS)
+                    # The Portal's card carries WHICH charge it is about (TASK-107 S5, H-10).
+                    buttons = deposit_lifecycle.wait_buttons(
+                        request["deposit_id"] if reply.channel == CHANNEL_BRAIN_MESSAGE else None
+                    )
                     result = await sender.send_buttons(
                         to=reply.patient_ref, body=body, buttons=buttons
                     )
@@ -144,12 +147,7 @@ async def _abort_deposit_request(
         logger.error("deposit_request_abort_failed", error_type=type(exc).__name__)
     if outcome == "paid":
         return None
-    if (
-        outcome != "voided"
-        or not void_confirmed
-        or held is None
-        or held.charge_id != deposit_id
-    ):
+    if outcome != "voided" or not void_confirmed or held is None or held.charge_id != deposit_id:
         # The charge may still be live and payable (or was resolved elsewhere): booking next to
         # a payable Pix would turn its payment into a "slot no longer available". Nothing is
         # confirmed here; the patient is offered a person (owner, 2026-10-29: never on their own).

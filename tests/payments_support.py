@@ -204,6 +204,16 @@ class FakeRedis:
             return -2
         return self.ttls.get(key, -1)
 
+    async def eval(self, script, numkeys, *args):
+        """Only the compare-and-delete script of `payer_data.ConversationKeyMove` (S5, H-11)."""
+        from secretaria.services.payments.payer_data import _DELETE_IF_EQUAL
+
+        assert script == _DELETE_IF_EQUAL and numkeys == 1, "unsupported script in this fake"
+        key, expected = args
+        if self.store.get(key) == expected:
+            return await self.delete(key)
+        return 0
+
     async def delete(self, *keys):
         removed = 0
         for key in keys:

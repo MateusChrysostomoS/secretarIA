@@ -22,6 +22,7 @@ told is logged, never an error that unwinds the money state.
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
+from uuid import UUID
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -76,6 +77,45 @@ async def current_deposit(
     return await session.scalar(base.order_by(PixDeposit.created_at.desc()).limit(1))
 
 
+def _is_open(deposit: PixDeposit, now: datetime) -> bool:
+    return deposit.status == PixDepositStatus.AWAITING and (
+        deposit.expires_at is None or _aware(deposit.expires_at) > now
+    )
+
+
+async def open_deposits(
+    session: AsyncSession, conversation: Conversation, *, now: datetime | None = None
+) -> list[PixDeposit]:
+    """Every `before` charge of this conversation that can still be paid, newest first."""
+    now = now or datetime.now(UTC)
+    rows = await session.scalars(
+        select(PixDeposit)
+        .where(
+            PixDeposit.tenant_id == conversation.tenant_id,
+            PixDeposit.conversation_id == conversation.id,
+            PixDeposit.deposit_timing == DEPOSIT_TIMING_BEFORE,
+            PixDeposit.status == PixDepositStatus.AWAITING,
+        )
+        .order_by(PixDeposit.created_at.desc())
+    )
+    return [row for row in rows if _is_open(row, now)]
+
+
+async def tapped_deposit(
+    session: AsyncSession, conversation: Conversation, charge_id: UUID
+) -> PixDeposit | None:
+    """The charge a card's button names, only when it is THIS clinic's `before` charge of THIS
+    conversation (whatever its state); anything else is None - never another charge."""
+    return await session.scalar(
+        select(PixDeposit).where(
+            PixDeposit.id == charge_id,
+            PixDeposit.tenant_id == conversation.tenant_id,
+            PixDeposit.conversation_id == conversation.id,
+            PixDeposit.deposit_timing == DEPOSIT_TIMING_BEFORE,
+        )
+    )
+
+
 Verdict = Literal["waiting", "paid", "over"]
 
 
@@ -93,9 +133,7 @@ def wait_verdict(deposit: PixDeposit | None, *, now: datetime | None = None) -> 
         return "paid"
     if deposit.status != PixDepositStatus.AWAITING:
         return "over"
-    if deposit.expires_at is not None and _aware(deposit.expires_at) <= (
-        now or datetime.now(UTC)
-    ):
+    if deposit.expires_at is not None and _aware(deposit.expires_at) <= (now or datetime.now(UTC)):
         return "over"
     return "waiting"
 
@@ -107,17 +145,39 @@ def _key(text: str | None) -> str:
     return " ".join(strip_decoration(text).casefold().split())
 
 
+_TAP_BY_ID = {
+    "deposit_paid": "paid",
+    "deposit_change": "change",
+    "deposit_cancel": "cancel",
+}
+TAP_ID_SEPARATOR = "|"
+
+
+def split_tap_id(raw: str | None) -> tuple[str | None, UUID | None]:
+    """`(button, charge id)` of a waiting-card id (`deposit_paid|<charge id>`, TASK-107 S5 H-10:
+    the Portal's card says WHICH charge it is about, like the reminder / release-offer cards).
+    The charge is None for the generic id of a card sent before S5, for every WhatsApp tap and
+    for a malformed suffix; the button is None when the id is not a waiting-card id."""
+    if not raw:
+        return None, None
+    base, _, suffix = raw.partition(TAP_ID_SEPARATOR)
+    if base not in _TAP_BY_ID:
+        return None, None
+    if not suffix:
+        return base, None
+    try:
+        return base, UUID(suffix)
+    except ValueError:
+        return base, None
+
+
 def classify_tap(interactive_reply_id: str | None, body: str | None) -> Tap:
     """Which button of the waiting card the patient tapped (or typed). Matched by the card's
     own ids first and by LABEL otherwise: a WhatsApp tap arrives as its title, and a Portal id
     is revalidated against the cards the conversation offered."""
-    by_id = {
-        "deposit_paid": "paid",
-        "deposit_change": "change",
-        "deposit_cancel": "cancel",
-    }
-    if interactive_reply_id in by_id:
-        return by_id[interactive_reply_id]  # type: ignore[return-value]
+    base, _ = split_tap_id(interactive_reply_id)
+    if base is not None:
+        return _TAP_BY_ID[base]  # type: ignore[return-value]
     key = _key(body)
     if key == _key(deposit_lifecycle.LABEL_DEPOSIT_PAID):
         return "paid"
@@ -191,9 +251,7 @@ async def _other_open_deposit(
     return found is not None
 
 
-async def _conversation_of(
-    session: AsyncSession, deposit: PixDeposit
-) -> Conversation | None:
+async def _conversation_of(session: AsyncSession, deposit: PixDeposit) -> Conversation | None:
     if deposit.conversation_id is None:
         return None
     conversation = await session.get(Conversation, deposit.conversation_id)
@@ -274,6 +332,9 @@ __all__ = [
     "current_deposit",
     "leave_wait",
     "on_before_charge_expired",
+    "open_deposits",
     "park_on_retry",
+    "split_tap_id",
+    "tapped_deposit",
     "wait_verdict",
 ]

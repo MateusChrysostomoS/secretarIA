@@ -154,6 +154,8 @@ async def _run(
             return
 
         # 3. the handshake with the visit's own jobs.
+        account_started = True
+        coordinated_account = None  # the account's record that took part in it (adoption only)
         started = await visit_activity.mark_merge_starting(
             redis, tenant_uuid, visit_external_id, token
         )
@@ -162,9 +164,10 @@ async def _run(
             # get the same handshake: they step back while this mark stands, and a job already
             # writing (read below, after the mark) holds the adoption.
             account_marked.append(row.into_external_id)
-            await visit_activity.mark_merge_starting(
+            account_started = await visit_activity.mark_merge_starting(
                 redis, tenant_uuid, row.into_external_id, token
             )
+            coordinated_account = plan.account.id
         blocker = await queue.handshake_blocker(redis, row, now)
         if blocker is not None:
             await _park(session, row, [blocker], now)
@@ -174,7 +177,7 @@ async def _run(
             await _park(session, row, [queue.WAIT_ACCOUNT_BUSY], now)
             _maybe_retry(ctx, [queue.WAIT_ACCOUNT_BUSY])
             return
-        if not started and redis is not None and row.unreadable_since is None:
+        if not (started and account_started) and redis is not None and row.unreadable_since is None:
             # S4 (M-10): Redis answers READS (the busy mark was readable) but refused the
             # "starting" mark: no handshake, so no join. (A Redis that answers nothing at all is
             # the `busy_unknown` wait above, which its own ceiling ends.) A real failure of the
@@ -185,7 +188,9 @@ async def _run(
 
     # 4. the transaction - a session of its own: nothing loaded above is trusted again (H1).
     async with async_session_factory() as tx:
-        executed = await _transaction(tx, redis, tenant_uuid, row_id, now)
+        executed = await _transaction(
+            tx, redis, tenant_uuid, row_id, now, coordinated_account=coordinated_account
+        )
     await visit_activity.clear_merge_starting(redis, tenant_uuid, visit_external_id, token)
     for handle in account_marked:
         await visit_activity.clear_merge_starting(redis, tenant_uuid, handle, token)
@@ -241,7 +246,13 @@ def _maybe_retry(ctx: dict, blockers: list[str]) -> None:
 
 
 async def _transaction(
-    session, redis, tenant_uuid: UUID, row_id: UUID, now: datetime
+    session,
+    redis,
+    tenant_uuid: UUID,
+    row_id: UUID,
+    now: datetime,
+    *,
+    coordinated_account: UUID | None = None,
 ) -> queue.Executed | None:
     """The one transaction of the join, on a session opened for it. Returns what happened, or
     None when nothing was done (locked by another run, already merged, still blocked, the account
@@ -287,6 +298,16 @@ async def _transaction(
             if blockers:
                 await _park(session, row, blockers, now)
                 return None
+        if (
+            plan.kind == queue.KIND_ADOPT
+            and plan.account is not None
+            and plan.account.id != coordinated_account
+        ):
+            # S5 (M-17): the empty record about to be DELETED is not the one that took part in the
+            # handshake (it did not exist at the pre-check, or its mark could not be written):
+            # a job of the account may be writing to it. Nothing is deleted; the next attempt
+            # coordinates it - this is not a failure.
+            raise queue.AccountChanged
         executed = await queue.execute_plan(session, row, plan, now=now, payer_moves=moves)
         executed = replace(executed, into=row.into_external_id)
         await session.commit()

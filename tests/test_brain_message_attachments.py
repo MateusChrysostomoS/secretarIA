@@ -1216,3 +1216,55 @@ async def test_staff_attachment_clears_typing_after_success(api, db, monkeypatch
     )
     assert response.status_code == 200
     assert await ti.typing_by(pool, conversation.id, viewer="patient") is None
+
+
+# ------------------------------------------- S5 (TASK-107, M-18): logs carry a short reference only
+
+
+async def test_no_log_from_the_api_to_the_worker_carries_the_patients_identifier(api, db) -> None:
+    """A Portal message through the routes (JSON, multipart, the opening of the conversation) and
+    the worker: the full identifier - and the storage key that embeds the record's UUID - appear in
+    no log line; the lines carry one short reference (`ref`) that correlates them."""
+    from secretaria.core.logging import short_ref
+    from tests.before_support import recorded_logs
+
+    tenant = await _seed_tenant(db)
+    patient, _ = await _seed_patient(db, tenant)
+
+    with recorded_logs() as logs:
+        assert (await _post_file(api, tenant, _pdf(), "exame.pdf")).status_code == 202
+        json_response = await api.client.post(
+            "/internal/brain-message/inbound",
+            headers=KEY_HEADER,
+            json={"tenant_id": str(tenant.id), "external_id": EXTERNAL_ID, "text": "oi"},
+        )
+        assert json_response.status_code == 202
+        opened = await api.client.post(
+            "/internal/brain-message/open",
+            headers=KEY_HEADER,
+            json={"tenant_id": str(tenant.id), "external_id": EXTERNAL_ID},
+        )
+        assert opened.status_code in (200, 202), opened.text
+        (key,) = api.storage.objects
+        jobs = [job for job in api.pool.jobs if job[0] == "process_brain_message_inbound"]
+        for _, args, kwargs in jobs:
+            await tasks.process_brain_message_inbound({}, *args, **kwargs)
+
+    text = repr(logs)
+    assert EXTERNAL_ID not in text
+    assert str(patient.id) not in text and key not in text
+    queued = [log for log in logs if log["event"] == "brain_message_inbound_queued"]
+    assert len(queued) == 2
+    assert {log["ref"] for log in logs if "ref" in log} == {short_ref(EXTERNAL_ID)}
+    assert len(short_ref(EXTERNAL_ID)) == 8 and short_ref(EXTERNAL_ID) != EXTERNAL_ID[:8]
+    assert short_ref(None) is None
+
+
+def test_short_ref_is_stable_short_hex_and_not_the_identifier() -> None:
+    import re
+
+    from secretaria.core.logging import short_ref
+
+    ref = short_ref("visit-handle-123456")
+    assert re.fullmatch(r"[0-9a-f]{8}", ref) and ref == short_ref("visit-handle-123456")
+    assert ref != short_ref("visit-handle-123457")

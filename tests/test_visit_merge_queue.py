@@ -1454,7 +1454,25 @@ async def test_the_payment_promotion_of_a_whatsapp_patient_marks_nothing(db) -> 
 # --- the migration ----------------------------------------------------------------------------
 
 
-def test_the_migration_only_adds_the_table() -> None:
+@pytest.fixture
+def _logging_untouched():
+    """alembic's `env.py` runs `logging.config.fileConfig`, which DISABLES every logger that
+    already exists (arq's included) for the rest of the session: later tests that read those loggers
+    (`test_arq_log_secret_redaction.py`) failed when this file ran first. Put the state back."""
+    import logging
+
+    manager = logging.root.manager
+    state = {name: getattr(lg, "disabled", False) for name, lg in manager.loggerDict.items()}
+    root = (list(logging.root.handlers), logging.root.level)
+    yield
+    for name, lg in manager.loggerDict.items():
+        if hasattr(lg, "disabled"):
+            lg.disabled = state.get(name, False)
+    logging.root.handlers[:] = root[0]
+    logging.root.setLevel(root[1])
+
+
+def test_the_migration_only_adds_the_table(_logging_untouched) -> None:
     import contextlib
     import io
     import pathlib

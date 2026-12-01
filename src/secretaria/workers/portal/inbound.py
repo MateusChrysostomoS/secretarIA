@@ -23,6 +23,7 @@ from secretaria.models import (
     Tenant,
 )
 from secretaria.models.portal_orphaned_media import (
+    REASON_COPIED_ORIGINAL,
     REASON_NOT_WRITTEN,
     REASON_RESCOPE_UNAVAILABLE,
 )
@@ -359,6 +360,22 @@ def _log_discarded_attachment(attachment: dict | None, reason: str) -> None:
         logger.warning("brain_message_attachment_discarded", reason=reason)
 
 
+async def _forget_copied_original(tenant_id: UUID, key: str) -> None:
+    """Delete the original of a copied attachment; keep its `portal_orphaned_media` row unless the
+    deletion is confirmed (then the clinic cleanup still finds it). Never raises."""
+    try:
+        await media_storage.delete_object_required(key)
+    except media_storage.MediaStorageUnavailable:
+        logger.warning("brain_message_attachment_original_not_deleted", tenant_id=str(tenant_id))
+        return
+    try:
+        async with async_session_factory() as session:
+            async with session.begin():
+                await orphaned_media.forget(session, tenant_id, key)
+    except Exception as exc:  # noqa: BLE001 - a leftover row only costs one idempotent delete later
+        logger.warning("brain_message_orphan_not_cleared", error=type(exc).__name__)
+
+
 async def _remember_discarded_attachment(
     tenant_id: UUID, attachment: dict | None, reason: str
 ) -> None:
@@ -580,6 +597,13 @@ async def _persist_brain_message_inbound(
                     )
                     file_lost = attachment is None
                     copied_to = attachment.get("r2_object_key") if forget_after_commit else None
+                    if forget_after_commit:
+                        # S5 (L-06): the message points at the COPY now; the original is recorded in
+                        # the SAME transaction that swaps the reference, and its row goes only once
+                        # the storage confirmed the deletion (below).
+                        await orphaned_media.record(
+                            session, tenant.id, [forget_after_commit], REASON_COPIED_ORIGINAL
+                        )
                     if file_lost:
                         body = attachment_body(text, original_filename)
                         # S4 (M-13): no message points at the stored original any more: keep its key
@@ -620,8 +644,9 @@ async def _persist_brain_message_inbound(
             await _remember_discarded_attachment(tenant_id, original_attachment, "integrity_race")
             return None
         if forget_after_commit is not None:
-            # The row points at the account's copy now: the visit-scoped original can go.
-            await media_storage.delete_object(forget_after_commit)
+            # The row points at the account's copy now: the visit-scoped original can go - and its
+            # record with it, but only after the storage CONFIRMED the deletion (L-06).
+            await _forget_copied_original(tenant_id, forget_after_commit)
         return reply
 
 async def process_brain_message_inbound(

@@ -552,9 +552,9 @@ async def test_a11_the_accounts_own_jobs_step_back_while_the_adoption_runs(
     seen: list[bool] = []
     real = merge_job._transaction
 
-    async def watching(session, redis_, tenant_uuid, row_id, now):
+    async def watching(session, redis_, tenant_uuid, row_id, now, **kwargs):
         seen.append(await va.merge_starting(redis_, tenant_uuid, ACCOUNT))
-        return await real(session, redis_, tenant_uuid, row_id, now)
+        return await real(session, redis_, tenant_uuid, row_id, now, **kwargs)
 
     monkeypatch.setattr(merge_job, "_transaction", watching)
     await tasks.merge_brain_message_visit(_ctx(redis), str(tenant.id), VISIT, ACCOUNT)
@@ -630,6 +630,65 @@ def test_a9_the_orphaned_media_row_holds_a_key_and_a_reason_only() -> None:
         "reason",
         "created_at",
     }
+
+
+# --- S5 (A6, M-17): the adoption deletes only an account record that took part in the handshake
+
+
+async def test_a6_a_record_the_account_creates_after_the_precheck_is_not_deleted_that_attempt(
+    db, _worker, monkeypatch
+) -> None:
+    from secretaria.workers.portal import merge as merge_job
+
+    tenant = await _tenant(db)
+    visit, _ = await _portal_patient(db, tenant, VISIT, messages=3)  # own acceptance
+    redis = _JoinRedis()
+    real = merge_job._transaction
+    created: list = []
+
+    async def open_job_creates_the_record_first(*args, **kwargs):
+        if not created:  # the account's `open` slips in between the pre-check and the transaction
+            created.append(await _portal_patient(db, tenant, ACCOUNT, messages=1, lgpd=False))
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(merge_job, "_transaction", open_job_creates_the_record_first)
+    await tasks.merge_brain_message_visit(_ctx(redis), str(tenant.id), VISIT, ACCOUNT)
+
+    (account, _conversation) = created[0]
+    row = await _the_row(db)
+    assert (row.state, row.wait_reason, row.failed_attempts) == ("waiting", "account_changed", 0)
+    async with db() as session:
+        assert await session.get(Patient, account.id) is not None  # NOT deleted under the job
+        assert (await session.get(Patient, visit.id)).external_id == VISIT  # nothing adopted
+
+    # the next attempt finds the record at the pre-check, coordinates it and concludes
+    await tasks.merge_brain_message_visit(_ctx(redis), str(tenant.id), VISIT, ACCOUNT)
+    row = await _the_row(db)
+    assert (row.state, row.outcome) == ("merged", "adopted")
+    async with db() as session:
+        assert await session.get(Patient, account.id) is None
+        assert (await session.get(Patient, visit.id)).external_id == ACCOUNT
+
+
+async def test_a6_an_account_mark_that_cannot_be_written_is_a_real_failure_not_a_blind_delete(
+    db, _worker, monkeypatch
+) -> None:
+    tenant = await _tenant(db)
+    await _portal_patient(db, tenant, VISIT, messages=3)
+    account, _ = await _portal_patient(db, tenant, ACCOUNT, messages=1, lgpd=False)
+    real = va.mark_merge_starting
+
+    async def only_the_visits_mark(redis, tenant_id, external_id, token="manual"):
+        if external_id == ACCOUNT:
+            return False
+        return await real(redis, tenant_id, external_id, token)
+
+    monkeypatch.setattr(va, "mark_merge_starting", only_the_visits_mark)
+    await tasks.merge_brain_message_visit(_ctx(_JoinRedis()), str(tenant.id), VISIT, ACCOUNT)
+    row = await _the_row(db)
+    assert (row.state, row.failed_attempts) == ("waiting", 1)
+    async with db() as session:
+        assert await session.get(Patient, account.id) is not None
 
 
 _unused = (MERGE_URL, KEY, _body, _scenario, PixDeposit, PortalVisitMerge, uuid4, UTC, datetime)

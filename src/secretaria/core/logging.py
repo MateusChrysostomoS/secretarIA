@@ -4,6 +4,7 @@ JSON output in non-dev environments, human-readable console output in dev.
 Never use `print` in application code - always use a structlog logger.
 """
 
+import hashlib
 import logging
 import re
 import sys
@@ -179,6 +180,16 @@ def redact_free_text(text: str) -> str:
         return f"{match.group('head')}'{_REDACTED}'"
 
     return _ASAAS_KEY.sub(_REDACTED, _EMAIL.sub(_REDACTED, _KEYED_VALUE.sub(_sub, text)))
+
+
+def short_ref(identifier: str | None) -> str | None:
+    """A short, non-reversible reference to a patient's identifier for log lines (TASK-107 S5,
+    M-18): the first 8 hex characters of its SHA-256. Enough to correlate the lines of one patient,
+    useless to recover the identifier (the Portal handle is a bearer-like secret of the visit).
+    The ONE function every Portal log uses - never log the identifier, nor a key that embeds it."""
+    if not identifier:
+        return None
+    return hashlib.sha256(identifier.encode("utf-8")).hexdigest()[:8]
 
 
 # Jobs whose POSITIONAL ARGUMENTS name a patient (a Portal handle, a phone number): the job line

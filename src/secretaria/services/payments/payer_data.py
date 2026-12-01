@@ -443,6 +443,15 @@ class PayerKeyMoveFailed(Exception):
     go on with whatever made the move necessary (the join of a visit into an account)."""
 
 
+# Delete a key ONLY when it still holds the value this attempt knows (atomic: one script).
+_DELETE_IF_EQUAL = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
 class ConversationKeyMove:
     """Move the three per-conversation keys (`payer_data:document|email`, `payer_pending`) from
     one conversation to another, around a database commit that changes who owns the conversation.
@@ -454,49 +463,25 @@ class ConversationKeyMove:
     (forget the old keys), `undo` when the commit did not happen (forget the new ones). The TTL
     left on each key is kept: the 15-minute life is a promise about the value, not about where it
     is kept. Never logs a value; failures say only the type of the error.
+
+    TASK-107 S4/S5 (M-11, H-11): a key the target ALREADY has is never overwritten (`SET NX`). If
+    the target's `payer_pending` pointer appears between the conflict check and the copy, the copy
+    LOSES the race and the whole attempt fails (`PayerKeyMoveFailed`: nothing is moved, the next
+    attempt sees the conflict by the normal path). `undo` and `finish` forget a key only when it
+    still holds the value THIS attempt wrote / read (an atomic compare-and-delete), so a writer
+    that replaced it meanwhile is never erased.
     """
 
     def __init__(self, redis, tenant_id: UUID) -> None:
         self._redis = redis
         self._tenant_id = tenant_id
-        self._old: list[str] = []
-        self._new: list[str] = []
+        # (key, the value this attempt knows it holds / read there)
+        self._old: list[tuple[str, object]] = []
+        self._new: list[tuple[str, object]] = []
 
     @property
     def copied(self) -> int:
         return len(self._new)
-
-    async def copy(self, *, source: UUID, target: UUID) -> None:
-        """Copy every key `source` has to `target`, keeping the remaining TTL. Raises
-        `PayerKeyMoveFailed` (after forgetting what was copied) when Redis cannot do it."""
-        if self._redis is None:
-            raise PayerKeyMoveFailed("no redis")
-        pairs = [
-            (_key(kind, self._tenant_id, source), _key(kind, self._tenant_id, target))
-            for kind in KINDS
-        ]
-        pairs.append((_pending_key(self._tenant_id, source), _pending_key(self._tenant_id, target)))
-        try:
-            for old, new in pairs:
-                raw = await self._redis.get(old)
-                if raw is None:
-                    continue
-                ttl = await self._redis.ttl(old)
-                if ttl is None or ttl == -2:
-                    continue  # it expired between the two reads
-                if ttl == -1:
-                    ttl = DATA_TTL_SECONDS  # no expiry should never happen here: bound it
-                # "Only if it does not exist" (S4, M-11): a key the target already has is the
-                # TARGET's - the value of its own flow, or one another turn wrote meanwhile - and
-                # is never overwritten. Only what THIS copy created is ever undone.
-                created = await self._redis.set(new, raw, ex=max(int(ttl), 1), nx=True)
-                self._old.append(old)  # the visit's own key goes at `finish` either way
-                if created:
-                    self._new.append(new)
-        except Exception as exc:  # noqa: BLE001 - the reason is the type, never a value
-            logger.warning("payer_keys_move_failed", error_type=type(exc).__name__)
-            await self.undo()
-            raise PayerKeyMoveFailed(type(exc).__name__) from exc
 
     async def pending_conflict(self, *, source: UUID, target: UUID) -> bool:
         """Do BOTH conversations hold a `payer_pending` pointer ("this answer is for consultation
@@ -512,20 +497,63 @@ class ConversationKeyMove:
             logger.warning("payer_keys_move_failed", error_type=type(exc).__name__)
             raise PayerKeyMoveFailed(type(exc).__name__) from exc
 
+    async def copy(self, *, source: UUID, target: UUID) -> None:
+        """Copy every key `source` has to `target`, keeping the remaining TTL. Raises
+        `PayerKeyMoveFailed` (after forgetting what was copied) when Redis cannot do it, or when
+        the target's pointer appeared meanwhile (the attempt lost the race)."""
+        if self._redis is None:
+            raise PayerKeyMoveFailed("no redis")
+        pointer = (_pending_key(self._tenant_id, source), _pending_key(self._tenant_id, target))
+        pairs = [
+            (_key(kind, self._tenant_id, source), _key(kind, self._tenant_id, target))
+            for kind in KINDS
+        ]
+        pairs.append(pointer)
+        try:
+            for old, new in pairs:
+                raw = await self._redis.get(old)
+                if raw is None:
+                    continue
+                ttl = await self._redis.ttl(old)
+                if ttl is None or ttl == -2:
+                    continue  # it expired between the two reads
+                if ttl == -1:
+                    ttl = DATA_TTL_SECONDS  # no expiry should never happen here: bound it
+                # "Only if it does not exist": a key the target already has is the TARGET's.
+                created = await self._redis.set(new, raw, ex=max(int(ttl), 1), nx=True)
+                self._old.append((old, raw))  # the visit's own key goes at `finish` either way
+                if created:
+                    self._new.append((new, raw))
+                elif (old, new) == pointer:
+                    # The target's pointer was written after the conflict check: the step was
+                    # already handed over on the strength of "no conflict" - fail the attempt.
+                    raise PayerKeyMoveFailed("pointer_taken")
+        except PayerKeyMoveFailed:
+            logger.warning("payer_keys_move_failed", error_type="PointerTaken")
+            await self.undo()
+            raise
+        except Exception as exc:  # noqa: BLE001 - the reason is the type, never a value
+            logger.warning("payer_keys_move_failed", error_type=type(exc).__name__)
+            await self.undo()
+            raise PayerKeyMoveFailed(type(exc).__name__) from exc
+
     async def finish(self) -> None:
-        """The commit happened: forget the old keys (best effort - the TTL is the backstop)."""
+        """The commit happened: forget the old keys (best effort - the TTL is the backstop), each
+        only if it still holds what was read from it."""
         await self._forget(self._old)
         self._old, self._new = [], []
 
     async def undo(self) -> None:
-        """The commit did NOT happen: forget the new keys, the old ones are still the truth."""
+        """The commit did NOT happen: forget the new keys this attempt created, each only if it
+        still holds what this attempt wrote; the old ones are still the truth."""
         await self._forget(self._new)
         self._old, self._new = [], []
 
-    async def _forget(self, keys: list[str]) -> None:
-        if not keys or self._redis is None:
+    async def _forget(self, entries: list[tuple[str, object]]) -> None:
+        if not entries or self._redis is None:
             return
-        try:
-            await self._redis.delete(*keys)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("payer_keys_forget_failed", error_type=type(exc).__name__)
+        for key, value in entries:
+            try:
+                await self._redis.eval(_DELETE_IF_EQUAL, 1, key, value)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("payer_keys_forget_failed", error_type=type(exc).__name__)

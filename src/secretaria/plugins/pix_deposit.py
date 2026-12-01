@@ -77,6 +77,8 @@ async def _post_booking(ctx: PostBookingContext) -> None:
                 )
 
             conversation_id = await notify.conversation_id_for(session, tenant.id, patient.id)
+            # TASK-107 S5 (H-13): the code reaches the patient only AFTER the row is committed.
+            outbox: list[deposit_lifecycle.PendingDepositSend] = []
             try:
                 await deposit_lifecycle.maybe_create_deposit(
                     session,
@@ -89,6 +91,7 @@ async def _post_booking(ctx: PostBookingContext) -> None:
                     collect_payer_data=True,
                     redis=ctx.redis,
                     conversation_id=conversation_id,
+                    outbox=outbox,
                 )
             except payer_data.PayerDataNeeded as need:
                 await payer_data_after.ask_after_booking(
@@ -102,7 +105,19 @@ async def _post_booking(ctx: PostBookingContext) -> None:
                     redis=ctx.redis,
                     conversation_id=conversation_id,
                 )
-            await session.commit()
+            try:
+                await session.commit()
+            except Exception:
+                # The row did not survive: the charge must not outlive it (and the patient was
+                # never shown the code). Cancel at the provider; a failure leaves a durable item.
+                await session.rollback()
+                for pending in outbox:
+                    await pending.cancel()
+                raise
+            for pending in outbox:
+                await pending.send(session)
+            if outbox:
+                await session.commit()
     except Exception as exc:
         logger.warning(
             "pix_deposit_post_booking_failed",

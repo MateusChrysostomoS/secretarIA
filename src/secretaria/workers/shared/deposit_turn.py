@@ -31,6 +31,7 @@ from secretaria.models import (
 )
 from secretaria.services import deposit_wait
 from secretaria.services.booking_hold import conversation_has_live_charge, latest_hold_in
+from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.flow_router import (
     LABEL_RETRY_MENU,
     LABEL_RETRY_YES,
@@ -117,6 +118,12 @@ async def _handle_deposit_wait(
     if action == "paid_pending":
         await say(deposit_lifecycle.BEFORE_PAYMENT_FOUND_TEXT, "deposit_wait_paid_pending_sent")
         return
+    if action == "stale_card":
+        await say(deposit_lifecycle.BEFORE_STALE_CARD_TEXT, "deposit_wait_stale_card_sent")
+        return
+    if action == "ambiguous_card":
+        await say(deposit_lifecycle.BEFORE_AMBIGUOUS_CARD_TEXT, "deposit_wait_ambiguous_card_sent")
+        return
 
     async with async_session_factory() as session:
         deposit = (
@@ -178,7 +185,9 @@ async def _handle_deposit_wait(
         tenant=tenant,
         waba_token=waba_token,
         body=deposit_lifecycle.before_wait_card_text(until),
-        buttons=list(deposit_lifecycle.DEPOSIT_WAIT_BUTTONS),
+        buttons=deposit_lifecycle.wait_buttons(
+            deposit.id if reply.channel == CHANNEL_BRAIN_MESSAGE else None
+        ),
         event="deposit_wait_card_repeated",
     )
 

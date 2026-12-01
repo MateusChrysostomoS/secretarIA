@@ -22,6 +22,7 @@ from secretaria.schemas.webhook import (
 )
 from secretaria.services import deposit_wait
 from secretaria.services.answer_masks import CODE_MASK
+from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.clinic_region import load_clinic_region
 from secretaria.services.flow_router import (
     LABEL_CONFIRM,
@@ -232,9 +233,7 @@ async def _route_inbound_turn(
     # Timestamp of the last activity BEFORE this inbound, used to
     # measure the silence gap for the returning-patient offer.
     last_activity_at = await session.scalar(
-        select(func.max(Message.created_at)).where(
-            Message.conversation_id == conversation.id
-        )
+        select(func.max(Message.created_at)).where(Message.conversation_id == conversation.id)
     )
 
     # An OTP is an authentication secret, not conversation content. Keep the
@@ -587,8 +586,7 @@ async def _route_inbound_turn(
                     kind=CONSENT_EVENT_KIND,
                     legal_basis=(
                         "consentimento (art. 7º, I) — aceite explícito dos "
-                        "Termos de Uso e Política de Privacidade "
-                        + policy.consent_scope
+                        "Termos de Uso e Política de Privacidade " + policy.consent_scope
                     ),
                 )
             )
@@ -761,6 +759,43 @@ async def _route_inbound_turn(
     if conversation.flow_state == FlowState.AWAITING_DEPOSIT:
         current = await deposit_wait.current_deposit(session, conversation)
         verdict = deposit_wait.wait_verdict(current)
+        # TASK-107 S5 (H-10): a tap on a Portal card names the charge the card is about. It acts
+        # on THAT charge only, and only while it is this conversation's and still open; an old,
+        # generic id acts on the open charge only when there is exactly one.
+        _, tapped_id = deposit_wait.split_tap_id(interactive_reply_id)
+        tap_kind = deposit_wait.classify_tap(interactive_reply_id, None)
+        if tapped_id is not None:
+            tapped = await deposit_wait.tapped_deposit(session, conversation, tapped_id)
+            tapped_verdict = deposit_wait.wait_verdict(tapped) if tapped is not None else "over"
+            if tapped_verdict == "waiting":
+                current, verdict = tapped, "waiting"
+            elif tapped_verdict == "over" and verdict == "waiting":
+                # The card is dead but ANOTHER charge of the conversation is open: touch nothing.
+                return _ReplyContext(
+                    channel=channel,
+                    conversation_id=conversation.id,
+                    tenant_id=tenant.id,
+                    patient_ref=patient_ref,
+                    inbound_body=body or "",
+                    deposit_wait_action="stale_card",
+                )
+            elif tapped_verdict == "paid":
+                current, verdict = tapped, "paid"
+        elif (
+            channel == CHANNEL_BRAIN_MESSAGE
+            and tap_kind != "other"
+            and verdict == "waiting"
+            and len(await deposit_wait.open_deposits(session, conversation)) > 1
+        ):
+            # An old card (no charge on it) while several are open: which one is not known.
+            return _ReplyContext(
+                channel=channel,
+                conversation_id=conversation.id,
+                tenant_id=tenant.id,
+                patient_ref=patient_ref,
+                inbound_body=body or "",
+                deposit_wait_action="ambiguous_card",
+            )
         if verdict == "waiting":
             return _ReplyContext(
                 channel=channel,
@@ -795,7 +830,6 @@ async def _route_inbound_turn(
             deposit_wait_action="expired",
             deposit_wait_id=current.id if current is not None else None,
         )
-
 
     # Greeting-button tap this tenant can't fulfil deterministically:
     # flows are disabled for them, so route() would otherwise
@@ -888,9 +922,7 @@ async def _route_inbound_turn(
     # menu) - it stays None when there is no greeting to adapt.
     opening_context = None
     if greeting_override is not None:
-        opening_context = await resolve_patient_opening_state(
-            session, tenant.id, patient.id
-        )
+        opening_context = await resolve_patient_opening_state(session, tenant.id, patient.id)
         # HAS_UPCOMING(_SOON) needs a bit more than the resolver's
         # own indexed reads: the referenced professionals' display
         # names and the nearest appointment's catalog entry (for
@@ -955,10 +987,13 @@ async def _route_inbound_turn(
     # card 3 times (`entry_card_retired`; then the greeting below).
     entry_appointment = None
     if (
-        greeting_override is not None and opening_context is not None
+        greeting_override is not None
+        and opening_context is not None
         and opening_context.future_appointments
-        and opening_context.state in (
-            PatientOpeningState.HAS_UPCOMING_SOON, PatientOpeningState.HAS_UPCOMING,
+        and opening_context.state
+        in (
+            PatientOpeningState.HAS_UPCOMING_SOON,
+            PatientOpeningState.HAS_UPCOMING,
         )
     ):
         entry_appointment = await session.get(
@@ -972,8 +1007,11 @@ async def _route_inbound_turn(
         # The known patient's first greeting uses the same reminder as a later
         # quiet return. Consent/identity/handover gates have already run above.
         return _ReplyContext(
-            channel=channel, conversation_id=conversation.id, tenant_id=tenant.id,
-            patient_ref=patient_ref, inbound_body=body or "",
+            channel=channel,
+            conversation_id=conversation.id,
+            tenant_id=tenant.id,
+            patient_ref=patient_ref,
+            inbound_body=body or "",
             reminder_opening_appointment_id=entry_appointment.id,
             reminder_opening_first_contact=True,
         )
@@ -1015,11 +1053,7 @@ async def _route_inbound_turn(
     # every tenant, while `reactivation_prompt_enabled` still
     # honours an explicit `initial_flows.reactivation.enabled`
     # of false.
-    if (
-        greeting_override is None
-        and is_returning_patient
-        and reactivation_prompt_enabled(tenant)
-    ):
+    if greeting_override is None and is_returning_patient and reactivation_prompt_enabled(tenant):
         offer = _reactivation_offer(
             conversation,
             tenant,
