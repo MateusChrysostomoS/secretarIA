@@ -377,6 +377,47 @@ async def _send_deposit_request(
     await client.send_text_message(to=patient.wa_id, body=text)
 
 
+async def _current_consultation_and_patient(
+    session: AsyncSession, tenant_id: UUID, appointment_id: UUID
+) -> tuple[Appointment, Patient] | None:
+    """The consultation as it is NOW and the patient it belongs to now, or None when either is
+    gone (re-read from the database, never from the session's identity map)."""
+    fresh = await session.scalar(
+        select(Appointment)
+        .where(Appointment.id == appointment_id, Appointment.tenant_id == tenant_id)
+        .execution_options(populate_existing=True)
+    )
+    if fresh is None or fresh.patient_id is None:
+        return None
+    current = await session.scalar(
+        select(Patient)
+        .where(Patient.id == fresh.patient_id, Patient.tenant_id == tenant_id)
+        .execution_options(populate_existing=True)
+    )
+    return (fresh, current) if current is not None else None
+
+
+async def _cancel_orphan_charge(
+    provider, account, charge_id: str, *, tenant_id: UUID, appointment_id: UUID
+) -> None:
+    """A charge the provider created and this side could not record: cancel it (never a charge
+    at the provider without a row here). Logs no payer data."""
+    try:
+        await provider.cancel_charge(account, charge_id)
+        logger.warning(
+            "pix_deposit_orphan_charge_cancelled",
+            tenant_id=str(tenant_id),
+            appointment_id=str(appointment_id),
+        )
+    except Exception as exc:  # noqa: BLE001 - nothing else can be done here
+        logger.error(
+            "pix_deposit_orphan_charge_cancel_failed",
+            error_type=type(exc).__name__,
+            tenant_id=str(tenant_id),
+            appointment_id=str(appointment_id),
+        )
+
+
 async def maybe_create_deposit(
     session: AsyncSession,
     *,
@@ -520,36 +561,71 @@ async def maybe_create_deposit(
     # The provider saw it: forget it (the deposit row and the log never carry it).
     await payer_data.discard(redis, tenant_id=tenant.id, conversation_id=conversation_id)
 
-    if created.provider_customer_id and created.provider_customer_id != customer_id:
-        await accounts.remember_customer_id(
-            session,
-            tenant_id=tenant.id,
-            patient_id=patient.id,
-            provider=provider_name,
-            provider_customer_id=created.provider_customer_id,
-        )
     copy_paste = created.copy_paste
 
-    deposit = PixDeposit(
-        id=deposit_id,
-        tenant_id=tenant.id,
-        appointment_id=appointment.id,
-        patient_id=patient.id,
-        provider=provider_name,
-        provider_charge_id=created.provider_charge_id,
-        # Dual-written until the "narrow" phase: pre-core readers key on this column.
-        asaas_payment_id=(
-            created.provider_charge_id if provider_name == PROVIDER_ASAAS else None
-        ),
-        external_reference=str(deposit_id),
-        amount_cents=amount_cents,
-        percent_applied=tenant.pix_deposit_percent,
-        pix_copy_paste=copy_paste,
-        status=PixDepositStatus.AWAITING,
-        deposit_timing=DEPOSIT_TIMING_AFTER,
-    )
-    session.add(deposit)
-    await session.flush()
+    async def _store(for_patient: Patient) -> PixDeposit:
+        # A savepoint: a refused row (the patient's record is gone) leaves the session usable.
+        async with session.begin_nested():
+            if created.provider_customer_id and created.provider_customer_id != customer_id:
+                await accounts.remember_customer_id(
+                    session,
+                    tenant_id=tenant.id,
+                    patient_id=for_patient.id,
+                    provider=provider_name,
+                    provider_customer_id=created.provider_customer_id,
+                )
+            row = PixDeposit(
+                id=deposit_id,
+                tenant_id=tenant.id,
+                appointment_id=appointment.id,
+                patient_id=for_patient.id,
+                provider=provider_name,
+                provider_charge_id=created.provider_charge_id,
+                # Dual-written until the "narrow" phase: pre-core readers key on this column.
+                asaas_payment_id=(
+                    created.provider_charge_id if provider_name == PROVIDER_ASAAS else None
+                ),
+                external_reference=str(deposit_id),
+                amount_cents=amount_cents,
+                percent_applied=tenant.pix_deposit_percent,
+                pix_copy_paste=copy_paste,
+                status=PixDepositStatus.AWAITING,
+                deposit_timing=DEPOSIT_TIMING_AFTER,
+            )
+            session.add(row)
+            await session.flush()
+        return row
+
+    # TASK-107 S4 (H-09): the provider may take long enough for a Portal visit to be joined into its
+    # account meanwhile (the consultation moved, the visit's record deleted): the row naming the OLD
+    # patient is refused by the foreign key. Re-read the consultation and its CURRENT patient and
+    # store the row once more; if that fails too, the charge must not live on at the provider with
+    # no row here - it is cancelled.
+    try:
+        deposit = await _store(patient)
+    except IntegrityError:
+        deposit = None
+        current = await _current_consultation_and_patient(session, tenant.id, appointment.id)
+        if current is not None:
+            appointment, patient = current
+            try:
+                deposit = await _store(patient)
+            except IntegrityError:
+                deposit = None
+        if deposit is None:
+            await _cancel_orphan_charge(
+                provider,
+                account,
+                created.provider_charge_id,
+                tenant_id=tenant.id,
+                appointment_id=appointment.id,
+            )
+            return None
+        logger.info(
+            "pix_deposit_row_followed_the_consultation",
+            tenant_id=str(tenant.id),
+            appointment_id=str(appointment.id),
+        )
 
     try:
         await _send_deposit_request(

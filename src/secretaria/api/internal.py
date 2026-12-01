@@ -1188,11 +1188,14 @@ async def patient_typing(
     summary="Ask to join a Portal visit into an existing account (internal)",
     description=(
         "brain-api calls this after a visit's code proved an address that already had an "
-        "identity at the clinic - at the code check, and again at `/pending/complete` with "
-        "`browser_completed: true`. The request is recorded as a durable queue row (idempotent: "
-        "never demotes a merged one, `browser_completed` is stamped once) and the join job is "
-        "enqueued; returns 202 immediately, the work runs in the worker. The state of the join "
-        "is read with `/visits/merge-state`. Requires the X-Internal-Api-Key header."
+        "identity at the clinic - at the code check (`browser_completed: false`, an early "
+        "request) and again at `/pending/complete` (`browser_completed: true`; ABSENT, the legacy "
+        "body of the old brain-api that asks only after the complete, reads as `true`). The "
+        "request is recorded as a durable queue row FIRST (idempotent: never demotes a merged "
+        "one, `browser_completed` is stamped once) and the join job is enqueued; returns 202 "
+        "immediately, even when the queue refuses the job (the row stays and the sweep runs it). "
+        "The state of the join is read with `/visits/merge-state`. Requires the X-Internal-Api-Key "
+        "header."
     ),
     responses={**_INTERNAL_RESPONSES, 422: {"description": "Visit and account are the same."}},
 )
@@ -1206,27 +1209,39 @@ async def merge_brain_message_visit_route(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="A visit cannot be merged into itself.",
         )
-    pool = _arq_pool_or_503(request)
+    # S4 (M-08): the request is a ROW first. Without a queue (no pool, or it refuses the job) the
+    # answer is still 202: the row is durable and the sweep (every 15 s) runs it as soon as a
+    # worker can - a 503 here would only make brain-api lose the request.
     await visit_merge_queue.ensure_request(
         session,
         payload.tenant_id,
         payload.visit_external_id,
         payload.into_external_id,
-        browser_completed=payload.browser_completed,
+        browser_completed=payload.browser_switched,
     )
     await session.commit()
-    # Always enqueued (no push lock): an explicit request is never swallowed, and a duplicate
-    # job is harmless - the row's lock serialises the runs.
-    await pool.enqueue_job(
-        "merge_brain_message_visit",
-        str(payload.tenant_id),
-        payload.visit_external_id,
-        payload.into_external_id,
-    )
+    pool = getattr(request.app.state, "arq_pool", None)
+    enqueued = False
+    if pool is not None:
+        try:
+            # Always enqueued (no push lock): an explicit request is never swallowed, and a
+            # duplicate job is harmless - the row's lock serialises the runs.
+            await pool.enqueue_job(
+                "merge_brain_message_visit",
+                str(payload.tenant_id),
+                payload.visit_external_id,
+                payload.into_external_id,
+            )
+            enqueued = True
+        except Exception as exc:  # noqa: BLE001 - the row is saved; the sweep takes over
+            logger.warning("brain_message_merge_enqueue_failed", error=type(exc).__name__)
+    else:
+        logger.warning("brain_message_merge_no_queue_row_kept")
     logger.info(
         "brain_message_visit_merge_queued",
         tenant_id=str(payload.tenant_id),
-        browser_completed=payload.browser_completed,
+        browser_completed=payload.browser_switched,
+        enqueued=enqueued,
     )
     return BrainMessageAck(status="queued")
 

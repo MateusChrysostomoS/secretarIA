@@ -478,11 +478,13 @@ async def test_l1_the_poll_writes_nothing_when_nothing_changed(db, qapi) -> None
     assert again.updated_at == first.updated_at  # not stamped at every poll
 
 
-async def test_l1_a_job_that_merges_before_the_absent_write_keeps_its_outcome(
+async def test_l1_the_route_never_writes_absent_so_it_cannot_overwrite_a_jobs_outcome(
     db, qapi, monkeypatch
 ) -> None:
+    """S4 (M-09) supersedes the S3 L1 case for `absent`: the route does not publish `merged/absent`
+    at all (the job does, inside its handshake), so a job that merges meanwhile is never touched."""
     tenant = await _tenant(db)
-    row = await _row(db, tenant)  # no visit record at all: the poll would say `absent`
+    row = await _row(db, tenant)  # no visit record at all: the poll used to say `absent`
     real = queue.busy_blocker
 
     async def merged_by_a_job_meanwhile(*args, **kwargs):
@@ -491,12 +493,12 @@ async def test_l1_a_job_that_merges_before_the_absent_write_keeps_its_outcome(
         return result
 
     monkeypatch.setattr(queue, "busy_blocker", merged_by_a_job_meanwhile)
-    assert await _state(qapi, tenant) == "merged"
+    assert await _state(qapi, tenant) == "merging"
     assert (await _the_row(db)).outcome == "adopted"  # not overwritten by `absent`
 
 
 @pytest.mark.parametrize("redis_kind", ["busy", "unreadable"])
-async def test_l2_a_visit_with_no_record_yet_is_not_absent_while_a_job_may_be_creating_it(
+async def test_l2_a_visit_with_no_record_yet_is_not_merged_by_the_route_while_a_job_may_create_it(
     db, qapi, redis_kind
 ) -> None:
     tenant = await _tenant(db)
@@ -510,8 +512,8 @@ async def test_l2_a_visit_with_no_record_yet_is_not_absent_while_a_job_may_be_cr
     assert row.wait_reason in ("busy", "busy_unknown")
     if redis_kind == "busy":
         await va.clear_busy(qapi.pool, tenant.id, VISIT, "open-job")
-        assert await _state(qapi, tenant) == "merged"
-        assert (await _the_row(db)).outcome == "absent"
+        assert await _state(qapi, tenant) == "merging"  # the route does not publish `absent`
+        assert (await _the_row(db)).state == "waiting"
 
 
 # --- L3 ----------

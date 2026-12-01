@@ -5,14 +5,17 @@
 LOCAL, branch `task/TASK-107-juncao-visita` (worktree `C:/TECH/BRAIN-worktrees/TASK-107/secretarIA`), base `8753eb5`
 (= `integracao/103-104`). Sem push, sem deploy. **Com migração aditiva `d3a7e1c5b9f2`** (sobre `b7e2d4f6a8c1`).
 Etapa **S1** (núcleo), etapa **S2** (modo forçado completo + proteções H01/H02/H03/H04/M01/M03/L01) e etapa **S3**
-(correções da revisão independente da S1: H1, M1-M5, L1-L4, L6). **A migração `d3a7e1c5b9f2` é uma só** (nunca foi
-aplicada em ambiente real): as colunas `after_state`/`after_claimed_at` da S3 entraram nela.
+(correções da revisão independente da S1: H1, M1-M5, L1-L4, L6) e etapa **S4** (correções da 1ª rodada da revisão
+final do Codex: H-07/H-08/H-09, M-07…M-11, M-13, M-14, L-03, L-04; ver "Correções da revisão final (S4)" abaixo).
+**A migração `d3a7e1c5b9f2` é uma só** (nunca foi aplicada em ambiente real): as colunas `after_state`/
+`after_claimed_at` da S3 e a tabela `portal_orphaned_media` da S4 entraram nela.
 Registro: `C:/TECH/BRAIN/tasks/TASK-107/` (brief `briefs/S1-secretaria-fila-adocao.md`, relatório
 `results/implementer-secretaria-S1.md`).
 
 **Ordem de deploy:** migração da secretarIA → secretarIA API + worker (juntos) → brain-api → Portal. O código novo
-não depende do brain-api/Portal novos no caminho normal: um brain-api antigo nunca manda `browser_completed` nem
-pergunta `merge-state`; o `merge` antigo continua funcionando (a linha é criada e a junção roda).
+não depende do brain-api/Portal novos no caminho normal: um brain-api antigo nunca pergunta `merge-state` e pede a
+junção só DEPOIS do `/pending/complete`, sem a chave `browser_completed` - a secretarIA lê a ausência como "o
+navegador já trocou" (S4, H-08).
 
 ## O que mudou no produto (decisão do dono, 2026-12-01)
 
@@ -41,19 +44,39 @@ da clínica (`services/tenant_patient_cleanup.py`).
 
 ## Rotas internas (`api/internal.py`)
 
-* `POST /internal/brain-message/visits/merge` — corpo aceita `browser_completed: bool = False`. Upsert da linha
-  (`visit_merge_queue.ensure_request`: nunca rebaixa `merged`; carimba `browser_completed_at` uma vez; linha ainda
-  `waiting` com outra conta segue a nova), enfileira o job (sempre, sem trava), 202 `{"status": "queued"}`.
+* `POST /internal/brain-message/visits/merge` — corpo aceita `browser_completed: bool | None` com TRÊS significados
+  (S4, H-08): AUSENTE = corpo legado do brain-api antigo, que só pede depois do `/pending/complete` = "o navegador já
+  trocou" (carimba `browser_completed_at`); `false` explícito = pedido ANTECIPADO da verificação do código; `true` =
+  o complete do brain-api novo. Upsert da linha (`visit_merge_queue.ensure_request`: nunca rebaixa `merged`; carimba
+  `browser_completed_at` uma vez; linha ainda `waiting` com outra conta segue a nova) GRAVADO ANTES de tentar
+  enfileirar; enfileira o job (sempre, sem trava); 202 `{"status": "queued"}` mesmo sem pool do arq ou com o pool
+  recusando o job (S4, M-08): a linha fica e a varredura a executa.
 * `POST /internal/brain-message/visits/merge-state` — corpo `{tenant_id, visit_external_id, into_external_id}`;
   200 `{"state": "none"|"waiting"|"merging"|"merged"}` (`visit_merge_queue.answer_merge_state`): upsert; `merged`;
-  ficha da visita ausente → grava `merged/absent`; visita que nunca aceitou a LGPD → `none`; bloqueios →
-  `waiting`; quieta → `merging` + empurrão na fila (trava Redis de 5 s para não duplicar em rajada; se a trava não
+  visita "simples" (seção abaixo) → `none`; ficha da visita ausente → `merging` + empurrão (ou `waiting` se uma
+  tarefa da visita está escrevendo): a ROTA NUNCA publica `merged/absent`, quem decide e grava `absent` é o job, dentro
+  do aperto de mão (S4, M-09); bloqueios → `waiting`; quieta → `merging` + empurrão na fila (trava Redis de 5 s para não duplicar em rajada; se a trava não
   puder ser lida/gravada, enfileira mesmo assim); com `failed_attempts >= 3` responde `waiting` (nunca "carregando").
   Só leituras indexadas + uma leitura Redis, sem lock, sem log de identificador.
 
+## O que é uma visita "simples" (S4, A1 - M-07)
+
+`visit_merge_queue.is_simple_visit` (assíncrona, usa a sessão): a visita é jogada fora sem adoção nem levada quando
+valem as TRÊS coisas juntas: (1) NÃO deu aceite PRÓPRIO - `lgpd_accepted` falso, ou verdadeiro só por causa do
+ESPELHO da conta (existe `ConsentEvent kind="account_terms_verified"` para o identificador dela e NÃO existe
+`kind="terms_accepted"` - o aceite real dado na conversa, `greeting_template.CONSENT_EVENT_KIND`; uma ficha aceita por
+caminho desconhecido, sem nenhum dos dois eventos, conta como aceite próprio); (2) nada de valor: nenhuma consulta,
+Pix, reserva viva, cliente de pagamento nem anexo; (3) conversa parada ou em identidade (`SIMPLE_FLOW_STATES` =
+`IDLE`, `MENU`, `AWAITING_EMAIL`, `AWAITING_EMAIL_CODE`, `AWAITING_NAME`). O caminho normal (código no INÍCIO de quem
+já tem conta) espelha o consentimento e abre o menu / pergunta o nome: continua simples, a rota responde `none` mesmo
+ocupada e o descarte só acontece depois de `browser_completed_at`. Uma visita com aceite próprio (código no FIM)
+segue as regras de adoção / Regra B, inclusive `waiting` no meio de um turno.
+
 ## "A visita está quieta?" — `visit_merge_queue.visit_merge_blockers` (função única)
 
-Worker (segundos): `busy` (marca "visita ocupada"), `busy_unknown` (marca ilegível: **espera**, ao contrário da
+Worker (segundos): `busy` (marca "visita ocupada"), `account_busy` (S4, A11: um job da CONTA marca "ocupada" sob o
+identificador dela e a adoção apagaria a ficha vazia da conta; a adoção também grava a marca "começando" sob o
+identificador da conta, para os jobs dela recuarem), `busy_unknown` (marca ilegível: **espera**, ao contrário da
 TASK-104; teto `UNREADABLE_CEILING_SECONDS` = 330 s contados de `unreadable_since`, e loga), `paid_unconfirmed` (sinal
 `PAID` com `fulfillment_status` `none`/`promoting`, ou `confirmed` sem `paid_notice_sent_at`),
 `adjustment_restoring`.
@@ -61,7 +84,9 @@ Paciente (só Regra B): `flow` (passo de fluxo fora de IDLE/MENU/LLM e dos estad
 `reactivation_gap_minutes`), `human`, `deposit_open`, `hold_payment` (reserva de fase `payment`; a de fase `code` não
 bloqueia), `adjustment_pending`.
 Forçado (`browser_completed_at` preenchido ou `requested_at` > 24 h = `FORCED_AFTER`): os de paciente são ignorados;
-os de worker valem até `FORCED_WORKER_CEILING_SECONDS` (330 s) contados desse instante. Constantes nomeadas em
+os de worker valem até `FORCED_WORKER_CEILING_SECONDS` (330 s) contados desse instante - EXCETO uma marca "ocupada"
+LEGÍVEL (`busy`, `account_busy`), que sempre vale (os membros têm prazo próprio; S4, H-09), e `account_paying`
+(abaixo), que vale mesmo forçado e no teto de 24 h. Só `busy_unknown` e os bloqueios de banco são soltos pelo teto. Constantes nomeadas em
 `services/visit_merge_queue.py` e `services/visit_activity.py`.
 
 ## O job (`workers/portal/merge.py::merge_brain_message_visit`) e a varredura
@@ -182,6 +207,61 @@ pagamento/pergunta em andamento. Os bloqueios de paciente são ignorados; a leva
 * Limpeza: `visit_activity.is_busy` removida (sem chamador); `_Done` e `Executed` unificadas; `lock_visit`/`IDENTITY_STATES`
   públicos em `visit_merge`.
 
+## Correções da revisão final do Codex - rodada 1 (S4)
+
+* **A1 (M-07)** - "visita simples" redefinida (seção acima); a visita do caminho normal (código no início) deixa de
+  passar pela fila e a adoção nunca deixa uma pergunta de nome sem o passo que recebe a resposta.
+* **A2 (H-08)** - `browser_completed` ausente (corpo legado) = `true`; `false` = pedido antecipado (rota `merge`).
+* **A3 (H-07)** - (a) `deposit_wait.current_deposit` prefere a cobrança ABERTA (`AWAITING`, janela não vencida) mais
+  recente da conversa e só então cai na mais recente de qualquer estado; (b) novo bloqueio `account_paying`
+  (`visit_merge_queue._account_paying_blocker`): visita com pagamento vivo E conta com pagamento vivo
+  (`visit_merge.payment_blockers` nos dois lados) → a junção espera, inclusive forçada e no teto de 24 h (a exceção
+  `HUMAN_ACTIVE` segue como estava: as linhas vão, o passo não); (c) o cartão do Pix e o toque usam ids genéricos
+  (`deposit_paid`/`deposit_change`/`deposit_cancel`) que NÃO carregam o id da cobrança, e o toque do WhatsApp chega só
+  pelo título - fica (a)+(b), sem mudar o formato dos cartões.
+* **A4 (H-09)** - (a) o teto do modo forçado solta só marca ILEGÍVEL e bloqueios de banco, nunca `busy` legível; (b)
+  `run_post_booking_hooks` faz o mesmo aperto de mão dos jobs da visita (marca "ocupada" renovada, depois lê
+  "junção começando": se existe, solta a própria marca e `Retry` de 2 s; o job passou a `max_tries=VISIT_JOB_MAX_TRIES`);
+  (c) `maybe_create_deposit`: se gravar a linha do Pix falhar por chave estrangeira DEPOIS de o provedor criar a
+  cobrança, relê a consulta e a ficha ATUAIS e grava de novo uma vez (num savepoint); se falhar de novo CANCELA a
+  cobrança no provedor (`pix_deposit_orphan_charge_cancelled`) - nunca cobrança sem linha local.
+* **A5 (M-08, lado secretarIA)** - ver a rota `merge` acima; a rota `merge-state` grava/lê a linha antes de usar o pool.
+* **A6 (M-09)** - a rota nunca publica `merged/absent` (ver `merge-state` acima).
+* **A7 (M-10)** - a marca "junção começando" que não pôde ser GRAVADA (Redis lê, não escreve) é falha real da
+  tentativa (`HandshakeNotWritten`: `failed_attempts`, recuo; com 3 falhas a rota responde `waiting`); a idade de
+  "ilegível" não recomeça mais a cada tentativa (só vale para Redis que não responde a nada).
+* **A8 (M-11)** - `ConversationKeyMove.copy` grava "só se não existe" (`nx`); `undo` apaga só as chaves que ESTA cópia
+  criou; se a conta já tem a sua `payer_pending` o passo da visita não é herdado (log `account_payer_pending`).
+* **A9 (M-13)** - tabela `portal_orphaned_media` (id, tenant_id com cascade, object_key, reason, created_at; única por
+  clínica+chave) na MESMA migração; recebe uma linha, na mesma transação, quando uma referência de anexo é abandonada:
+  mensagem com anexo apagada na junção (`delete_patient_trail`, `visit_deleted`), anexo original do reenvio pedido
+  (`rescope_unavailable`) e turno descartado antes da gravação (`message_not_written`). `tenant_patient_cleanup`
+  apaga os objetos (mesmo cliente de armazenamento) e só então as linhas; sem armazenamento configurado a limpeza
+  fica bloqueada como já ficava para anexos.
+* **A10 (M-14)** - o filtro do logger do arq suprime os argumentos dos jobs do Portal (junção, inbound, open, enter),
+  de `run_post_booking_hooks`, `send_patient_notification` e `send_cancellation_notice` (a linha mantém o nome do job
+  e a duração); `external_id` saiu dos eventos de log de `workers/portal/open.py`; o log do anexo descartado perdeu a
+  chave (ela vai para a tabela de A9); `_release_event` não loga mais a chave da reivindicação.
+* **A11 (L-03)** - os jobs open/enter/inbound JÁ marcam "ocupada" sob o identificador de quem eles atendem (também o
+  da conta): a adoção passa a respeitar essa marca (`account_busy`) e dá à conta o mesmo aperto de mão (marca
+  "começando" sob o identificador da conta, removida só pelo dono).
+* **A12 (L-04)** - `_after_merge`: o livro-razão de abertura em mãos de outro executor NÃO marca `done`
+  (`OpeningInProgress`): solta a reivindicação e a varredura tenta de novo (a tentativa conta em `failed_attempts`,
+  então uma chave deixada por um executor morto acaba em `AFTER_MAX_FAILURES`, sem laço).
+* **A13** - `tests/test_unit_gate_wiring.py`: o dublê do `reply` ganhou `attachment_lost=False` (campo novo do
+  `_ReplyContext` da S2); era a única regressão da suíte inteira em `8f185e9`.
+
+## Limitações registradas (S4)
+
+* **M-12 - não corrigida nesta tarefa:** a reivindicação do aviso de pagamento (`paid_notice_sent_at` gravado antes de
+  entregar) fica abandonada se o processo morre entre "reivindicar" e "enviar"; a varredura de recuperação só vê
+  `confirmed` com marcador nulo. É o desenho anterior do envio de avisos (reivindica antes de entregar), independente da
+  junção; vira tarefa própria (distinguir reivindicação com prazo de entrega confirmada).
+* **A3 (c):** o toque do Pix não valida a cobrança pelo id - o cartão não carrega o id (ver acima).
+* **A4 (c):** se o cancelamento no provedor também falhar, fica só o log `pix_deposit_orphan_charge_cancel_failed`
+  (sem dado pessoal) para o operador.
+* **M-13:** o objeto só é apagado quando a limpeza da clínica roda (o worker continua sem credenciais do armazenamento).
+
 ## O que NÃO foi feito / ficou diferente
 
 Ver o relatório `tasks/TASK-107/results/implementer-secretaria-S2.md`. Resumo: o anexo só é movido se o worker tiver
@@ -194,7 +274,9 @@ estrito do M01, agora um teste normal.
 `tests/test_visit_merge_continuation.py` (continuação real: toque no Pix, CPF, promoção real + junção quieta),
 `tests/test_visit_merge_forced.py` (S2: continuações reais do modo forçado - CPF, outro horário, ponteiro do Pix "depois", botões do Pix, hook do Pix, anexo, aviso de pagamento, "Mudar e-mail", teto de 24 h),
 `tests/test_visit_merge_review_fixes.py` (S3: um teste por achado da revisão),
-`tests/test_visit_merge_queue_postgres.py` (opt-in `PAYMENTS_TEST_PG_URL`: UPDATE de `external_id` × INSERT
+`tests/test_visit_merge_s4.py` (S4: um bloco por achado; A3/A4c/A8/A9 também em `test_visit_merge_forced.py`),
+`tests/test_visit_merge_queue_postgres.py` (opt-in `PAYMENTS_TEST_PG_URL`: a linha do Pix refusada pela chave
+estrangeira real (A4c); UPDATE de `external_id` × INSERT
 concorrente; duas execuções → uma junção). Ajustados: `test_visit_merge*.py`, `test_visit_busy_merge.py` (o protocolo
 mudou; ver o relatório), `test_before_fulfillment.py`/`test_before_postgres_concurrency.py` (dublê do enfileirador
 aceita `portal_ref`), `test_migrations_chain.py`, `test_build_identity.py` (cron novo).

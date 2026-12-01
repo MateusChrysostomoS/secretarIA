@@ -486,12 +486,30 @@ class ConversationKeyMove:
                     continue  # it expired between the two reads
                 if ttl == -1:
                     ttl = DATA_TTL_SECONDS  # no expiry should never happen here: bound it
-                await self._redis.set(new, raw, ex=max(int(ttl), 1))
-                self._old.append(old)
-                self._new.append(new)
+                # "Only if it does not exist" (S4, M-11): a key the target already has is the
+                # TARGET's - the value of its own flow, or one another turn wrote meanwhile - and
+                # is never overwritten. Only what THIS copy created is ever undone.
+                created = await self._redis.set(new, raw, ex=max(int(ttl), 1), nx=True)
+                self._old.append(old)  # the visit's own key goes at `finish` either way
+                if created:
+                    self._new.append(new)
         except Exception as exc:  # noqa: BLE001 - the reason is the type, never a value
             logger.warning("payer_keys_move_failed", error_type=type(exc).__name__)
             await self.undo()
+            raise PayerKeyMoveFailed(type(exc).__name__) from exc
+
+    async def pending_conflict(self, *, source: UUID, target: UUID) -> bool:
+        """Do BOTH conversations hold a `payer_pending` pointer ("this answer is for consultation
+        X")? Then the target already has a payer question of its own and the visit's must not take
+        its place (S4, M-11). False without Redis (the copy itself fails loudly then)."""
+        if self._redis is None:
+            return False
+        try:
+            if await self._redis.get(_pending_key(self._tenant_id, source)) is None:
+                return False
+            return await self._redis.get(_pending_key(self._tenant_id, target)) is not None
+        except Exception as exc:  # noqa: BLE001 - the reason is the type, never a value
+            logger.warning("payer_keys_move_failed", error_type=type(exc).__name__)
             raise PayerKeyMoveFailed(type(exc).__name__) from exc
 
     async def finish(self) -> None:

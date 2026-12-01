@@ -84,6 +84,7 @@ from secretaria.models.portal_visit_merge import (
 )
 from secretaria.services import visit_activity
 from secretaria.services.flow_router import reactivation_gap_minutes
+from secretaria.services.greeting_template import CONSENT_EVENT_KIND
 from secretaria.services.patient_context import as_utc
 from secretaria.services.payments.payer_data import ConversationKeyMove
 from secretaria.services.visit_merge import (
@@ -110,6 +111,13 @@ WAIT_ADJUSTMENT_RESTORING = "adjustment_restoring"
 # Patient blockers (minutes/hours): the PATIENT is in the middle of something (Rule B only).
 WAIT_FLOW = "flow"
 WAIT_HUMAN = "human"
+# S4 (A3, H-07): the visit has a live payment AND the account has one of its own - joining would
+# leave two open Pix in one conversation, and a card would act on the wrong one. Waits even when
+# forced.
+WAIT_ACCOUNT_PAYING = "account_paying"
+# S4 (A11, L-03): a job of the ACCOUNT (open / enter / inbound) holds its handle busy while the
+# adoption would delete the account's empty record under it.
+WAIT_ACCOUNT_BUSY = "account_busy"
 # `deposit_open`, `hold_payment` and `adjustment_pending` are defined with the criterion itself
 # (`visit_merge.payment_blockers`), which the step hand-over also applies to the ACCOUNT.
 # Other reasons the job waits.
@@ -120,13 +128,28 @@ WAIT_FAILING = "failing"  # `failed_attempts` reached the answer threshold
 # Waits that belong to the PATIENT (hours): the sweep looks at them once a minute; the state route
 # still pushes the job at once when the browser is open and the visit turns quiet.
 PATIENT_WAITS = frozenset(
-    {WAIT_FLOW, WAIT_HUMAN, WAIT_DEPOSIT_OPEN, WAIT_HOLD_PAYMENT, WAIT_ADJUSTMENT_PENDING}
+    {
+        WAIT_FLOW,
+        WAIT_HUMAN,
+        WAIT_DEPOSIT_OPEN,
+        WAIT_HOLD_PAYMENT,
+        WAIT_ADJUSTMENT_PENDING,
+        WAIT_ACCOUNT_PAYING,
+    }
 )
 
 WORKER_BLOCKERS = frozenset(
-    {WAIT_BUSY, WAIT_BUSY_UNKNOWN, WAIT_PAID_UNCONFIRMED, WAIT_ADJUSTMENT_RESTORING}
+    {
+        WAIT_BUSY,
+        WAIT_BUSY_UNKNOWN,
+        WAIT_ACCOUNT_BUSY,
+        WAIT_PAID_UNCONFIRMED,
+        WAIT_ADJUSTMENT_RESTORING,
+    }
 )
-BUSY_BLOCKERS = frozenset({WAIT_BUSY, WAIT_BUSY_UNKNOWN})
+BUSY_BLOCKERS = frozenset({WAIT_BUSY, WAIT_BUSY_UNKNOWN, WAIT_ACCOUNT_BUSY})
+# A readable "busy" mark (the visit's or the account's) is never released by the forced ceiling.
+HONOURED_BUSY = frozenset({WAIT_BUSY, WAIT_ACCOUNT_BUSY})
 
 # --- time constants, named in ONE place ---
 # A request this old no longer waits for the patient (the Portal gave up on the visit long ago).
@@ -150,9 +173,16 @@ AFTER_CLAIM_TTL = timedelta(seconds=120)
 TRANSIENT_RETRIES = 5
 
 ADOPTED_CONSENT_KIND = "visit_adopted"
+# `ConsentEvent.kind`s of a visit's record (S4, A1): the acceptance the patient gave in the visit's
+# own conversation, and the one the code turn mirrors from the account (workers/portal/identity.py).
+OWN_CONSENT_KIND = CONSENT_EVENT_KIND
+MIRRORED_CONSENT_KIND = "account_terms_verified"
 
 # The conversation steps that are NOT a patient flow in progress (they never block Rule B).
 _NOT_A_FLOW = frozenset({FlowState.IDLE, FlowState.MENU, FlowState.LLM}) | IDENTITY_STATES
+# The steps a "simple" visit may be in (S4, A1): at rest, or on its own identity (e-mail, code,
+# name).
+SIMPLE_FLOW_STATES = frozenset({FlowState.IDLE, FlowState.MENU}) | IDENTITY_STATES
 
 KIND_ABSENT = "absent"
 KIND_SIMPLE = "simple"
@@ -295,10 +325,78 @@ def forced_since(row: PortalVisitMerge, now: datetime) -> datetime | None:
 # --- "what is this visit and what does the account have?" ---------------------------------
 
 
-def is_simple_visit(visit: Patient) -> bool:
-    """A visit that NEVER accepted the terms: the code came before the consent, so it can have
-    no consultation, reservation or payment. It is thrown away (never adopted nor carried)."""
-    return not visit.lgpd_accepted and visit.lgpd_accepted_at is None
+async def is_simple_visit(
+    session: AsyncSession,
+    tenant_id: UUID,
+    visit: Patient,
+    conversations: list[Conversation],
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """A visit that holds nothing of the patient's - thrown away (never adopted nor carried).
+
+    TASK-107 S4 (A1, M-07). The old test was "never accepted the terms", but the normal path (the
+    code at the START, an account that already exists) MIRRORS the account's consent onto the
+    visit's record (`account_terms_verified`) and opens the menu / asks the name in the visit's
+    conversation: that visit is as empty as before and must not go through the queue as if the
+    patient had done something. A visit is simple when ALL three hold:
+
+      1. it gave NO terms acceptance of its own: `lgpd_accepted` is false, or it is true ONLY
+         because of the mirror (an `account_terms_verified` event and no `terms_accepted` one for
+         its handle; a record accepted by any other, unknown path counts as its own);
+      2. nothing of value: no consultation, Pix, live reservation, payment customer, attachment;
+      3. the conversation rests or is on its own identity (`SIMPLE_FLOW_STATES`).
+
+    A visit that accepted by itself (the code at the END) follows the adoption / Rule B rules.
+    """
+    now = now or datetime.now(UTC)
+    if any(c.flow_state not in SIMPLE_FLOW_STATES for c in conversations):
+        return False
+    if (visit.lgpd_accepted or visit.lgpd_accepted_at is not None) and not (
+        await _accepted_only_by_mirror(session, tenant_id, visit)
+    ):
+        return False
+    conversation_ids = [c.id for c in conversations]
+    for model in (Appointment, PixDeposit, PatientPaymentCustomer):
+        if await session.scalar(
+            select(func.count())
+            .select_from(model)
+            .where(model.tenant_id == tenant_id, _owned_by(model, visit, conversation_ids))
+        ):
+            return False
+    if await session.scalar(
+        select(func.count())
+        .select_from(BookingHold)
+        .where(
+            BookingHold.tenant_id == tenant_id,
+            _owned_by(BookingHold, visit, conversation_ids),
+            BookingHold.expires_at > now,
+        )
+    ):
+        return False
+    if conversation_ids and await session.scalar(
+        select(func.count())
+        .select_from(Message)
+        .where(Message.conversation_id.in_(conversation_ids), Message.attachment.is_not(None))
+    ):
+        return False
+    return True
+
+
+async def _accepted_only_by_mirror(session: AsyncSession, tenant_id: UUID, visit: Patient) -> bool:
+    """The visit's acceptance is the account's, mirrored by the code turn - nothing it clicked."""
+    if not visit.external_id:
+        return False
+    kinds = set(
+        await session.scalars(
+            select(ConsentEvent.kind).where(
+                ConsentEvent.tenant_id == tenant_id,
+                ConsentEvent.wa_id == visit.external_id,
+                ConsentEvent.kind.in_((MIRRORED_CONSENT_KIND, OWN_CONSENT_KIND)),
+            )
+        )
+    )
+    return MIRRORED_CONSENT_KIND in kinds and OWN_CONSENT_KIND not in kinds
 
 
 async def classify(
@@ -309,7 +407,7 @@ async def classify(
     visit, conversations = await lock_visit(session, tenant_id, row.visit_external_id, lock=lock)
     if visit is None:
         return Plan(KIND_ABSENT)
-    if is_simple_visit(visit):
+    if await is_simple_visit(session, tenant_id, visit, conversations):
         return Plan(KIND_SIMPLE, visit, conversations)
     account, account_conversations = await lock_visit(
         session, tenant_id, row.into_external_id, lock=lock
@@ -408,22 +506,28 @@ async def busy_blocker(redis, row: PortalVisitMerge, now: datetime) -> str | Non
     return WAIT_BUSY_UNKNOWN
 
 
-async def handshake_blocker(
-    redis, row: PortalVisitMerge, now: datetime, *, started: bool
-) -> str | None:
+async def account_busy_blocker(redis, row: PortalVisitMerge, plan: Plan) -> bool:
+    """Is a job of the ACCOUNT writing to its record while the adoption is about to DELETE that
+    (empty) record? Only the adoption of a visit into an existing empty record asks. A mark that
+    cannot be read does not hold it (the visit's own unreadable mark already waits)."""
+    if plan.kind != KIND_ADOPT or plan.account is None:
+        return False
+    return bool(await visit_activity.read_busy(redis, row.tenant_id, row.into_external_id))
+
+
+class HandshakeNotWritten(Exception):
+    """The "merge starting" mark could not be WRITTEN although Redis answers reads (S4, A7): with no
+    handshake the merge would be blind to a visit job starting right now. A REAL failure of the
+    attempt (counted, backed off), never a silent wait that restarts its own age every try."""
+
+
+async def handshake_blocker(redis, row: PortalVisitMerge, now: datetime) -> str | None:
     """The busy check of the merge job's handshake (AFTER it wrote the "starting" mark): the
-    same worker rule as `visit_merge_blockers` - a FORCED merge stops waiting for a worker
-    mark `FORCED_WORKER_CEILING_SECONDS` after it became forced. `started=False` means the
-    "starting" mark could not be written: with no handshake the merge is as blind as with an
-    unreadable busy mark, so it waits the same way (`busy_unknown`, same ceiling)."""
+    same worker rule as `visit_merge_blockers` - a FORCED merge stops waiting for a worker mark
+    that cannot be READ `FORCED_WORKER_CEILING_SECONDS` after it became forced (a readable "busy"
+    mark always holds, S4 A4a)."""
     blocker = await busy_blocker(redis, row, now)
-    if blocker is None and not started and redis is not None:
-        if row.unreadable_since is None:
-            row.unreadable_since = now
-        age = (now - as_utc(row.unreadable_since)).total_seconds()
-        if age <= visit_activity.UNREADABLE_CEILING_SECONDS:
-            blocker = WAIT_BUSY_UNKNOWN
-    if blocker is not None:
+    if blocker is not None and blocker != WAIT_BUSY:
         forced = forced_since(row, now)
         if forced is not None and (now - forced).total_seconds() >= FORCED_WORKER_CEILING_SECONDS:
             return None
@@ -431,6 +535,8 @@ async def handshake_blocker(
 
 
 def _owned_by(model, visit: Patient, conversation_ids: list[UUID]):
+    if not hasattr(model, "conversation_id"):  # e.g. the payment customer: by patient only
+        return model.patient_id == visit.id
     return _owned_by_clause(model, visit, conversation_ids)
 
 
@@ -525,6 +631,8 @@ async def visit_merge_blockers(
         busy = await busy_blocker(redis, row, now)
         if busy is not None:
             codes.append(busy)
+    if check_busy and await account_busy_blocker(redis, row, plan):
+        codes.append(WAIT_ACCOUNT_BUSY)
     conversation_ids = [c.id for c in plan.conversations]
     codes += await _worker_db_blockers(session, row.tenant_id, plan.visit, conversation_ids)
     forced = forced_since(row, now)
@@ -535,14 +643,41 @@ async def visit_merge_blockers(
     if forced is not None and codes:
         held_for = (now - forced).total_seconds()
         if held_for >= FORCED_WORKER_CEILING_SECONDS:
-            logger.warning(
-                "visit_merge_forced_worker_ceiling",
-                tenant_id=str(row.tenant_id),
-                held_seconds=round(held_for),
-                blockers=codes,
-            )
-            return []
+            released = [code for code in codes if code not in HONOURED_BUSY]
+            if released:
+                logger.warning(
+                    "visit_merge_forced_worker_ceiling",
+                    tenant_id=str(row.tenant_id),
+                    held_seconds=round(held_for),
+                    blockers=released,
+                )
+            # A readable "busy" mark is never released by the ceiling (S4, A4a).
+            codes = [code for code in codes if code in HONOURED_BUSY]
+    if forced is not None and plan.kind == KIND_CARRY:
+        # Neither the browser's switch nor the 24 h cap lifts this one (S4, A3): two live payments
+        # in one conversation would let a Pix card act on the wrong charge.
+        if await _account_paying_blocker(session, row.tenant_id, plan, now):
+            codes.append(WAIT_ACCOUNT_PAYING)
     return codes
+
+
+async def _account_paying_blocker(
+    session: AsyncSession, tenant_id: UUID, plan: Plan, now: datetime
+) -> bool:
+    """Does the visit hold a live payment while the account has one of its own? Both sides use the
+    ONE criterion of `payment_blockers` (a Pix waiting, a payment-phase reservation, a pending
+    service-change difference). An account a person of the clinic is handling keeps the older rule
+    (H03): the lines go, the step does not."""
+    account = plan.account
+    if plan.visit is None or account is None or not plan.account_conversations:
+        return False
+    if any(c.handover_state == HandoverState.HUMAN_ACTIVE for c in plan.account_conversations):
+        return False
+    visit_ids = [c.id for c in plan.conversations]
+    if not await payment_blockers(session, tenant_id, plan.visit, visit_ids, now):
+        return False
+    account_ids = [c.id for c in plan.account_conversations]
+    return bool(await payment_blockers(session, tenant_id, account, account_ids, now))
 
 
 # --- the state route ----------------------------------------------------------------------
@@ -616,11 +751,11 @@ async def answer_merge_state(
 ) -> StateAnswer:
     """The answer to brain-api's poll (every 4 s per waiting visit): cheap, no lock.
 
-    Order: upsert the row; already merged; visit has no record here (merged, `absent` - unless a
-    job of the visit may be creating it right now: then `waiting`); visit never accepted the terms
-    (`none`: the Portal switches at once, as before); blockers (`waiting`); quiet (`merging`, and
-    the caller nudges the queue) - except that after `FAILURES_BEFORE_WAITING_ANSWER` real
-    failures it answers `waiting`. Commits.
+    Order: upsert the row; already merged; a "simple" visit (`none`: the Portal switches at once, as
+    before); blockers (`waiting`); quiet (`merging`, and the caller nudges the queue) - except that
+    after `FAILURES_BEFORE_WAITING_ANSWER` real failures it answers `waiting`. A visit with no
+    record here is `merging` too (the job writes `absent`; S4 M-09), never `merged` from the route.
+    Commits.
 
     S3 (L1): a poll WRITES only what changed, and only as a conditional UPDATE of a row that is
     still `waiting` - the job may merge it between the read and the write, and its `outcome` and
@@ -633,29 +768,16 @@ async def answer_merge_state(
         return StateAnswer("merged")
     seen = _detached(row)
     plan = await classify(session, tenant_id, row, lock=False)
-    if plan.kind == KIND_ABSENT:
-        # S3 (L2): "no record yet" is `merged/absent` only when no job of the visit may be creating
-        # that record this very moment (an `open` / inbound reads the row first, then writes).
-        blocker = await busy_blocker(redis, seen, now)
-        if blocker is not None:
-            await _note_wait(session, row, seen, blocker, now)
-            await session.commit()
-            return StateAnswer("waiting")
-        await _write_if_waiting(
-            session,
-            row.id,
-            state=STATE_MERGED,
-            outcome=OUTCOME_ABSENT,
-            merged_at=now,
-            updated_at=now,
-            wait_reason=None,
-            next_attempt_at=None,
-        )
-        await session.commit()
-        return StateAnswer("merged")  # (or the job merged it first: merged either way)
     if plan.kind == KIND_SIMPLE:
         return StateAnswer("none")
-    blockers = await visit_merge_blockers(session, redis, seen, plan, now=now)
+    if plan.kind == KIND_ABSENT:
+        # S4 (M-09): the route NEVER publishes `merged/absent` - a turn of the visit may be creating
+        # the record this very moment. It pushes the job and says `merging` (or `waiting` while a
+        # turn of the visit is writing); the JOB decides and writes `absent`, inside the handshake.
+        busy = await busy_blocker(redis, seen, now)
+        blockers = [busy] if busy is not None else []
+    else:
+        blockers = await visit_merge_blockers(session, redis, seen, plan, now=now)
     if blockers:
         await _note_wait(session, row, seen, blockers[0], now)
         await session.commit()

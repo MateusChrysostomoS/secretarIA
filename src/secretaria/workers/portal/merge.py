@@ -96,8 +96,11 @@ async def merge_brain_message_visit(
     tenant_uuid = UUID(tenant_id)
     redis = ctx.get("redis")
     token = uuid4().hex  # this run's own member of the "merge starting" mark
+    account_marked: list[str] = []  # the account handles this run wrote the mark under (adoption)
     try:
-        await _run(ctx, redis, tenant_uuid, visit_external_id, into_external_id, token)
+        await _run(
+            ctx, redis, tenant_uuid, visit_external_id, into_external_id, token, account_marked
+        )
     except Retry:
         raise
     except Exception as exc:
@@ -114,6 +117,8 @@ async def merge_brain_message_visit(
     finally:
         # Only this run's own member: the loser of the row lock never takes the winner's.
         await visit_activity.clear_merge_starting(redis, tenant_uuid, visit_external_id, token)
+        for handle in account_marked:
+            await visit_activity.clear_merge_starting(redis, tenant_uuid, handle, token)
 
 
 async def _run(
@@ -123,6 +128,7 @@ async def _run(
     visit_external_id: str,
     into_external_id: str,
     token: str,
+    account_marked: list[str],
 ) -> None:
     now = datetime.now(UTC)
     async with async_session_factory() as session:
@@ -151,17 +157,38 @@ async def _run(
         started = await visit_activity.mark_merge_starting(
             redis, tenant_uuid, visit_external_id, token
         )
-        blocker = await queue.handshake_blocker(redis, row, now, started=started)
+        if plan.kind == queue.KIND_ADOPT and plan.account is not None:
+            # S4 (L-03): the adoption deletes the account's empty record, so the ACCOUNT's own jobs
+            # get the same handshake: they step back while this mark stands, and a job already
+            # writing (read below, after the mark) holds the adoption.
+            account_marked.append(row.into_external_id)
+            await visit_activity.mark_merge_starting(
+                redis, tenant_uuid, row.into_external_id, token
+            )
+        blocker = await queue.handshake_blocker(redis, row, now)
         if blocker is not None:
             await _park(session, row, [blocker], now)
             _maybe_retry(ctx, [blocker])
             return
+        if await queue.account_busy_blocker(redis, row, plan):
+            await _park(session, row, [queue.WAIT_ACCOUNT_BUSY], now)
+            _maybe_retry(ctx, [queue.WAIT_ACCOUNT_BUSY])
+            return
+        if not started and redis is not None and row.unreadable_since is None:
+            # S4 (M-10): Redis answers READS (the busy mark was readable) but refused the
+            # "starting" mark: no handshake, so no join. (A Redis that answers nothing at all is
+            # the `busy_unknown` wait above, which its own ceiling ends.) A real failure of the
+            # attempt - counted, backed off - and after `FAILURES_BEFORE_WAITING_ANSWER` of them
+            # the state route answers `waiting`.
+            raise queue.HandshakeNotWritten
         await session.commit()  # unreadable_since, wait_reason
 
     # 4. the transaction - a session of its own: nothing loaded above is trusted again (H1).
     async with async_session_factory() as tx:
         executed = await _transaction(tx, redis, tenant_uuid, row_id, now)
     await visit_activity.clear_merge_starting(redis, tenant_uuid, visit_external_id, token)
+    for handle in account_marked:
+        await visit_activity.clear_merge_starting(redis, tenant_uuid, handle, token)
     if executed is None:
         return
 
@@ -305,6 +332,10 @@ async def _record_failure(
     )
 
 
+class OpeningInProgress(Exception):
+    """The opening ledger is held by the account's entry: not sent, not failed."""
+
+
 async def _run_after(ctx: dict, tenant_uuid: UUID, row_id: UUID, into_external_id: str) -> None:
     """The post-commit step. CLAIMED first (a conditional UPDATE on the row's own `after_state`):
     a run that did not claim writes nothing and says nothing; the claimant that sent the step -
@@ -316,6 +347,16 @@ async def _run_after(ctx: dict, tenant_uuid: UUID, row_id: UUID, into_external_i
         return
     try:
         await _after_merge(ctx, tenant_uuid, str(tenant_uuid), into_external_id)
+    except OpeningInProgress:
+        # S4 (L-04): the account's own entry holds the shared opening ledger - it may be sending
+        # the menu right now, so this is NOT "delivered": let the claim go and leave the step
+        # `pending`. The sweep looks again (the attempt counts, so a ledger key left behind by a
+        # dead executor ends in `AFTER_MAX_FAILURES`, not in a loop); if the entry delivered, the
+        # next look finds the conversation freshly greeted and only THEN marks `done`.
+        async with async_session_factory() as session:
+            await queue.release_after(session, row_id, claimed, datetime.now(UTC))
+        logger.info("brain_message_merge_opening_in_progress", tenant_id=str(tenant_uuid))
+        return
     except Exception as exc:
         async with async_session_factory() as session:
             await queue.release_after(session, row_id, claimed, datetime.now(UTC))
@@ -416,8 +457,9 @@ async def _after_merge(ctx: dict, tenant_uuid: UUID, tenant_id: str, into_extern
         return
     entry_key = _enter_ledger_key(conversation.id, latest.id)
     if not await _claim_event(entry_key):
-        logger.info("brain_message_merge_opening_already_sent", tenant_id=tenant_id)
-        return
+        # Somebody else holds the ledger key: sent, or sending right now - not told apart here.
+        logger.info("brain_message_merge_opening_ledger_busy", tenant_id=tenant_id)
+        raise OpeningInProgress
     try:
         rendered = await _send_context_opening(
             reply,

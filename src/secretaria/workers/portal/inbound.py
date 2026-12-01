@@ -22,8 +22,18 @@ from secretaria.models import (
     ProcessedEvent,
     Tenant,
 )
+from secretaria.models.portal_orphaned_media import (
+    REASON_NOT_WRITTEN,
+    REASON_RESCOPE_UNAVAILABLE,
+)
 from secretaria.schemas.webhook import decode_action_id
-from secretaria.services import list_options, media_storage, visit_activity, visit_merge_queue
+from secretaria.services import (
+    list_options,
+    media_storage,
+    orphaned_media,
+    visit_activity,
+    visit_merge_queue,
+)
 from secretaria.services.channel_sender import (
     CHANNEL_BRAIN_MESSAGE,
 )
@@ -340,15 +350,32 @@ def _log_discarded_attachment(attachment: dict | None, reason: str) -> None:
 
     The API stored the bytes before enqueueing; a job that returns without the
     `messages` row leaves them in the bucket with nothing pointing at them. The worker
-    holds no storage credentials (services/media_storage.py), so it cannot delete them -
-    it says so, loudly and with the key (ids only, no name), for an operator or a sweep.
+    holds no storage credentials (services/media_storage.py), so it cannot delete them.
+    The log carries the reason ONLY (S4, M-14: the key names the patient's record); the key
+    goes to `portal_orphaned_media` (`_remember_discarded_attachment`), where the clinic
+    cleanup - which holds the storage client - finds it.
     """
     if attachment is not None:
-        logger.warning(
-            "brain_message_attachment_discarded",
-            reason=reason,
-            r2_object_key=attachment.get("r2_object_key"),
-        )
+        logger.warning("brain_message_attachment_discarded", reason=reason)
+
+
+async def _remember_discarded_attachment(
+    tenant_id: UUID, attachment: dict | None, reason: str
+) -> None:
+    """Log the discard (no key) and record the key for the cleanup, in a short transaction of its
+    own (the turn's was rolled back or is about to end). Never raises: the turn is already over."""
+    _log_discarded_attachment(attachment, reason)
+    if attachment is None:
+        return
+    try:
+        async with async_session_factory() as session:
+            async with session.begin():
+                await orphaned_media.record(
+                    session, tenant_id, [attachment.get("r2_object_key")], REASON_NOT_WRITTEN
+                )
+    except Exception as exc:  # noqa: BLE001 - nothing else can be done for this file here
+        logger.warning("brain_message_orphan_not_recorded", error=type(exc).__name__)
+
 
 _OTHER_PATIENT_KEY = re.compile(r"^[0-9a-fA-F-]{36}/[^/]+$")
 
@@ -431,7 +458,7 @@ async def _persist_brain_message_inbound(
                 if dedupe_id is not None:
                     if await _event_already_processed(session, dedupe_id):
                         logger.info("brain_message_duplicate", dedupe_id=dedupe_id)
-                        _log_discarded_attachment(attachment, "duplicate")
+                        await _remember_discarded_attachment(tenant_id, attachment, "duplicate")
                         return None
                     session.add(ProcessedEvent(event_id=dedupe_id))
 
@@ -555,6 +582,14 @@ async def _persist_brain_message_inbound(
                     copied_to = attachment.get("r2_object_key") if forget_after_commit else None
                     if file_lost:
                         body = attachment_body(text, original_filename)
+                        # S4 (M-13): no message points at the stored original any more: keep its key
+                        # (same transaction) for the clinic cleanup, which holds the storage client.
+                        await orphaned_media.record(
+                            session,
+                            tenant.id,
+                            [original_attachment.get("r2_object_key")],
+                            REASON_RESCOPE_UNAVAILABLE,
+                        )
                 reply = await _route_inbound_turn(
                     session,
                     tenant=tenant,
@@ -582,7 +617,7 @@ async def _persist_brain_message_inbound(
             # A concurrent call already claimed this dedupe id, or raced us to
             # the (tenant, channel, external_id) constraint.
             logger.info("brain_message_duplicate_race", dedupe_id=dedupe_id)
-            _log_discarded_attachment(original_attachment, "integrity_race")
+            await _remember_discarded_attachment(tenant_id, original_attachment, "integrity_race")
             return None
         if forget_after_commit is not None:
             # The row points at the account's copy now: the visit-scoped original can go.

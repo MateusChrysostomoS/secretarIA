@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.core.logging import get_logger
@@ -48,19 +48,32 @@ def _aware(value: datetime) -> datetime:
 
 
 async def current_deposit(
-    session: AsyncSession, conversation: Conversation
+    session: AsyncSession, conversation: Conversation, *, now: datetime | None = None
 ) -> PixDeposit | None:
-    """The newest `before` deposit tied to this conversation (any status), or None."""
-    return await session.scalar(
-        select(PixDeposit)
-        .where(
-            PixDeposit.tenant_id == conversation.tenant_id,
-            PixDeposit.conversation_id == conversation.id,
-            PixDeposit.deposit_timing == DEPOSIT_TIMING_BEFORE,
+    """The `before` deposit of this conversation a tap or a turn of the wait is ABOUT, or None.
+
+    TASK-107 S4 (H-07): the OPEN one (`AWAITING`, window not over) - the newest if several - is
+    preferred over any newer one that is already cancelled, expired or paid; the buttons of the
+    waiting card carry no charge id, so "the Pix of this conversation" must be the one that can
+    still be paid. Only when nothing is open does it fall back to the newest of any status (what
+    the lazy exit and the "paid" verdict read)."""
+    now = now or datetime.now(UTC)
+    base = select(PixDeposit).where(
+        PixDeposit.tenant_id == conversation.tenant_id,
+        PixDeposit.conversation_id == conversation.id,
+        PixDeposit.deposit_timing == DEPOSIT_TIMING_BEFORE,
+    )
+    open_one = await session.scalar(
+        base.where(
+            PixDeposit.status == PixDepositStatus.AWAITING,
+            or_(PixDeposit.expires_at.is_(None), PixDeposit.expires_at > now),
         )
         .order_by(PixDeposit.created_at.desc())
         .limit(1)
     )
+    if open_one is not None:
+        return open_one
+    return await session.scalar(base.order_by(PixDeposit.created_at.desc()).limit(1))
 
 
 Verdict = Literal["waiting", "paid", "over"]

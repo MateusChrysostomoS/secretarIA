@@ -24,6 +24,7 @@ from secretaria.models import (
 from secretaria.models.booking_hold import BookingHold
 from secretaria.models.conversation_pii_token_map import ConversationPiiTokenMap
 from secretaria.models.pix_deposit import PixDeposit
+from secretaria.models.portal_orphaned_media import PortalOrphanedMedia
 from secretaria.models.portal_visit_merge import PortalVisitMerge
 from secretaria.models.rebooking_decline import RebookingDecline
 from secretaria.schemas.tenant_patient_cleanup import CleanupRequest, CleanupResult
@@ -92,6 +93,9 @@ async def cleanup_patients(
         RebookingDecline: RebookingDecline.tenant_id == tenant_id,
         # TASK-107: the queue of Portal visit -> account merges names Portal handles.
         PortalVisitMerge: PortalVisitMerge.tenant_id == tenant_id,
+        # TASK-107 S4 (M-13): files whose message reference a join dropped (deleted below, with the
+        # objects, only after the storage confirmed each deletion).
+        PortalOrphanedMedia: PortalOrphanedMedia.tenant_id == tenant_id,
     }
     counts = {
         model.__tablename__: int(
@@ -131,6 +135,14 @@ async def cleanup_patients(
             blockers.append("attachment_scope_invalid")
         else:
             keys.add(key)
+    clinic_root = f"{media_storage.KEY_PREFIX}/{tenant_id}/"
+    for orphan_key in await session.scalars(
+        select(PortalOrphanedMedia.object_key).where(PortalOrphanedMedia.tenant_id == tenant_id)
+    ):
+        if not orphan_key.startswith(clinic_root) or ".." in orphan_key.split("/"):
+            blockers.append("attachment_scope_invalid")
+        else:
+            keys.add(orphan_key)
     counts["attachment_objects"] = len(keys)
     if keys and not media_storage.is_configured():
         blockers.append("attachment_storage_unconfigured")
@@ -161,6 +173,7 @@ async def cleanup_patients(
             BookingHold,
             RebookingDecline,
             PortalVisitMerge,
+            PortalOrphanedMedia,
             ConversationPiiTokenMap,
             Message,
             ConsentEvent,

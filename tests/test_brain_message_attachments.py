@@ -61,6 +61,7 @@ from secretaria.models import (  # noqa: E402
     Tenant,
 )
 from secretaria.models.conversation import HandoverState  # noqa: E402
+from secretaria.models.portal_orphaned_media import PortalOrphanedMedia  # noqa: E402
 from secretaria.services import media_storage  # noqa: E402
 from secretaria.services.channel_sender import (  # noqa: E402
     BrainMessageSender,
@@ -1129,14 +1130,17 @@ async def test_a_file_the_worker_cannot_record_is_reported_with_its_key(
     assert replay is None
     assert gone is None
     discarded = [
-        (e["reason"], e["r2_object_key"])
+        e
         for e in events
         if e["event"] == "brain_message_attachment_discarded"
     ]
-    assert discarded == [
-        ("duplicate", "brain-message/k-replay"),
-        ("tenant_unresolved", "brain-message/k-gone"),
-    ]
+    # S4 (M-14): the log says WHY and never names the key (it carries the patient record's UUID)...
+    assert [e["reason"] for e in discarded] == ["duplicate", "tenant_unresolved"]
+    assert all("r2_object_key" not in e for e in discarded)
+    # ...the key of the file of a clinic that exists goes to the cleanup's table instead (M-13)
+    async with db() as session:
+        remembered = list(await session.scalars(select(PortalOrphanedMedia.object_key)))
+    assert remembered == ["brain-message/k-replay"]
     rows = await _rows(db, conversation.id)
     assert [r.attachment["r2_object_key"] for r in rows if r.attachment] == [
         "brain-message/k-first"

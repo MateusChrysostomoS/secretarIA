@@ -128,4 +128,4 @@ async def _release_event(key: str, *, event: str = "cancellation_notice_release_
             async with session.begin():
                 await session.execute(delete(ProcessedEvent).where(ProcessedEvent.event_id == key))
     except Exception as exc:
-        logger.warning(event, key=key, error=str(exc))
+        logger.warning(event, error_type=type(exc).__name__)

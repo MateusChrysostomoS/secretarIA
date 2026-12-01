@@ -39,6 +39,7 @@ from secretaria.models.patient_payment_customer import PatientPaymentCustomer
 from secretaria.models.payment_attention_item import PaymentAttentionItem
 from secretaria.models.payment_webhook_event import PaymentWebhookEvent
 from secretaria.models.pix_deposit import PixDeposit, PixDepositStatus
+from secretaria.models.portal_orphaned_media import PortalOrphanedMedia
 from secretaria.models.portal_visit_merge import PortalVisitMerge
 from secretaria.models.processed_asaas_event import ProcessedAsaasEvent
 from secretaria.models.processed_event import ProcessedEvent
@@ -90,6 +91,7 @@ __all__ = [
     "PaymentAttentionItem",
     "PaymentWebhookEvent",
     "PixDeposit",
+    "PortalOrphanedMedia",
     "PortalVisitMerge",
     "PixDepositStatus",
     "ProcessedAsaasEvent",

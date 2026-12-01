@@ -28,6 +28,8 @@ Fail-open at every layer:
 
 from uuid import UUID, uuid4
 
+from arq import Retry
+
 from secretaria.core.database import async_session_factory
 from secretaria.core.logging import get_logger
 from secretaria.models import Appointment, Patient, Tenant
@@ -127,6 +129,15 @@ async def run_post_booking_hooks(
             busy_member,
             ttl=visit_activity.BUSY_TTL_SECONDS,
         )
+        # S4 (H-09): the same handshake as the visit's other jobs. The mark is written FIRST (above)
+        # and only then is the merge's "starting" mark read: either the merge saw this job (and
+        # waits) or this job sees the merge (and steps back, before it did anything).
+        if await visit_activity.merge_starting(ctx.get("redis"), UUID(tenant_id), portal_ref):
+            await visit_activity.clear_busy(
+                ctx.get("redis"), UUID(tenant_id), portal_ref, busy_member
+            )
+            logger.info("post_booking_merge_starting_retry", tenant_id=tenant_id)
+            raise Retry(defer=visit_activity.VISIT_JOB_RETRY_SECONDS)
     try:
         await _run_post_booking_hooks(ctx, tenant_id, appointment_id, source)
     finally:

@@ -113,7 +113,9 @@ async def _the_row(db) -> PortalVisitMerge:
 async def test_merge_creates_a_waiting_row_and_repeating_it_is_idempotent(db, qapi) -> None:
     tenant = await _tenant(db)
     for _ in range(2):
-        response = await qapi.client.post(MERGE_URL, json=_body(tenant), headers=KEY)
+        response = await qapi.client.post(
+            MERGE_URL, json=_body(tenant, browser_completed=False), headers=KEY
+        )
         assert response.status_code == 202 and response.json() == {"status": "queued"}
     row = await _the_row(db)
     assert await _count(db, PortalVisitMerge) == 1
@@ -126,7 +128,7 @@ async def test_merge_creates_a_waiting_row_and_repeating_it_is_idempotent(db, qa
 
 async def test_browser_completed_is_stamped_once(db, qapi) -> None:
     tenant = await _tenant(db)
-    await qapi.client.post(MERGE_URL, json=_body(tenant), headers=KEY)
+    await qapi.client.post(MERGE_URL, json=_body(tenant, browser_completed=False), headers=KEY)
     assert (await _the_row(db)).browser_completed_at is None
     await qapi.client.post(MERGE_URL, json=_body(tenant, browser_completed=True), headers=KEY)
     first = (await _the_row(db)).browser_completed_at
@@ -139,17 +141,67 @@ async def test_merge_never_demotes_a_merged_row_and_a_waiting_one_follows_the_ne
     db, qapi
 ) -> None:
     tenant = await _tenant(db)
-    await qapi.client.post(MERGE_URL, json=_body(tenant), headers=KEY)
-    other = {**_body(tenant), "into_external_id": "account-cccc"}
+    await qapi.client.post(MERGE_URL, json=_body(tenant, browser_completed=False), headers=KEY)
+    other = {**_body(tenant, browser_completed=False), "into_external_id": "account-cccc"}
     await qapi.client.post(MERGE_URL, json=other, headers=KEY)
     assert (await _the_row(db)).into_external_id == "account-cccc"
     async with db() as session:
         row = await session.scalar(select(PortalVisitMerge))
         row.state, row.outcome = "merged", "adopted"
         await session.commit()
-    await qapi.client.post(MERGE_URL, json=_body(tenant), headers=KEY)
+    await qapi.client.post(MERGE_URL, json=_body(tenant, browser_completed=False), headers=KEY)
     row = await _the_row(db)
     assert (row.state, row.outcome, row.into_external_id) == ("merged", "adopted", "account-cccc")
+
+
+# --- S4 (H-08): the three bodies of the merge request ---------------------------------------------
+
+
+async def test_a_legacy_body_without_browser_completed_reads_as_the_browser_already_switched(
+    db, qapi
+) -> None:
+    """The old brain-api asks only AFTER `/pending/complete`, and never sends the key."""
+    tenant = await _tenant(db)
+    response = await qapi.client.post(MERGE_URL, json=_body(tenant), headers=KEY)
+    assert response.status_code == 202
+    assert (await _the_row(db)).browser_completed_at is not None
+
+
+async def test_an_explicit_false_is_the_early_request_of_the_code_check(db, qapi) -> None:
+    tenant = await _tenant(db)
+    response = await qapi.client.post(
+        MERGE_URL, json=_body(tenant, browser_completed=False), headers=KEY
+    )
+    assert response.status_code == 202
+    assert (await _the_row(db)).browser_completed_at is None
+
+
+async def test_an_explicit_true_is_stamped_and_a_later_early_request_does_not_clear_it(
+    db, qapi
+) -> None:
+    tenant = await _tenant(db)
+    await qapi.client.post(MERGE_URL, json=_body(tenant, browser_completed=True), headers=KEY)
+    stamped = (await _the_row(db)).browser_completed_at
+    assert stamped is not None
+    await qapi.client.post(MERGE_URL, json=_body(tenant, browser_completed=False), headers=KEY)
+    assert (await _the_row(db)).browser_completed_at == stamped
+
+
+async def test_a_legacy_request_for_a_visit_with_a_payment_in_flight_joins_in_forced_mode(
+    db, qapi, _worker
+) -> None:
+    """The point of H-08: the old brain-api's only request comes after the complete; the visit
+    waiting behind the patient blockers would stay for 24 h. Legacy = forced = joined."""
+    ctx = await _scenario(db, qapi)
+    await _deposit_open_on(ctx)
+    await qapi.client.post(MERGE_URL, json=_body(ctx.tenant, browser_completed=False), headers=KEY)
+    await tasks.merge_brain_message_visit(_ctx(qapi.pool), str(ctx.tenant.id), VISIT, ACCOUNT)
+    assert (await _the_row(db)).state == "waiting"  # the early request waits for the patient
+    await qapi.client.post(MERGE_URL, json=_body(ctx.tenant), headers=KEY)  # legacy, post-complete
+    await tasks.merge_brain_message_visit(_ctx(qapi.pool), str(ctx.tenant.id), VISIT, ACCOUNT)
+    row = await _the_row(db)
+    assert row.browser_completed_at is not None
+    assert (row.state, row.outcome) == ("merged", "carried")
 
 
 @pytest.mark.parametrize("url", [MERGE_URL, STATE_URL])
@@ -181,11 +233,16 @@ async def test_state_is_none_for_a_visit_that_never_accepted_the_terms_even_when
     assert qapi.pool.jobs == []
 
 
-async def test_state_is_merged_for_a_visit_without_a_record_and_the_row_says_absent(
-    db, qapi
+async def test_state_for_a_visit_without_a_record_is_merging_and_the_job_writes_absent(
+    db, qapi, _worker
 ) -> None:
+    """S4 (M-09): the ROUTE never publishes `merged/absent`; it nudges the job, which decides."""
     tenant = await _tenant(db)
-    assert await _state(qapi, tenant) == "merged"
+    assert await _state(qapi, tenant) == "merging"
+    row = await _the_row(db)
+    assert (row.state, row.outcome) == ("waiting", None)
+    assert [job[0] for job in qapi.pool.jobs] == ["merge_brain_message_visit"]
+    await tasks.merge_brain_message_visit(_ctx(qapi.pool), str(tenant.id), VISIT, ACCOUNT)
     row = await _the_row(db)
     assert (row.state, row.outcome) == ("merged", "absent") and row.merged_at is not None
     assert await _state(qapi, tenant) == "merged"  # stays so
@@ -1413,12 +1470,14 @@ def test_the_migration_only_adds_the_table() -> None:
         command.upgrade(config, "b7e2d4f6a8c1:d3a7e1c5b9f2", sql=True)
     sql = out.getvalue().upper()
     assert "CREATE TABLE PORTAL_VISIT_MERGES" in sql
+    assert "CREATE TABLE PORTAL_ORPHANED_MEDIA" in sql  # S4 (A9): the same revision
     assert "UQ_PORTAL_VISIT_MERGES_VISIT" in sql and "IX_PORTAL_VISIT_MERGES_SWEEP" in sql
     assert "ALTER TABLE" not in sql and "DROP " not in sql  # additive: no existing table touched
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         command.downgrade(config, "d3a7e1c5b9f2:b7e2d4f6a8c1", sql=True)
     assert "DROP TABLE PORTAL_VISIT_MERGES" in out.getvalue().upper()
+    assert "DROP TABLE PORTAL_ORPHANED_MEDIA" in out.getvalue().upper()
 
 
 def test_the_row_holds_no_personal_data() -> None:

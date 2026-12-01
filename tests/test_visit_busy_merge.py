@@ -182,9 +182,13 @@ async def test_merge_waits_while_the_visit_is_busy(db, _worker, monkeypatch) -> 
     assert not await va.merge_starting(redis, tenant.id, VISIT)
 
 
-async def test_a_forced_merge_stops_waiting_for_a_stuck_worker_at_the_ceiling(db, _worker) -> None:
-    """The browser already switched: patient blockers are ignored; a worker mark still holds
-    the merge - but only for `FORCED_WORKER_CEILING_SECONDS` from that instant."""
+async def test_a_forced_merge_keeps_honouring_a_readable_busy_mark_past_the_ceiling(
+    db, _worker
+) -> None:
+    """S4 (H-09, A4a): the browser already switched: patient blockers are ignored, but a busy
+    mark that can be READ always holds - its members lapse by their own deadline - so the ceiling
+    (`FORCED_WORKER_CEILING_SECONDS`) no longer pushes the join through a worker still writing.
+    Only a mark that cannot be read is released by it (tests below)."""
     redis = _Redis()
     tenant = await _tenant(db)
     await _portal_patient(db, tenant, VISIT)
@@ -201,6 +205,11 @@ async def test_a_forced_merge_stops_waiting_for_a_stuck_worker_at_the_ceiling(db
         row = await session.scalar(select(PortalVisitMerge))
         row.browser_completed_at = long_ago
         await session.commit()
+    with pytest.raises(Retry):  # past the ceiling, the mark is still readable: still holds
+        await tasks.merge_brain_message_visit(_merge_ctx(redis), str(tenant.id), VISIT, ACCOUNT)
+    assert await _count(db, Patient) == 2
+
+    await va.clear_busy(redis, tenant.id, VISIT, "stuck")  # the work ended (or its mark lapsed)
     await tasks.merge_brain_message_visit(_merge_ctx(redis), str(tenant.id), VISIT, ACCOUNT)
     assert await _count(db, Patient) == 1
 

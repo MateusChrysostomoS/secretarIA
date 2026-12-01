@@ -71,6 +71,8 @@ from secretaria.models.deposit_adjustment import (
     STATUS_OLD_SLOT_LOST,
     DepositAdjustment,
 )
+from secretaria.models.portal_orphaned_media import REASON_VISIT_DELETED
+from secretaria.services import orphaned_media
 from secretaria.services.booking_hold import BLOCKING_PHASE
 from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.flow_router import reactivation_gap_minutes
@@ -150,6 +152,9 @@ PENDING_ADJUSTMENTS = (
 STEP_KEPT_HUMAN = "human_active"
 STEP_KEPT_ACCOUNT_PAYING = "account_in_payment_flow"
 STEP_KEPT_ACCOUNT_IN_USE = "account_in_use"
+# S4 (M-11): the account's conversation already holds its OWN "this answer is for consultation X"
+# pointer: the visit's must not take its place, so its step is not handed over either.
+STEP_KEPT_ACCOUNT_PAYER_PENDING = "account_payer_pending"
 
 
 def owned_by(model, visit: Patient, conversation_ids: list[UUID]):
@@ -302,6 +307,27 @@ async def delete_patient_trail(
     """
     message_count = 0
     if conversation_ids:
+        # S4 (M-13): a file the deleted messages pointed at stays in the bucket; remember its key
+        # (same transaction) so the clinic cleanup, which finds files only through message rows,
+        # can still delete it.
+        files = list(
+            await session.scalars(
+                select(Message.attachment).where(
+                    Message.conversation_id.in_(conversation_ids), Message.attachment.is_not(None)
+                )
+            )
+        )
+        if files:
+            tenant_id = await session.scalar(
+                select(Patient.tenant_id).where(Patient.id == patient_id)
+            )
+            if tenant_id is not None:
+                await orphaned_media.record(
+                    session,
+                    tenant_id,
+                    [f.get("r2_object_key") for f in files if isinstance(f, dict)],
+                    REASON_VISIT_DELETED,
+                )
         message_count = (
             await session.scalar(
                 select(func.count())
@@ -506,12 +532,16 @@ async def _carry_into_account(
     # use" (H03: opening the account's chat after the switch is what made it look so), unless a
     # person is handling it or the account is itself in the middle of paying.
     if conversations and conversations[-1].flow_state not in IDENTITY_STATES:
+        payer_conflict = payer_moves is not None and await payer_moves.pending_conflict(
+            source=conversations[-1].id, target=account_conversation.id
+        )
         inherited = _inherit_step(
             tenant_id,
             conversations[-1],
             account_conversation,
             account_busy=account_busy,
             account_paying=account_paying,
+            payer_conflict=payer_conflict,
         )
         if inherited and payer_moves is not None:
             # H02: "this answer is for consultation X" and the value already given live in Redis
@@ -668,6 +698,7 @@ def _inherit_step(
     *,
     account_busy: bool,
     account_paying: bool,
+    payer_conflict: bool = False,
 ) -> bool:
     """Hand the visit's step to the account's conversation when that is right. True = handed.
 
@@ -681,11 +712,15 @@ def _inherit_step(
             reason = STEP_KEPT_HUMAN
         elif account_paying:
             reason = STEP_KEPT_ACCOUNT_PAYING
+        elif payer_conflict:
+            reason = STEP_KEPT_ACCOUNT_PAYER_PENDING
         else:
             _carry_flow_step(source, target)
             return True
     elif account_busy:
         reason = STEP_KEPT_ACCOUNT_IN_USE
+    elif payer_conflict:
+        reason = STEP_KEPT_ACCOUNT_PAYER_PENDING
     else:
         _carry_flow_step(source, target)
         return True

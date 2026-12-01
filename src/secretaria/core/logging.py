@@ -181,6 +181,40 @@ def redact_free_text(text: str) -> str:
     return _ASAAS_KEY.sub(_REDACTED, _EMAIL.sub(_REDACTED, _KEYED_VALUE.sub(_sub, text)))
 
 
+# Jobs whose POSITIONAL ARGUMENTS name a patient (a Portal handle, a phone number): the job line
+# keeps its name and duration, never its arguments (TASK-107 S4, M-14 - the pattern-based
+# redaction below cannot know that an opaque handle is an identifier).
+PATIENT_ARG_JOBS = frozenset(
+    {
+        "merge_brain_message_visit",
+        "process_brain_message_inbound",
+        "process_brain_message_open",
+        "process_brain_message_enter",
+        "run_post_booking_hooks",
+        "send_patient_notification",
+        "send_cancellation_notice",
+    }
+)
+_JOB_START_FORMAT = "→ %s(%s)"
+_SUPPRESSED_ARGS = "…"
+
+
+def _suppress_patient_job_args(record: logging.LogRecord) -> None:
+    """arq's job-start line is `'%6.2fs → %s(%s)%s' % (seconds, "<id>:<function>", args, extra)`:
+    for a job of `PATIENT_ARG_JOBS` the `args` part is replaced by an ellipsis."""
+    args = record.args
+    if (
+        not isinstance(args, tuple)
+        or len(args) != 4
+        or not isinstance(record.msg, str)
+        or _JOB_START_FORMAT not in record.msg
+    ):
+        return
+    reference = args[1]
+    if isinstance(reference, str) and reference.rpartition(":")[2] in PATIENT_ARG_JOBS:
+        record.args = (args[0], reference, _SUPPRESSED_ARGS, args[3])
+
+
 class ArqJobArgsRedactionFilter(logging.Filter):
     """Redact job arguments that arq's own logger prints in clear text.
 
@@ -195,6 +229,7 @@ class ArqJobArgsRedactionFilter(logging.Filter):
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
+        _suppress_patient_job_args(record)
         try:
             message = record.getMessage()
         except Exception:  # noqa: BLE001 — a broken record must not kill logging

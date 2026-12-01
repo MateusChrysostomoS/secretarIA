@@ -283,7 +283,6 @@ async def _greet_visitor(
         logger.info(
             "brain_message_open_already_claimed",
             tenant_id=tenant_id,
-            external_id=external_id,
         )
         return
 
@@ -307,7 +306,6 @@ async def _greet_visitor(
             logger.info(
                 "brain_message_open_superseded",
                 tenant_id=tenant_id,
-                external_id=external_id,
             )
             return
         # TASK-093 (review H1): an opening is proactive - the visitor wrote nothing. An
@@ -330,7 +328,6 @@ async def _greet_visitor(
         logger.info(
             "brain_message_open_greeted",
             tenant_id=tenant_id,
-            external_id=external_id,
         )
         return
     # Nothing reached the patient: an unknown tenant, an unentitled clinic, a
@@ -339,7 +336,6 @@ async def _greet_visitor(
     logger.warning(
         "brain_message_open_nothing_sent",
         tenant_id=tenant_id,
-        external_id=external_id,
     )
 
 

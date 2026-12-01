@@ -285,9 +285,11 @@ class TypingAck(BaseModel):
 class BrainMessageVisitMerge(BaseModel):
     """brain-api asks to join a Portal visit into an existing account (TASK-107 queue row).
 
-    `browser_completed`: true when the request comes from `/pending/complete` - the Portal
-    already switched screens, so waiting for the patient to finish what they were doing is
-    pointless (the merge runs "forced"). Absent/false for the request made at the code check.
+    `browser_completed` has THREE meanings (TASK-107 S4, H-08):
+      * ABSENT - the legacy body of the old brain-api, which asks only AFTER `/pending/complete`
+        revoked the visit: the browser already switched, so it reads as `true`;
+      * `false` - an EARLY request (made at the code check): the Portal has not switched yet;
+      * `true` - the request of `/pending/complete` of the new brain-api (as before).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -295,7 +297,12 @@ class BrainMessageVisitMerge(BaseModel):
     tenant_id: UUID
     visit_external_id: str = Field(min_length=1, max_length=64)
     into_external_id: str = Field(min_length=1, max_length=64)
-    browser_completed: bool = False
+    browser_completed: bool | None = None
+
+    @property
+    def browser_switched(self) -> bool:
+        """The browser already switched to the account (explicit `true`, or the legacy body)."""
+        return self.browser_completed is not False
 
 
 class BrainMessageVisitMergeState(BaseModel):

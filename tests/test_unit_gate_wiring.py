@@ -47,7 +47,9 @@ def wired(monkeypatch: pytest.MonkeyPatch):
 
 
 def _reply() -> SimpleNamespace:
-    return SimpleNamespace(tenant_id=uuid4(), conversation_id=uuid4(), patient_ref="ext-1")
+    return SimpleNamespace(
+        tenant_id=uuid4(), conversation_id=uuid4(), patient_ref="ext-1", attachment_lost=False
+    )
 
 
 @pytest.mark.parametrize("blocked", [True, False])

@@ -169,7 +169,9 @@ class WorkerSettings:
         # post_booking plugin hooks (EHR push, Pix ask, analytics event, ...) —
         # enqueued off both booking commit points, never run inline. See
         # plugins/post_booking.py.
-        run_post_booking_hooks,
+        # S4 (H-09): it too steps back while a merge of its visit is starting (arq Retry), so it
+        # gets the same number of tries as the other jobs of a visit.
+        func(run_post_booking_hooks, max_tries=VISIT_JOB_MAX_TRIES),
         # Resend of the professional's "nova consulta marcada" email after a
         # transient failure. A separate job because run_post_booking_hooks
         # cannot retry a single hook: registry.run_post_booking contains hook

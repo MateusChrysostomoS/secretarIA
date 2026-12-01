@@ -303,3 +303,111 @@ async def test_a_second_job_whose_precheck_preceded_the_first_commit_changes_not
     assert (row.state, row.outcome, row.after_state) == ("merged", "adopted", None)
     assert saved.flow_state == FlowState.AWAITING_DEPOSIT
     assert said == 1  # the one message the fixture wrote: no menu, no greeting
+
+
+# --- S4 (A4c, H-09): the Pix row refused by the REAL foreign key ---------------------------------
+
+
+async def _booked_visit_world(maker):
+    """A clinic on `after` timing, a visit with a consultation, and an account patient."""
+    from secretaria.models import AppointmentStatus
+    from tests.before_support import SLOT_END, SLOT_START, make_world
+
+    async with maker() as session:
+        world = await make_world(session, channel="brain_message", timing="after")
+        account = Patient(
+            tenant_id=world.tenant_id, channel="brain_message", external_id=ACCOUNT, name="Maria"
+        )
+        session.add(account)
+        await session.flush()
+        session.add(Conversation(tenant_id=world.tenant_id, patient_id=account.id))
+        appointment = Appointment(
+            id=uuid4(),
+            tenant_id=world.tenant_id,
+            patient_id=world.patient.id,
+            conversation_id=world.conversation.id,
+            google_event_id="evt-1",
+            appointment_type="Consulta",
+            status=AppointmentStatus.SCHEDULED,
+            start_at=SLOT_START,
+            end_at=SLOT_END,
+        )
+        session.add(appointment)
+        await session.commit()
+    return world, account, appointment
+
+
+async def _join_in_sql(maker, world, account, appointment, *, delete_account: bool) -> None:
+    """What the join did while the provider was answering: the consultation went to the account
+    and the visit's record is gone (and, for the second test, the account's too)."""
+    from sqlalchemy import delete, update
+
+    async with maker() as session:
+        await session.execute(
+            update(Appointment)
+            .where(Appointment.id == appointment.id)
+            .values(patient_id=None if delete_account else account.id, conversation_id=None)
+        )
+        await session.execute(
+            delete(Conversation).where(Conversation.patient_id == world.patient.id)
+        )
+        await session.execute(delete(Patient).where(Patient.id == world.patient.id))
+        if delete_account:
+            await session.execute(delete(Conversation).where(Conversation.patient_id == account.id))
+            await session.execute(delete(Patient).where(Patient.id == account.id))
+        await session.commit()
+
+
+@needs_pg
+@pytest.mark.parametrize("second_attempt_fails", [False, True])
+async def test_a_pix_row_refused_by_the_foreign_key_is_stored_again_or_the_charge_is_cancelled(
+    maker, monkeypatch, second_attempt_fails
+) -> None:
+    from secretaria.models import PixDeposit
+    from secretaria.services.payments import deposit_lifecycle, registry
+    from tests.before_support import new_charge
+    from tests.payments_support import FakeProvider
+
+    world, account, appointment = await _booked_visit_world(maker)
+    provider = FakeProvider(name="asaas")
+    provider.created_charge = new_charge()
+    original = provider.create_pix_charge
+
+    async def create_then_join(account_, request):
+        charge = await original(account_, request)
+        await _join_in_sql(maker, world, account, appointment, delete_account=second_attempt_fails)
+        return charge
+
+    sent: list = []
+
+    async def no_send(*args, **kwargs):
+        sent.append(args[3].id)
+
+    monkeypatch.setattr(provider, "create_pix_charge", create_then_join)
+    monkeypatch.setitem(registry._PROVIDERS, "asaas", provider)
+    monkeypatch.setattr(deposit_lifecycle, "_send_deposit_request", no_send)
+
+    async with maker() as session:
+        from secretaria.models import Appointment as Appt, Tenant as Clinic
+
+        tenant = await session.get(Clinic, world.tenant_id)
+        stale_patient = await session.get(Patient, world.patient.id)
+        consultation = await session.get(Appt, appointment.id)
+        result = await deposit_lifecycle.maybe_create_deposit(
+            session,
+            tenant=tenant,
+            patient=stale_patient,
+            appointment=consultation,
+            waba_token=None,
+        )
+        await session.commit()
+
+    async with maker() as session:
+        deposits = list(await session.scalars(select(PixDeposit)))
+    if second_attempt_fails:
+        assert result is None and deposits == []  # no row here...
+        assert provider.called("cancel_charge") == 1  # ...so nothing stays charged there
+    else:
+        assert result is not None and [d.patient_id for d in deposits] == [account.id]
+        assert provider.called("cancel_charge") == 0
+        assert sent == [account.id]  # the Pix request went to the account's record
