@@ -237,6 +237,7 @@ async def _admit_portal_message(redis, tenant_id: UUID, external_id: str) -> boo
 # what an unsigned client can inject, not on what the flow accepts.
 BRAIN_MESSAGE_TAP_WINDOW = 10
 
+
 def offered_reply_ids(cards: list[dict | None]) -> set[str]:
     """Every option id the given `Message.interactive` blobs put on screen.
 
@@ -257,6 +258,7 @@ def offered_reply_ids(cards: list[dict | None]) -> set[str]:
             if isinstance(day, str):
                 ids.add(calendar_day_row_id(day))
     return ids
+
 
 async def _validated_brain_message_reply_id(
     session: AsyncSession, *, tenant: Tenant, patient: Patient, reply_id: str
@@ -313,6 +315,7 @@ async def _validated_brain_message_reply_id(
         offered_count=len(offered),
     )
     return None
+
 
 async def _offered_by_a_paged_card(
     session: AsyncSession, tenant: Tenant, cards: list, reply_id: str
@@ -558,10 +561,15 @@ async def _persist_brain_message_inbound(
                 # A tap id from this channel is the patient's own browser's
                 # word for it, not Meta's: only honoured when it names an
                 # option a recent card of THIS conversation offered.
+                tap_rejected = False
                 if interactive_reply_id is not None:
                     interactive_reply_id = await _validated_brain_message_reply_id(
                         session, tenant=tenant, patient=patient, reply_id=interactive_reply_id
                     )
+                    # TASK-107 S6 (H-14): a tap the validation refused (an old card, out of the
+                    # window of the last cards) is NOT a typed message: its button's text must never
+                    # be read as a command.
+                    tap_rejected = interactive_reply_id is None
                 # TASK-032 R3: a reminder button tapped in the Portal is an ACTION,
                 # as on WhatsApp - decoded only AFTER the line above proved the id
                 # was on one of THIS conversation's recent cards, and only for the
@@ -629,6 +637,7 @@ async def _persist_brain_message_inbound(
                     action_button=action_button,
                     attachment=attachment,
                     attachment_lost=file_lost,
+                    tap_rejected=tap_rejected,
                 )
         except IntegrityError as exc:
             if copied_to is not None:
@@ -648,6 +657,7 @@ async def _persist_brain_message_inbound(
             # record with it, but only after the storage CONFIRMED the deletion (L-06).
             await _forget_copied_original(tenant_id, forget_after_commit)
         return reply
+
 
 async def process_brain_message_inbound(
     ctx: dict,

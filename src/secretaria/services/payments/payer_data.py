@@ -343,6 +343,10 @@ def _key(kind: Kind, tenant_id: UUID, conversation_id: UUID) -> str:
     return f"payer_data:{kind}:{tenant_id}:{conversation_id}"
 
 
+def pending_key(tenant_id: UUID, conversation_id: UUID) -> str:
+    return _pending_key(tenant_id, conversation_id)
+
+
 def _pending_key(tenant_id: UUID, conversation_id: UUID) -> str:
     return f"payer_pending:{tenant_id}:{conversation_id}"
 

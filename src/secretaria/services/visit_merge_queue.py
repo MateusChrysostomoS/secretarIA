@@ -86,7 +86,11 @@ from secretaria.services import visit_activity
 from secretaria.services.flow_router import reactivation_gap_minutes
 from secretaria.services.greeting_template import CONSENT_EVENT_KIND
 from secretaria.services.patient_context import as_utc
-from secretaria.services.payments.payer_data import ConversationKeyMove
+from secretaria.services.payments.payer_data import (
+    DATA_TTL_SECONDS,
+    ConversationKeyMove,
+    pending_key,
+)
 from secretaria.services.visit_merge import (
     IDENTITY_STATES,
     WAIT_ADJUSTMENT_PENDING,
@@ -656,13 +660,43 @@ async def visit_merge_blockers(
     if forced is not None and plan.kind == KIND_CARRY:
         # Neither the browser's switch nor the 24 h cap lifts this one (S4, A3): two live payments
         # in one conversation would let a Pix card act on the wrong charge.
-        if await _account_paying_blocker(session, row.tenant_id, plan, now):
+        if await _account_paying_blocker(session, redis, row.tenant_id, plan, now):
             codes.append(WAIT_ACCOUNT_PAYING)
     return codes
 
 
+async def _payer_question_alive(
+    session: AsyncSession,
+    redis,
+    tenant_id: UUID,
+    conversations: list[Conversation],
+    now: datetime,
+) -> bool:
+    """Is a payer-data question (the CPF / e-mail the provider asked for) waiting in one of these
+    conversations? The `AWAITING_PAYER_DATA` step with the conversation active inside the question's
+    own life (`DATA_TTL_SECONDS`, 15 min), or its `payer_pending` pointer still in Redis (S6, H-15).
+    A pointer that cannot be read counts as absent (the step decides then)."""
+    life = timedelta(seconds=DATA_TTL_SECONDS)
+    for conversation in conversations:
+        if conversation.flow_state == FlowState.AWAITING_PAYER_DATA:
+            latest = await session.scalar(
+                select(func.max(Message.created_at)).where(
+                    Message.conversation_id == conversation.id
+                )
+            )
+            if latest is None or now - as_utc(latest) < life:
+                return True
+        if redis is not None:
+            try:
+                if await redis.get(pending_key(tenant_id, conversation.id)) is not None:
+                    return True
+            except Exception as exc:  # noqa: BLE001 - the step above is what is left
+                logger.warning("payer_pointer_read_failed", error_type=type(exc).__name__)
+    return False
+
+
 async def _account_paying_blocker(
-    session: AsyncSession, tenant_id: UUID, plan: Plan, now: datetime
+    session: AsyncSession, redis, tenant_id: UUID, plan: Plan, now: datetime
 ) -> bool:
     """Does the visit hold a live payment while the account has one of its own? Both sides use the
     ONE criterion of `payment_blockers` (a Pix waiting, a payment-phase reservation, a pending
@@ -673,10 +707,16 @@ async def _account_paying_blocker(
     if plan.visit is None or account is None or not plan.account_conversations:
         return False
     visit_ids = [c.id for c in plan.conversations]
-    if not await payment_blockers(session, tenant_id, plan.visit, visit_ids, now):
-        return False
     account_ids = [c.id for c in plan.account_conversations]
-    return bool(await payment_blockers(session, tenant_id, account, account_ids, now))
+    if await payment_blockers(
+        session, tenant_id, plan.visit, visit_ids, now
+    ) and await payment_blockers(session, tenant_id, account, account_ids, now):
+        return True
+    # S6 (H-15): TWO payer questions at once - even with no Pix issued and no reservation yet -
+    # would put the visit's question in front of the pointer of ANOTHER consultation: wait for one.
+    return await _payer_question_alive(
+        session, redis, tenant_id, plan.conversations, now
+    ) and await _payer_question_alive(session, redis, tenant_id, plan.account_conversations, now)
 
 
 # --- the state route ----------------------------------------------------------------------

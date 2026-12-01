@@ -167,7 +167,9 @@ async def _run(
             account_started = await visit_activity.mark_merge_starting(
                 redis, tenant_uuid, row.into_external_id, token
             )
-            coordinated_account = plan.account.id
+            # S6 (M-20): only a CONFIRMED write of the account's mark counts as coordination - never
+            # the visit's unreadable-mark ceiling.
+            coordinated_account = plan.account.id if account_started else None
         blocker = await queue.handshake_blocker(redis, row, now)
         if blocker is not None:
             await _park(session, row, [blocker], now)
@@ -184,6 +186,12 @@ async def _run(
             # attempt - counted, backed off - and after `FAILURES_BEFORE_WAITING_ANSWER` of them
             # the state route answers `waiting`.
             raise queue.HandshakeNotWritten
+        if plan.kind == queue.KIND_ADOPT and plan.account is not None and not account_started:
+            # The account's record is about to be DELETED and its jobs could not be told (Redis
+            # answers nothing, even past the ceiling the visit's own wait has): never delete it
+            # blind. The attempt is dropped and made again later, when the mark can be written.
+            await _park(session, row, [queue.WAIT_BUSY_UNKNOWN], now)
+            return
         await session.commit()  # unreadable_since, wait_reason
 
     # 4. the transaction - a session of its own: nothing loaded above is trusted again (H1).
@@ -293,7 +301,7 @@ async def _transaction(
             # The busy mark was just read in the handshake; the database half is decided here,
             # under the locks, from what was read after them.
             blockers = await queue.visit_merge_blockers(
-                session, None, row, plan, now=now, check_busy=False
+                session, redis, row, plan, now=now, check_busy=False
             )
             if blockers:
                 await _park(session, row, blockers, now)

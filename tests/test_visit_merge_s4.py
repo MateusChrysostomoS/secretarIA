@@ -691,4 +691,33 @@ async def test_a6_an_account_mark_that_cannot_be_written_is_a_real_failure_not_a
         assert await session.get(Patient, account.id) is not None
 
 
+async def test_m20_an_unreadable_redis_past_the_ceiling_never_deletes_the_empty_account_record(
+    db, _worker
+) -> None:
+    """S6: the visit's unreadable-mark ceiling lets a CARRY go, but it never authorises deleting the
+    account's empty record when nothing could tell the account's jobs: nothing is deleted; when
+    Redis
+    is back the attempt coordinates it and concludes."""
+    from tests.test_visit_busy_merge import _BrokenRedis
+
+    tenant = await _tenant(db)
+    visit, _ = await _portal_patient(db, tenant, VISIT, messages=3)
+    account, _ = await _portal_patient(db, tenant, ACCOUNT, messages=1, lgpd=False)
+    long_ago = datetime.now(UTC) - timedelta(seconds=va.UNREADABLE_CEILING_SECONDS + 60)
+    await _row(db, tenant, unreadable_since=long_ago)
+
+    await tasks.merge_brain_message_visit(_ctx(_BrokenRedis()), str(tenant.id), VISIT, ACCOUNT)
+    row = await _the_row(db)
+    assert row.state == "waiting" and row.failed_attempts == 0
+    async with db() as session:
+        assert await session.get(Patient, account.id) is not None  # NOT deleted blind
+        assert (await session.get(Patient, visit.id)).external_id == VISIT
+
+    await tasks.merge_brain_message_visit(_ctx(_JoinRedis()), str(tenant.id), VISIT, ACCOUNT)
+    row = await _the_row(db)
+    assert (row.state, row.outcome) == ("merged", "adopted")
+    async with db() as session:
+        assert await session.get(Patient, account.id) is None
+
+
 _unused = (MERGE_URL, KEY, _body, _scenario, PixDeposit, PortalVisitMerge, uuid4, UTC, datetime)

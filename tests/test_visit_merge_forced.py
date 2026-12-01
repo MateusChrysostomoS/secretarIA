@@ -1493,38 +1493,93 @@ async def test_h11_a_pointer_written_between_the_conflict_check_and_the_copy_fai
         conversation = await session.get(Conversation, world.conversation.id)
     assert conversation.flow_state == FlowState.AWAITING_PAYER_DATA
 
-    # next attempt: the conflict is seen by the normal path - joined, the account keeps its own
+    # S6 (H-15): the next attempt does NOT carry the visit's question in front of the account's
+    # pointer - two payer questions at once make the join wait (forced mode included)
     monkeypatch.setattr(pdata.ConversationKeyMove, "pending_conflict", real)
     async with db() as session:
         await session.execute(update(PortalVisitMerge).values(next_attempt_at=None))
         await session.commit()
-    with recorded_logs() as logs:
-        await tasks.merge_brain_message_visit(
-            _ctx(redis), str(world.tenant_id), world.patient.external_id, ACCOUNT
-        )
-    assert await _row_state(db) == "merged"
+    await tasks.merge_brain_message_visit(
+        _ctx(redis), str(world.tenant_id), world.patient.external_id, ACCOUNT
+    )
+    async with db() as session:
+        waiting = await session.scalar(select(PortalVisitMerge))
+    assert (waiting.state, waiting.wait_reason) == ("waiting", "account_paying")
     assert await redis.get(own) == "the-accounts-own-consultation"
-    skipped = [log for log in logs if log["event"] == "brain_message_merge_step_not_inherited"]
-    assert [log["reason"] for log in skipped] == ["account_payer_pending"]
+
+    # the account's question is answered / expires: the visit's is carried and the CPF, answered as
+    # the ACCOUNT, issues the Pix of the VISIT's consultation
+    await redis.delete(own)
+    async with db() as session:
+        await session.execute(update(PortalVisitMerge).values(next_attempt_at=None))
+        await session.commit()
+    await tasks.merge_brain_message_visit(
+        _ctx(redis), str(world.tenant_id), world.patient.external_id, ACCOUNT
+    )
+    assert await _row_state(db) == "merged"
+    _, conversation = await _the_account(db, world.tenant_id)
+    assert await redis.get(_keys(world.tenant_id, conversation.id)["pending"]) == str(
+        appointment.id
+    )
+    reply = await tasks._persist_brain_message_inbound(
+        tenant_id=world.tenant_id, external_id=ACCOUNT, text=TYPED_DOCUMENT
+    )
+    assert reply.payer_data_action == "captured_after"
+    await tasks._handle_payer_data(
+        reply, tenant=await _tenant(db, world), waba_token="wt", redis=redis
+    )
+    async with db() as session:
+        (deposit,) = list(await session.scalars(select(PixDeposit)))
+    assert deposit.appointment_id == appointment.id  # the consultation the visit asked about
 
 
-async def test_m11_the_accounts_own_payer_question_keeps_its_pointer_and_its_step(db, env) -> None:
+async def test_m11_the_accounts_own_payer_question_keeps_its_pointer_and_the_join_waits(
+    db, env
+) -> None:
+    """S6 (H-15) supersedes the S5 outcome ("joined, step not inherited"): with a payer question on
+    BOTH sides the join waits - the visit's question is never carried in front of the account's
+    pointer - until one side resolves."""
     redis = _JoinRedis()
     world, appointment = await _pix_hook_asks_for_the_cpf(db, env, redis)
     account, account_conversation = await _account(db, world.tenant_id)
     own = _keys(world.tenant_id, account_conversation.id)["pending"]
     await redis.set(own, "the-accounts-own-consultation", ex=500)
 
-    with recorded_logs() as logs:
-        row = await _join(db, world, redis)
+    row = await _join(db, world, redis)  # forced: the browser already switched
 
-    assert (row.state, row.outcome) == ("merged", "carried")
+    assert (row.state, row.wait_reason) == ("waiting", "account_paying")
+    assert await redis.get(own) == "the-accounts-own-consultation"
+    async with db() as session:
+        assert await session.get(Patient, world.patient.id) is not None  # nothing was joined
+        assert (await session.get(Conversation, world.conversation.id)).flow_state == (
+            FlowState.AWAITING_PAYER_DATA
+        )
+    # the state route says so too (never "carregando")
+    async with db() as session:
+        from secretaria.services import visit_merge_queue as queue
+
+        answer = await queue.answer_merge_state(
+            session, redis, world.tenant_id, world.patient.external_id, ACCOUNT
+        )
+    assert answer.state == "waiting"
+
+    # the account's question expires: now the visit's question is carried, with its pointer
+    await redis.delete(own)
+    await tasks.merge_brain_message_visit(
+        _ctx(redis), str(world.tenant_id), world.patient.external_id, ACCOUNT
+    )
+    assert await _row_state(db) == "merged"
     _, conversation = await _the_account(db, world.tenant_id)
-    assert await redis.get(own) == "the-accounts-own-consultation"  # the account's value survives
-    assert conversation.flow_state != FlowState.AWAITING_PAYER_DATA  # the step was not handed over
-    skipped = [log for log in logs if log["event"] == "brain_message_merge_step_not_inherited"]
-    assert [log["reason"] for log in skipped] == ["account_payer_pending"]
-    assert str(appointment.id) not in repr(logs)
+    assert conversation.flow_state == FlowState.AWAITING_PAYER_DATA
+    assert await redis.get(own) == str(appointment.id)
+
+
+async def test_h15_a_payer_question_on_only_one_side_does_not_hold_the_join(db, env) -> None:
+    redis = _JoinRedis()
+    world, appointment = await _pix_hook_asks_for_the_cpf(db, env, redis)
+    await _account(db, world.tenant_id)
+    row = await _join(db, world, redis)
+    assert (row.state, row.outcome) == ("merged", "carried")
 
 
 # --- S4 (A9, M-13): a file the join drops is still found by the clinic cleanup -----------------
@@ -1743,47 +1798,140 @@ async def test_h10_a_queued_tap_on_the_accounts_closed_card_never_touches_the_vi
     )  # the queued tap
 
     assert reply is not None and reply.deposit_wait_action == "stale_card"
-    assert reply.deposit_wait_id is None  # no charge was chosen
     async with db() as session:
         visit_deposit = await session.scalar(select(PixDeposit).where(PixDeposit.id != closed.id))
+    # nothing is executed; the NEW card (S6) is for the visit's open charge, not the closed one
+    assert reply.deposit_wait_id == visit_deposit.id != closed.id
     assert visit_deposit.status == PixDepositStatus.AWAITING  # untouched
 
 
-async def test_h10_an_old_card_without_a_charge_acts_on_the_only_open_one_or_asks_for_the_new_card(
+async def _run_the_turn(db, world, redis, reply):
+    """The worker's side of a Pix-wait turn: the answers and the buttons the patient gets."""
+    from secretaria.workers.shared import deposit_turn
+
+    texts: list[str] = []
+    cards: list[list[tuple[str, str]]] = []
+
+    async def say(reply_, *, tenant, waba_token, body, event):
+        texts.append(body)
+
+    async def card(reply_, *, tenant, waba_token, body, buttons, event):
+        cards.append(list(buttons))
+
+    originals = (deposit_turn._send_plain_reply, deposit_turn._send_buttons_reply)
+    deposit_turn._send_plain_reply, deposit_turn._send_buttons_reply = say, card
+    try:
+        tenant = await _tenant(db, world)
+        await deposit_turn._handle_deposit_wait(
+            reply, tenant=tenant, waba_token=None, redis=redis, patient_wa=None
+        )
+    finally:
+        deposit_turn._send_plain_reply, deposit_turn._send_buttons_reply = originals
+    return texts, cards
+
+
+async def _the_visits_charge(db) -> PixDeposit:
+    async with db() as session:
+        return await session.scalar(select(PixDeposit).order_by(PixDeposit.created_at))
+
+
+async def test_h14_a_valid_tap_on_a_legacy_generic_card_executes_nothing_and_gets_a_new_card(
     db, env
 ) -> None:
-    from secretaria.models.pix_deposit import PixDepositStatus
-
-    redis = FakeRedis()
-    world = await _visit_waiting_for_the_pix(db, env, redis)
-    async with db() as session:
-        (deposit,) = list(await session.scalars(select(PixDeposit)))
-    generic = await _card(db, world.conversation.id, deposit.id, generic=True)
-
-    # one open charge: as before the change
-    reply = await _tap_as(db, world, world.patient.external_id, generic[0][0])
-    assert reply.deposit_wait_action == "paid" and reply.deposit_wait_id == deposit.id
-
-    # two open charges in the conversation: the old card cannot say which
-    other = await _account_pix(
-        db, world.tenant_id, world.patient, world.conversation, status=PixDepositStatus.AWAITING
-    )
-    reply = await _tap_as(db, world, world.patient.external_id, generic[0][0])
-    assert reply.deposit_wait_action == "ambiguous_card" and reply.deposit_wait_id is None
-    # ...while the card that names its charge is always understood
-    named = await _card(db, world.conversation.id, other.id)
-    reply = await _tap_as(db, world, world.patient.external_id, named[0][0])
-    assert reply.deposit_wait_action == "paid" and reply.deposit_wait_id == other.id
-
-
-async def test_h10_the_stale_and_ambiguous_taps_answer_and_change_nothing(db, env) -> None:
+    """The card is the account's old one (generic ids, no charge on it) and the only open charge is
+    the visit's, carried: the tap must not cancel or swap it. S6: notice + a NEW card."""
     from secretaria.models.pix_deposit import PixDepositStatus
     from secretaria.services.payments import deposit_lifecycle as dl
 
     redis = FakeRedis()
     world = await _visit_waiting_for_the_pix(db, env, redis)
+    visit_charge = await _the_visits_charge(db)
+    account, account_conversation = await _account(db, world.tenant_id, in_use=True)
+    gone = await _account_pix(
+        db,
+        world.tenant_id,
+        account,
+        account_conversation,
+        status=PixDepositStatus.CANCELLED_REFUNDED,
+    )
+    legacy = await _card(db, account_conversation.id, gone.id, generic=True, seconds_ago=3600)
+    row = await _join(db, world)
+    assert (row.state, row.outcome) == ("merged", "carried")
+
+    for index, label in ((1, "Trocar horário"), (2, "Cancelar reserva")):
+        reply = await _tap_as(db, world, ACCOUNT, legacy[index][0], label)
+        assert reply.deposit_wait_action == "stale_card"
+        texts, cards = await _run_the_turn(db, world, redis, reply)
+        assert texts == [dl.BEFORE_STALE_CARD_TEXT]
+        assert cards == [dl.wait_buttons(visit_charge.id)]  # a new card, naming THE open charge
     async with db() as session:
-        (deposit,) = list(await session.scalars(select(PixDeposit)))
+        assert (await session.get(PixDeposit, visit_charge.id)).status == PixDepositStatus.AWAITING
+        conversation = await session.get(
+            Conversation, (await _the_account(db, world.tenant_id))[1].id
+        )
+    assert conversation.flow_state == FlowState.AWAITING_DEPOSIT  # not parked, not released
+
+
+async def test_h14_a_tap_the_validation_refuses_is_not_read_as_typed_text(db, env) -> None:
+    """A new card whose id left the window of the last cards: the id is dropped, but the button's
+    TITLE must not become the command "Cancelar reserva"."""
+    from secretaria.models.pix_deposit import PixDepositStatus
+    from secretaria.services.payments import deposit_lifecycle as dl
+
+    redis = FakeRedis()
+    world = await _visit_waiting_for_the_pix(db, env, redis)
+    deposit = await _the_visits_charge(db)
+    named = await _card(db, world.conversation.id, deposit.id, seconds_ago=900)
+    async with db() as session:  # ten newer cards push it out of the validation window
+        for index in range(10):
+            session.add(
+                Message(
+                    conversation_id=world.conversation.id,
+                    direction=MessageDirection.OUTBOUND,
+                    sender=MessageSender.BOT,
+                    body=f"card {index}",
+                    interactive={
+                        "kind": "buttons",
+                        "body": "x",
+                        "options": [{"id": f"o{index}", "title": "t"}],
+                    },
+                    created_at=datetime.now(UTC) + timedelta(seconds=60 + index),
+                )
+            )
+        await session.commit()
+
+    reply = await _tap_as(db, world, world.patient.external_id, named[2][0], "Cancelar reserva")
+    assert reply.deposit_wait_action == "stale_card" and reply.deposit_wait_id == deposit.id
+    texts, cards = await _run_the_turn(db, world, redis, reply)
+    assert texts == [dl.BEFORE_STALE_CARD_TEXT] and cards == [dl.wait_buttons(deposit.id)]
+    async with db() as session:
+        assert (await session.get(PixDeposit, deposit.id)).status == PixDepositStatus.AWAITING
+        conversation = await session.get(Conversation, world.conversation.id)
+    assert conversation.flow_state == FlowState.AWAITING_DEPOSIT
+
+
+async def test_h14_text_the_patient_really_types_keeps_working_and_named_taps_too(db, env) -> None:
+    redis = FakeRedis()
+    world = await _visit_waiting_for_the_pix(db, env, redis)
+    deposit = await _the_visits_charge(db)
+    # typed, no id at all: the behaviour of today (the label routes)
+    reply = await _tap_as(db, world, world.patient.external_id, None, "Cancelar reserva")
+    assert reply.deposit_wait_action == "cancel" and reply.deposit_wait_id == deposit.id
+    # a valid tap on a card that names its charge: as in S5
+    named = await _card(db, world.conversation.id, deposit.id)
+    reply = await _tap_as(db, world, world.patient.external_id, named[0][0], "Já paguei")
+    assert reply.deposit_wait_action == "paid" and reply.deposit_wait_id == deposit.id
+
+
+async def test_h14_a_dead_named_card_with_another_charge_open_gets_the_notice_and_a_new_card(
+    db, env
+) -> None:
+    from secretaria.models.pix_deposit import PixDepositStatus
+    from secretaria.services.payments import deposit_lifecycle as dl
+
+    redis = FakeRedis()
+    world = await _visit_waiting_for_the_pix(db, env, redis)
+    deposit = await _the_visits_charge(db)
     async with db() as session:
         gone = PixDeposit(
             tenant_id=world.tenant_id,
@@ -1800,80 +1948,22 @@ async def test_h10_the_stale_and_ambiguous_taps_answer_and_change_nothing(db, en
         await session.commit()
     buttons = await _card(db, world.conversation.id, gone.id)
     reply = await _tap_as(db, world, world.patient.external_id, buttons[1][0], "Trocar horário")
-    assert reply.deposit_wait_action == "stale_card"
-    sent: list[str] = []
-
-    async def say(reply_, *, tenant, waba_token, body, event):
-        sent.append(body)
-
-    from secretaria.workers.shared import deposit_turn
-
-    original = deposit_turn._send_plain_reply
-    deposit_turn._send_plain_reply = say
-    try:
-        tenant = await _tenant(db, world)
-        await deposit_turn._handle_deposit_wait(
-            reply, tenant=tenant, waba_token=None, redis=redis, patient_wa=None
-        )
-    finally:
-        deposit_turn._send_plain_reply = original
-    assert sent == [dl.BEFORE_STALE_CARD_TEXT]
+    assert reply.deposit_wait_action == "stale_card" and reply.deposit_wait_id == deposit.id
+    texts, cards = await _run_the_turn(db, world, redis, reply)
+    assert texts == [dl.BEFORE_STALE_CARD_TEXT] and cards == [dl.wait_buttons(deposit.id)]
     async with db() as session:
         assert (await session.get(PixDeposit, deposit.id)).status == PixDepositStatus.AWAITING
         conversation = await session.get(Conversation, world.conversation.id)
     assert conversation.flow_state == FlowState.AWAITING_DEPOSIT
 
 
-# --- S5 (A3, H-13): the Pix "depois" code reaches the patient only after its row is committed ----
+# --- S5/S6 (H-13, M-19): the row refused and the charge that must not outlive it ----------------
+# (S5 also held the code back until the row was COMMITTED; S6 gave that order up - an in-memory send
+# has no recovery if the worker stops between the commit and the send - see the checkpoint:
+# "Limitações", the order for both callers is its own task together with H-16.)
 
 
-def _fail_the_next_commit(cleanup: list):
-    """Make the NEXT commit of any session fail (what a lost connection / a deferred constraint
-    would do at the end of the hook), once."""
-    from sqlalchemy import event
-    from sqlalchemy.orm import Session
-
-    armed = {"on": True}
-
-    def _boom(session):
-        if armed["on"] and not session.in_nested_transaction():  # not the savepoint's release
-            armed["on"] = False
-            raise RuntimeError("commit failed")
-
-    event.listen(Session, "before_commit", _boom)
-    cleanup.append(lambda: event.remove(Session, "before_commit", _boom))
-    return armed
-
-
-async def _any_pix_text(db) -> list[str]:
-    async with db() as session:
-        bodies = list(await session.scalars(select(Message.body)))
-    return [body for body in bodies if body and "PIXCOPIAECOLA" in body]
-
-
-async def test_h13_a_commit_that_fails_cancels_the_charge_and_shows_no_code(
-    db, env, monkeypatch
-) -> None:
-    env.provider.needs = ()
-    world, appointment = await _booked_visit_on_after(db)
-    cleanup: list = []
-    try:
-        _fail_the_next_commit(cleanup)
-        with recorded_logs():
-            await _pix_hook(db, world, appointment, FakeRedis())
-    finally:
-        for undo in cleanup:
-            undo()
-    assert await _any_pix_text(db) == []  # the patient was never shown a code
-    # (that no row survives is proven on real Postgres, test_visit_merge_queue_postgres.py: the
-    # SQLite driver does not undo a SAVEPOINT's writes when the outer transaction rolls back)
-    assert (
-        env.provider.calls.count(("cancel_charge", env.provider.created_charge.provider_charge_id))
-        == 1
-    )
-
-
-async def test_h13_a_commit_and_a_cancellation_that_both_fail_leave_a_durable_item(
+async def test_h13_when_the_row_cannot_be_stored_and_the_cancel_fails_too_a_durable_item_stays(
     db, env, monkeypatch
 ) -> None:
     from secretaria.models import PaymentAttentionItem
@@ -1883,54 +1973,32 @@ async def test_h13_a_commit_and_a_cancellation_that_both_fail_leave_a_durable_it
     env.provider.needs = ()
     env.provider.cancel_error = ConnectionError("provider down")
     world, appointment = await _booked_visit_on_after(db)
+    account, _ = await _account(db, world.tenant_id)
     cleanup: list = []
     try:
-        _fail_the_next_commit(cleanup)
+        redis = await _join_during_the_provider_call(
+            db, env, world, monkeypatch, gone={account.id}, cleanup=cleanup
+        )
         with recorded_logs() as logs:
-            await _pix_hook(db, world, appointment, FakeRedis())
+            await _pix_hook(db, world, appointment, redis)
     finally:
         for undo in cleanup:
             undo()
-    assert await _any_pix_text(db) == []
     async with db() as session:
+        assert list(await session.scalars(select(PixDeposit))) == []
         (item,) = list(await session.scalars(select(PaymentAttentionItem)))
     assert item.reason == "unseen_charge_to_void" and item.deposit_id is None
     assert item.provider_charge_id == env.provider.created_charge.provider_charge_id
-    assert item.amount_cents == 6000 and item.patient_id is None  # ids and amounts only
+    assert item.amount_cents == 6000  # ids and amounts only
     assert any(log["event"] == "pix_deposit_orphan_charge_cancel_failed" for log in logs)
     assert world.patient.external_id not in repr(logs)
+    assert await _any_pix_text(db) == []  # the row was refused BEFORE any message went out
 
 
-async def test_h13_on_the_happy_path_the_message_is_sent_after_the_commit(
-    db, env, monkeypatch
-) -> None:
-    from sqlalchemy import event
-    from sqlalchemy.orm import Session
-
-    from secretaria.services.payments import deposit_lifecycle
-
-    env.provider.needs = ()
-    world, appointment = await _booked_visit_on_after(db)
-    commits: list[int] = []
-    sent_after: list[int] = []
-    real = deposit_lifecycle._send_deposit_request
-
-    def _counted(session):
-        commits.append(1)
-
-    async def watching(session, *args, **kwargs):
-        sent_after.append(len(commits))  # commits made BEFORE the code was sent
-        return await real(session, *args, **kwargs)
-
-    event.listen(Session, "after_commit", _counted)
-    monkeypatch.setattr(deposit_lifecycle, "_send_deposit_request", watching)
-    try:
-        await _pix_hook(db, world, appointment, FakeRedis())
-    finally:
-        event.remove(Session, "after_commit", _counted)
-    assert sent_after and sent_after[0] >= 1  # the row was committed when the code went out
-    assert len(await _any_pix_text(db)) == 1
-    assert env.provider.called("cancel_charge") == 0
+async def _any_pix_text(db) -> list[str]:
+    async with db() as session:
+        bodies = list(await session.scalars(select(Message.body)))
+    return [body for body in bodies if body and "PIXCOPIAECOLA" in body]
 
 
 # --- S5 (A5, M-16): the "sinal recebido" notice of an `after` Pix paid during the join --------

@@ -119,10 +119,10 @@ async def _handle_deposit_wait(
         await say(deposit_lifecycle.BEFORE_PAYMENT_FOUND_TEXT, "deposit_wait_paid_pending_sent")
         return
     if action == "stale_card":
+        # Nothing is executed (TASK-107 S6, H-14): the patient is told the button no longer counts
+        # and, when a charge is open, gets a NEW card of it (its buttons name that charge).
         await say(deposit_lifecycle.BEFORE_STALE_CARD_TEXT, "deposit_wait_stale_card_sent")
-        return
-    if action == "ambiguous_card":
-        await say(deposit_lifecycle.BEFORE_AMBIGUOUS_CARD_TEXT, "deposit_wait_ambiguous_card_sent")
+        await _resend_wait_card(reply, tenant, waba_token)
         return
 
     async with async_session_factory() as session:
@@ -189,6 +189,33 @@ async def _handle_deposit_wait(
             deposit.id if reply.channel == CHANNEL_BRAIN_MESSAGE else None
         ),
         event="deposit_wait_card_repeated",
+    )
+
+
+async def _resend_wait_card(reply: _ReplyContext, tenant: Tenant, waba_token: str | None) -> None:
+    """A fresh waiting card for the charge the turn named (`reply.deposit_wait_id`), if it is
+    still open and this clinic's; nothing otherwise."""
+    if reply.deposit_wait_id is None:
+        return
+    async with async_session_factory() as session:
+        deposit = await session.get(PixDeposit, reply.deposit_wait_id)
+    if (
+        deposit is None
+        or deposit.tenant_id != tenant.id
+        or deposit_wait.wait_verdict(deposit) != "waiting"
+        or deposit.expires_at is None
+    ):
+        return
+    until = deposit.expires_at.astimezone(_tenant_tzinfo(tenant)).strftime("%H:%M")
+    await _send_buttons_reply(
+        reply,
+        tenant=tenant,
+        waba_token=waba_token,
+        body=deposit_lifecycle.before_wait_card_text(until),
+        buttons=deposit_lifecycle.wait_buttons(
+            deposit.id if reply.channel == CHANNEL_BRAIN_MESSAGE else None
+        ),
+        event="deposit_wait_card_resent",
     )
 
 

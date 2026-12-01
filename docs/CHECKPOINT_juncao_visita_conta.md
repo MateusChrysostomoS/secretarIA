@@ -5,7 +5,7 @@
 LOCAL, branch `task/TASK-107-juncao-visita` (worktree `C:/TECH/BRAIN-worktrees/TASK-107/secretarIA`), base `8753eb5`
 (= `integracao/103-104`). Sem push, sem deploy. **Com migração aditiva `d3a7e1c5b9f2`** (sobre `b7e2d4f6a8c1`).
 Etapa **S1** (núcleo), etapa **S2** (modo forçado completo + proteções H01/H02/H03/H04/M01/M03/L01) e etapa **S3**
-(correções da revisão independente da S1: H1, M1-M5, L1-L4, L6) e etapa **S5** (2ª rodada: H-10, H-11, H-13, M-16, M-17, M-18, L-06; seção "Correções da 2ª rodada (S5)") e etapa **S4** (correções da 1ª rodada da revisão
+(correções da revisão independente da S1: H1, M1-M5, L1-L4, L6) e etapa **S6** (3ª rodada: H-14, H-15, M-19, M-20; seção "Correções da 3ª rodada (S6)") e etapa **S5** (2ª rodada: H-10, H-11, H-13, M-16, M-17, M-18, L-06; seção "Correções da 2ª rodada (S5)") e etapa **S4** (correções da 1ª rodada da revisão
 final do Codex: H-07/H-08/H-09, M-07…M-11, M-13, M-14, L-03, L-04; ver "Correções da revisão final (S4)" abaixo).
 **A migração `d3a7e1c5b9f2` é uma só** (nunca foi aplicada em ambiente real): as colunas `after_state`/
 `after_claimed_at` da S3 e a tabela `portal_orphaned_media` da S4 entraram nela.
@@ -251,6 +251,32 @@ pagamento/pergunta em andamento. Os bloqueios de paciente são ignorados; a leva
 * **A13** - `tests/test_unit_gate_wiring.py`: o dublê do `reply` ganhou `attachment_lost=False` (campo novo do
   `_ReplyContext` da S2); era a única regressão da suíte inteira em `8f185e9`.
 
+## Correções da 3ª rodada da revisão do Codex (S6)
+
+* **A1 (H-14) - toque de cartão antigo não cancela nem troca o Pix (só Portal).** `inbound._persist_brain_message_inbound`
+  guarda `tap_rejected` quando a entrada trazia `interactive_reply_id` e a validação o recusou (cartão fora da janela dos
+  últimos 10 / desconhecido) e o passa a `_route_inbound_turn`. No ramo `AWAITING_DEPOSIT` com uma cobrança aberta: toque
+  recusado, ou toque VÁLIDO de cartão legado (id genérico `deposit_paid|change|cancel`, sem cobrança) = ação `stale_card`:
+  NADA é executado (o título do botão não vira comando), o paciente recebe `BEFORE_STALE_CARD_TEXT` e um cartão NOVO (ids
+  com a cobrança) da cobrança aberta (`deposit_turn._resend_wait_card`). Texto realmente digitado (sem
+  `interactive_reply_id`) segue como antes; WhatsApp não muda. O aviso `ambiguous_card` da S5 foi absorvido por este.
+  Custo aceito: quem tem um Pix aberto no deploy toca uma vez a mais, no cartão novo.
+* **A2 (H-15) - duas perguntas do pagador ao mesmo tempo.** `account_paying` (`_account_paying_blocker`) também vale
+  quando AMBOS os lados têm uma pergunta do pagador viva (`AWAITING_PAYER_DATA` com a conversa ativa dentro dos 15 min
+  da pergunta, ou ponteiro `payer_pending` no Redis), sem Pix nem reserva; vale forçado e no teto de 24 h. Nunca se leva
+  a pergunta da visita para uma conversa com o ponteiro da conta. Quando a da conta resolve/vence, junta e o CPF
+  respondido como a conta emite o Pix da consulta da visita.
+* **A3 (M-19) - REVERSÃO parcial da S5 (ordem do envio do código do Pix "depois").** Voltou à ordem de produção
+  (`f830cfd`): `maybe_create_deposit` grava e envia dentro da mesma sessão, o hook faz um único commit no fim.
+  `PendingDepositSend` e o parâmetro `outbox` saíram (o envio guardado em memória não tem recuperação se o worker para
+  entre o commit e o envio). FICAM: releitura da ficha/consulta atuais + segunda gravação (S4), cancelamento da cobrança
+  no provedor quando a gravação falha (inclusive por qualquer exceção) e o item durável `unseen_charge_to_void` quando
+  o cancelamento falha. Registrado em "Limitações" abaixo.
+* **A4 (M-20) - a ficha da conta só é apagada com coordenação confirmada.** `coordinated_account` só é preenchido quando
+  a gravação da marca "começando" do lado da conta foi CONFIRMADA; adoção com ficha vazia da conta e marca não gravada
+  (Redis ilegível, mesmo além do teto da visita) → a tentativa é abandonada (`busy_unknown`, sem falha) e refeita depois.
+  A adoção sem ficha de destino a apagar e a levada (Regra B) não mudam.
+
 ## Correções da 2ª rodada da revisão do Codex (S5)
 
 * **A1 (H-10) - o toque age sobre a cobrança DAQUELE cartão.** No Portal os botões do cartão de espera do Pix levam a
@@ -267,9 +293,9 @@ pagamento/pergunta em andamento. Os bloqueios de paciente são ignorados; a leva
   (`payer_pending`) não grava, a tentativa inteira falha (`PayerKeyMoveFailed`: rollback, nada movido, recuo; a próxima
   vê o conflito pelo caminho normal e não herda o passo). `undo`/`finish` apagam por comparação atômica (script Lua
   `_DELETE_IF_EQUAL`: só apaga se o valor ainda é o que a tentativa escreveu / leu na origem).
-* **A3 (H-13) - o código do Pix "depois" só aparece com a cobrança gravada.** `plugins/pix_deposit.py::_post_booking`
-  passa um `outbox` a `maybe_create_deposit`: a mensagem NÃO sai ali; `PendingDepositSend` fica na caixa de saída e o
-  hook a envia DEPOIS do commit. Commit que falha → rollback, a cobrança é cancelada no provedor e o paciente não vê
+* **A3 (H-13) - [ordem REVERTIDA na S6, ver abaixo; ficam o cancelamento e o item durável]** `plugins/pix_deposit.py::_post_booking`
+  passava um `outbox` a `maybe_create_deposit`: a mensagem NÃO saía ali; `PendingDepositSend` ficava na caixa de saída e o
+  hook a enviava DEPOIS do commit. Commit que falha → rollback, a cobrança é cancelada no provedor e o paciente não vê
   código; cancelamento que também falha → item durável `unseen_charge_to_void` (clínica cancela no painel; sem linha de
   depósito, sem paciente, só provedor/id da cobrança/valor). Qualquer outra falha ao gravar a linha também cancela.
   Os outros chamadores de `maybe_create_deposit` (sem `outbox`) e o Pix "antes" não mudaram.
@@ -299,6 +325,13 @@ pagamento/pergunta em andamento. Os bloqueios de paciente são ignorados; a leva
   genéricos) seguem como antes, com o aviso de ambiguidade quando há mais de uma aberta.
 * **A4 (c):** se o cancelamento no provedor também falhar, fica só o log `pix_deposit_orphan_charge_cancel_failed`
   (sem dado pessoal) para o operador.
+* **Ordem "gravar e só então publicar o código do Pix" (H-16 + M-19) - tarefa própria:** nos dois chamadores - o hook de
+  pós-agendamento (`plugins/pix_deposit.py::_post_booking`) e a resposta do CPF
+  (`services/payments/payer_data_after.py::resume_after_booking`) - `maybe_create_deposit` envia o código ANTES do commit
+  (ordem de produção, `f830cfd`): um commit que falha pode deixar o código no transcript sem a linha de conciliação.
+  Corrigir exige persistir a obrigação de publicar o código junto ao depósito e retomá-la de forma idempotente após falha
+  ou reinício do worker (a S5 tentou com um envio em memória e foi revertida por M-19). `recover_paid_notices` só
+  recupera depósitos PAGOS.
 * **M-13:** o objeto só é apagado quando a limpeza da clínica roda (o worker continua sem credenciais do armazenamento).
 
 ## O que NÃO foi feito / ficou diferente

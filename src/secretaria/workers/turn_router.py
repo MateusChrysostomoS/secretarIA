@@ -121,6 +121,7 @@ async def _route_inbound_turn(
     interactive_reply_id: str | None = None,
     attachment: dict | None = None,
     attachment_lost: bool = False,
+    tap_rejected: bool = False,
 ) -> _ReplyContext | None:
     """Decide what the bot should answer, for an ALREADY-RESOLVED turn.
 
@@ -778,23 +779,27 @@ async def _route_inbound_turn(
                     patient_ref=patient_ref,
                     inbound_body=body or "",
                     deposit_wait_action="stale_card",
+                    deposit_wait_id=current.id,
                 )
             elif tapped_verdict == "paid":
                 current, verdict = tapped, "paid"
         elif (
             channel == CHANNEL_BRAIN_MESSAGE
-            and tap_kind != "other"
             and verdict == "waiting"
-            and len(await deposit_wait.open_deposits(session, conversation)) > 1
+            and (tap_rejected or (tap_kind != "other" and interactive_reply_id is not None))
         ):
-            # An old card (no charge on it) while several are open: which one is not known.
+            # TASK-107 S6 (H-14), Portal only: a tap that does not name its charge - a card sent
+            # before the buttons carried one (a valid generic id) or a tap the validation refused
+            # (the card is out of the window) - executes NOTHING: its title is never read as a
+            # command. The patient is told and gets a new card of the open charge.
             return _ReplyContext(
                 channel=channel,
                 conversation_id=conversation.id,
                 tenant_id=tenant.id,
                 patient_ref=patient_ref,
                 inbound_body=body or "",
-                deposit_wait_action="ambiguous_card",
+                deposit_wait_action="stale_card",
+                deposit_wait_id=current.id,
             )
         if verdict == "waiting":
             return _ReplyContext(

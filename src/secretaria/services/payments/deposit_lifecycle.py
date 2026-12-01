@@ -470,46 +470,6 @@ async def _open_unseen_charge_item(
     )
 
 
-@dataclass
-class PendingDepositSend:
-    """A Pix `after` request whose charge exists at the provider and in the session (TASK-107 S5,
-    H-13) but whose message must NOT reach the patient before the row is COMMITTED. The caller
-    commits, then `send()`s; a commit that fails `cancel()`s the charge instead."""
-
-    tenant_id: UUID
-    appointment_id: UUID
-    deposit_id: UUID
-    provider_name: str
-    charge_id: str
-    amount_cents: int
-    _provider: object
-    _account: object
-    _deliver: object  # async callable(session) -> None
-
-    async def send(self, session: AsyncSession) -> None:
-        try:
-            await self._deliver(session)
-        except Exception as exc:  # noqa: BLE001 - the row stands, the reconciliation finds it
-            logger.warning(
-                "pix_deposit_send_failed",
-                error=str(exc),
-                tenant_id=str(self.tenant_id),
-                deposit_id=str(self.deposit_id),
-            )
-
-    async def cancel(self) -> None:
-        """The row did not survive: cancel the charge, or leave the clinic a durable item."""
-        await _cancel_orphan_charge(
-            self._provider,
-            self._account,
-            self.charge_id,
-            tenant_id=self.tenant_id,
-            appointment_id=self.appointment_id,
-            provider_name=self.provider_name,
-            amount_cents=self.amount_cents,
-        )
-
-
 async def maybe_create_deposit(
     session: AsyncSession,
     *,
@@ -522,7 +482,6 @@ async def maybe_create_deposit(
     conversation_id: UUID | None = None,
     existing_consultation: bool = False,
     opening: str | None = None,
-    outbox: list[PendingDepositSend] | None = None,
 ) -> PixDeposit | None:
     """Best-effort: create a Pix deposit charge for a freshly booked appointment.
 
@@ -549,9 +508,6 @@ async def maybe_create_deposit(
     charging a booking twice - does not apply. The charge is an `after` sinal in both timings
     (the consultation exists). `opening` is the sentence that opens the single Pix message.
 
-    `outbox` (TASK-107 S5, H-13, the post-booking hook only): when given, the Pix message is NOT
-    sent here; a `PendingDepositSend` is appended instead and the CALLER sends it after its commit
-    (or cancels the charge when the commit fails). Without it the message goes at once, as before.
     """
     if not tenant.pix_deposit_enabled:
         _log_deposit_skip(tenant, appointment, DEPOSIT_SKIP_DISABLED)
@@ -745,47 +701,18 @@ async def maybe_create_deposit(
         )
         return None
 
-    if outbox is not None:
-        sent_patient, sent_appointment = patient, appointment
-
-        async def _deliver(live_session: AsyncSession) -> None:
-            await _send_deposit_request(
-                live_session,
-                tenant,
-                sent_appointment,
-                sent_patient,
-                amount_cents,
-                copy_paste,
-                waba_token,
-                opening=opening,
-            )
-
-        outbox.append(
-            PendingDepositSend(
-                tenant_id=tenant.id,
-                appointment_id=appointment.id,
-                deposit_id=deposit.id,
-                provider_name=provider_name,
-                charge_id=created.provider_charge_id,
-                amount_cents=amount_cents,
-                _provider=provider,
-                _account=account,
-                _deliver=_deliver,
-            )
+    try:
+        await _send_deposit_request(
+            session, tenant, appointment, patient, amount_cents, copy_paste, waba_token,
+            opening=opening,
         )
-    else:
-        try:
-            await _send_deposit_request(
-                session, tenant, appointment, patient, amount_cents, copy_paste, waba_token,
-                opening=opening,
-            )
-        except Exception as exc:
-            logger.warning(
-                "pix_deposit_send_failed",
-                error=str(exc),
-                tenant_id=str(tenant.id),
-                deposit_id=str(deposit.id),
-            )
+    except Exception as exc:
+        logger.warning(
+            "pix_deposit_send_failed",
+            error=str(exc),
+            tenant_id=str(tenant.id),
+            deposit_id=str(deposit.id),
+        )
 
     logger.info(
         "pix_deposit_created",
@@ -1951,16 +1878,12 @@ def before_wait_card_text(until_text: str) -> str:
     )
 
 
-# A tap on a card whose Pix is already over (paid, cancelled, expired) while ANOTHER Pix of the
-# conversation is open, or on an old card with no charge on it while several are open: nothing is
-# touched (TASK-107 S5, H-10).
+# A tap on a card that no longer counts - its Pix is over, it names no charge (a card sent before
+# the buttons carried one) or it is out of the window of the last cards - executes nothing; a new
+# card of the open charge follows (TASK-107 S5 H-10, S6 H-14).
 BEFORE_STALE_CARD_TEXT = (
-    "Esse botão é de um Pix que já foi encerrado. Use os botões da mensagem mais recente "
-    "sobre o seu Pix."
-)
-BEFORE_AMBIGUOUS_CARD_TEXT = (
-    "Tenho mais de um Pix em aberto nesta conversa. Use os botões da mensagem mais recente "
-    "sobre o seu Pix."
+    "Esse botão não vale mais, então não fiz nada com ele. Use os botões da mensagem mais "
+    "recente sobre o seu Pix."
 )
 BEFORE_STILL_WAITING_TEXT = (
     "Ainda não identifiquei o pagamento. Se você já pagou, aguarde um instante: "
