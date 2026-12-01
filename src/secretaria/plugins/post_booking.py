@@ -26,21 +26,33 @@ Fail-open at every layer:
     later one from running.
 """
 
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from secretaria.core.database import async_session_factory
 from secretaria.core.logging import get_logger
 from secretaria.models import Appointment, Patient, Tenant
 from secretaria.plugins.base import PostBookingContext
 from secretaria.plugins.registry import run_post_booking
+from secretaria.services import visit_activity
+from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.entitlements_client import get_entitlements
 from secretaria.services.tenant_config import get_waba_token
 
 logger = get_logger(__name__)
 
 
+def portal_ref_for(channel: str | None, patient_ref: str | None) -> str | None:
+    """The Portal handle a booking turn hands its hooks job (TASK-104), else None."""
+    return patient_ref if channel == CHANNEL_BRAIN_MESSAGE and patient_ref else None
+
+
 async def enqueue_post_booking_hooks(
-    redis, tenant_id: UUID, appointment_id: UUID, source: str
+    redis,
+    tenant_id: UUID,
+    appointment_id: UUID,
+    source: str,
+    *,
+    portal_ref: str | None = None,
 ) -> None:
     """Fire-and-forget enqueue of `run_post_booking_hooks`. Never raises.
 
@@ -51,6 +63,12 @@ async def enqueue_post_booking_hooks(
     silent no-op logged at INFO: the booking already succeeded, and
     post_booking hooks are best-effort extras, never a precondition for a
     successful booking reply.
+
+    TASK-104: `portal_ref` is the Portal handle of the conversation that booked
+    (`portal_ref_for`). The job then holds that handle "busy" from BEFORE it is
+    enqueued - the booking turn still holds it, so there is no gap - until it
+    finishes, and a merge of the visit waits for the Pix "after" and the cards it
+    writes. A failed enqueue lets the handle go at once.
     """
     if redis is None:
         logger.info(
@@ -59,11 +77,17 @@ async def enqueue_post_booking_hooks(
             appointment_id=str(appointment_id),
         )
         return
+    busy: dict[str, str] = {}
+    if portal_ref is not None:
+        busy = {"portal_ref": portal_ref, "busy_member": f"hooks:{uuid4().hex}"}
+        await visit_activity.mark_busy(redis, tenant_id, portal_ref, busy["busy_member"])
     try:
         await redis.enqueue_job(
-            "run_post_booking_hooks", str(tenant_id), str(appointment_id), source
+            "run_post_booking_hooks", str(tenant_id), str(appointment_id), source, **busy
         )
     except Exception as exc:
+        if busy:
+            await visit_activity.clear_busy(redis, tenant_id, portal_ref, busy["busy_member"])
         logger.warning(
             "post_booking_enqueue_failed",
             error=str(exc),
@@ -73,6 +97,27 @@ async def enqueue_post_booking_hooks(
 
 
 async def run_post_booking_hooks(
+    ctx: dict,
+    tenant_id: str,
+    appointment_id: str,
+    source: str = "agent",
+    portal_ref: str | None = None,
+    busy_member: str | None = None,
+) -> None:
+    """arq job: see `_run_post_booking_hooks`. Lets go of the visit it holds (TASK-104).
+
+    `portal_ref`/`busy_member` are optional so a job enqueued by an older process still runs.
+    """
+    try:
+        await _run_post_booking_hooks(ctx, tenant_id, appointment_id, source)
+    finally:
+        if portal_ref is not None and busy_member is not None:
+            await visit_activity.clear_busy(
+                ctx.get("redis"), UUID(tenant_id), portal_ref, busy_member
+            )
+
+
+async def _run_post_booking_hooks(
     ctx: dict, tenant_id: str, appointment_id: str, source: str = "agent"
 ) -> None:
     """arq job: run every entitled plugin's `post_booking` hook for one appointment.

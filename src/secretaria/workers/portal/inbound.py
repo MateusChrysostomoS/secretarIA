@@ -21,7 +21,7 @@ from secretaria.models import (
     Tenant,
 )
 from secretaria.schemas.webhook import decode_action_id
-from secretaria.services import list_options
+from secretaria.services import list_options, visit_activity
 from secretaria.services.channel_sender import (
     CHANNEL_BRAIN_MESSAGE,
 )
@@ -513,14 +513,25 @@ async def process_brain_message_inbound(
     if attachment is None and not await _admit_portal_message(redis, tenant, external_id):
         return
 
-    reply = await _persist_brain_message_inbound(
-        tenant_id=tenant,
-        external_id=external_id,
-        text=text,
-        patient_name=patient_name,
-        dedupe_id=dedupe_id,
-        interactive_reply_id=interactive_reply_id,
-        attachment=attachment,
-    )
-    if reply is not None:
-        await _send_bot_reply(reply, redis=redis)
+    # TASK-104: the whole turn holds this handle "busy", so a merge of the visit waits for
+    # the booking, the Pix and the confirmation this turn may still be writing. Marked
+    # BEFORE asking whether the visit was merged (see services/visit_activity.py): a merge
+    # that already started is seen here, and this message - still queued when the patient's
+    # screen switched - is answered in the account, never in a visit recreated under the
+    # old handle. Such a turn no longer touches the visit, so it lets go at once.
+    async with visit_activity.VisitWork(redis, tenant, external_id) as work:
+        if work.merged_into is not None:
+            logger.info("brain_message_inbound_merged_visit_redirected", tenant_id=tenant_id)
+            external_id = work.merged_into
+            await work.release()
+        reply = await _persist_brain_message_inbound(
+            tenant_id=tenant,
+            external_id=external_id,
+            text=text,
+            patient_name=patient_name,
+            dedupe_id=dedupe_id,
+            interactive_reply_id=interactive_reply_id,
+            attachment=attachment,
+        )
+        if reply is not None:
+            await _send_bot_reply(reply, redis=redis)

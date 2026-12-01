@@ -26,7 +26,7 @@ from secretaria.plugins.appointment_change_notifications import (
     CHANGE_RESCHEDULED,
     enqueue_appointment_change_notification,
 )
-from secretaria.plugins.post_booking import enqueue_post_booking_hooks
+from secretaria.plugins.post_booking import enqueue_post_booking_hooks, portal_ref_for
 from secretaria.services import open_slot, release_carry_check, release_offer, reminder_hooks
 from secretaria.services.appointment_edit import EditDraft
 from secretaria.services.appointment_replacement import (
@@ -805,7 +805,14 @@ async def _apply_flow_result(
         await compensate_appointment_edit(tenant, edit_patient_id, result.appointment_edit)
     if booked_appointment is not None and persisted and tenant is not None:
         _log_booking_scope(booked_appointment, tenant.id, source=SOURCE_FLOW)
-        await enqueue_post_booking_hooks(redis, tenant.id, booked_appointment.id, source="flow")
+        await enqueue_post_booking_hooks(
+            redis,
+            tenant.id,
+            booked_appointment.id,
+            source="flow",
+            # TASK-104: a Portal visit stays held until its hooks job finishes.
+            portal_ref=portal_ref_for(reply.channel, reply.patient_ref),
+        )
         if replaced is not None:
             await _finish_replacement(tenant, replaced, redis=redis)
         # TASK-032 R2: plan the reminders, in their own transaction AFTER the

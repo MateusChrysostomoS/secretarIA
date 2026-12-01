@@ -26,7 +26,7 @@ from secretaria.models import (
 )
 from secretaria.models.appointment_reminder import REMINDER_KIND_PRICE_CHANGE
 from secretaria.schemas.internal import ConversationEntryContext
-from secretaria.services import reminder_hooks
+from secretaria.services import reminder_hooks, visit_activity
 from secretaria.services.channel_sender import (
     CHANNEL_BRAIN_MESSAGE,
 )
@@ -231,7 +231,26 @@ async def process_brain_message_open(
     external_id: str,
     patient_name: str | None = None,
 ) -> None:
-    """arq job: greet a Portal visitor who has not said anything yet.
+    """arq job: greet a Portal visitor who has not said anything yet (see `_greet_visitor`).
+
+    TASK-104: holds the handle busy while it works, so a merge waits for it, and does
+    nothing for a visit already being merged into an account - its patient/conversation
+    must not be recreated under the old handle (services/visit_activity.py).
+    """
+    async with visit_activity.VisitWork(ctx.get("redis"), UUID(tenant_id), external_id) as work:
+        if work.merged_into is not None:
+            logger.info("brain_message_open_merged_visit", tenant_id=tenant_id)
+            return
+        await _greet_visitor(ctx, tenant_id, external_id, patient_name)
+
+
+async def _greet_visitor(
+    ctx: dict,
+    tenant_id: str,
+    external_id: str,
+    patient_name: str | None = None,
+) -> None:
+    """Greet a Portal visitor who has not said anything yet.
 
     Idempotent in two independent layers, because one is not enough:
 
@@ -675,6 +694,24 @@ async def process_brain_message_enter(
     entry_context: dict | None = None,
 ) -> None:
     """arq job: a known patient entered a conversation that already has history.
+
+    TASK-104: same guard as `process_brain_message_open` - busy while it works, nothing for
+    a visit already being merged (the account's own entry speaks on the account's screen).
+    """
+    async with visit_activity.VisitWork(ctx.get("redis"), UUID(tenant_id), external_id) as work:
+        if work.merged_into is not None:
+            logger.info("brain_message_enter_merged_visit", tenant_id=tenant_id)
+            return
+        await _enter_conversation(ctx, tenant_id, external_id, entry_context)
+
+
+async def _enter_conversation(
+    ctx: dict,
+    tenant_id: str,
+    external_id: str,
+    entry_context: dict | None = None,
+) -> None:
+    """A known patient entered a conversation that already has history.
 
     The sibling of `process_brain_message_open` for the case that one refuses
     (`exists`): the decision is `_brain_message_entry_decision`, the message is

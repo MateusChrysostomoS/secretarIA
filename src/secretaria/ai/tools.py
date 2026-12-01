@@ -1176,6 +1176,9 @@ async def _persist_appointment(
 
     appointment: Any | None = None
     plan_reminders = False
+    # TASK-104: the patient's channel handle, so a Portal visit stays held by its hooks job.
+    patient_channel: str | None = None
+    patient_handle: str | None = None
     try:
         async with async_session_factory() as session:
             async with session.begin():
@@ -1189,6 +1192,8 @@ async def _persist_appointment(
                             patient = await session.get(Patient, patient_id)
                             if patient is not None:
                                 phone = patient.wa_id
+                                patient_channel = patient.channel
+                                patient_handle = patient.external_id
                 start_at, end_at = _event_window(event, fallback_start, fallback_end)
                 appointment = Appointment(
                     tenant_id=tenant_id,
@@ -1240,7 +1245,7 @@ async def _persist_appointment(
     # inline and never allowed to affect the booking reply — see
     # plugins/post_booking.py.
     if appointment is not None:
-        from secretaria.plugins.post_booking import enqueue_post_booking_hooks
+        from secretaria.plugins.post_booking import enqueue_post_booking_hooks, portal_ref_for
 
         # Ids and enums only (mirrors workers/tasks.py::_log_booking_scope for
         # the deterministic flow, so both surfaces answer "did this booking
@@ -1262,7 +1267,11 @@ async def _persist_appointment(
             source=source,
         )
         await enqueue_post_booking_hooks(
-            _redis_ctx.get(), tenant_id, appointment.id, source="agent"
+            _redis_ctx.get(),
+            tenant_id,
+            appointment.id,
+            source="agent",
+            portal_ref=portal_ref_for(patient_channel, patient_handle),
         )
         if plan_reminders:
             await reminder_hooks.after_appointment_booked(appointment.id)
