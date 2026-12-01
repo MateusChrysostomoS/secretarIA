@@ -29,6 +29,11 @@ OUTCOME_CARRIED = "carried"  # the visit's consultation/payment moved to the acc
 OUTCOME_DISCARDED = "discarded"  # the visit had nothing to keep and was thrown away
 OUTCOME_ABSENT = "absent"  # the visit had no record here (nothing to join)
 
+# The post-commit step of a join that threw the visit away (the account's opening / menu): a
+# state of its OWN, never borrowed from `wait_reason` (S3, M3). NULL = nothing to do.
+AFTER_PENDING = "pending"
+AFTER_DONE = "done"
+
 
 class PortalVisitMerge(Base):
     __tablename__ = "portal_visit_merges"
@@ -47,7 +52,7 @@ class PortalVisitMerge(Base):
     )
     outcome: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # The last reason the merge is waiting (a code of services/visit_merge_queue.py - never
-    # personal data). On a MERGED row it is the pending follow-up step ("after_pending").
+    # personal data). Meaningful on a `waiting` row only.
     wait_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # Set when the request arrives with `browser_completed: true`: the Portal already switched
     # screens, so waiting for the patient is pointless ("forced" mode).
@@ -66,3 +71,10 @@ class PortalVisitMerge(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     merged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The follow-up step of a MERGED row (S3, M3): NULL (none) | `pending` | `done`. Whoever
+    # runs it CLAIMS it first (`after_claimed_at`, conditional UPDATE) and only the claimant that
+    # sent (or confirmed it had been sent) writes `done`; a failure lets the claim go.
+    after_state: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    after_claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )

@@ -18,11 +18,12 @@ from uuid import uuid4
 
 import pytest
 from arq import Retry
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from secretaria.models import (
     Appointment,
     AppointmentStatus,
+    BookingHold,
     Conversation,
     FlowState,
     Message,
@@ -32,7 +33,7 @@ from secretaria.models import (
     PixDeposit,
     PortalVisitMerge,
 )
-from secretaria.models.pix_deposit import FULFILLMENT_CONFIRMED
+from secretaria.models.pix_deposit import FULFILLMENT_CONFIRMED, PixDepositStatus
 from secretaria.plugins import post_booking
 from secretaria.services.patient_context import load_upcoming_appointments
 from secretaria.services.payments import (
@@ -297,16 +298,18 @@ async def test_a_visit_whose_payment_is_confirmed_then_joins_and_the_account_has
     assert [row["id"] for row in upcoming] == [str(appointment.id)]
 
 
-async def test_a_visit_still_in_the_pix_wait_is_not_joined_until_it_is_over(
+async def test_a_visit_in_the_pix_wait_is_not_joined_until_the_wait_is_over(
     db, env, _worker, monkeypatch
 ) -> None:
+    """While the Pix is open (its window still has 20 minutes) the visit waits; when the window
+    ends unpaid and the expiry cleared the step, the very next evaluation joins it (the dead
+    charge alone follows the account, as it always did)."""
     _ledger_free(monkeypatch)
     world = await _portal_world(db)
     account, _ = await _account(db, world.tenant_id)
     deposit_id = await _begin_pix(db, world)
     visit_handle = world.patient.external_id
     async with db() as session:
-        # a Pix wait that dies by itself: the window ended unpaid
         await session.execute(
             update(PixDeposit)
             .where(PixDeposit.id == deposit_id)
@@ -319,3 +322,25 @@ async def test_a_visit_still_in_the_pix_wait_is_not_joined_until_it_is_over(
     assert (row.state, row.wait_reason) == ("waiting", "flow")
     async with db() as session:
         assert (await session.get(PixDeposit, deposit_id)).patient_id == world.patient.id
+
+    # the window ends unpaid: the expiry job's effects (charge expired, step cleared, hold gone)
+    async with db() as session:
+        await session.execute(
+            update(PixDeposit)
+            .where(PixDeposit.id == deposit_id)
+            .values(
+                expires_at=datetime.now(UTC) - timedelta(minutes=1), status=PixDepositStatus.EXPIRED
+            )
+        )
+        await session.execute(
+            update(Conversation)
+            .where(Conversation.id == world.conversation.id)
+            .values(flow_state=FlowState.IDLE, flow_step=None)
+        )
+        await session.execute(delete(BookingHold))
+        await session.commit()
+    await tasks.merge_brain_message_visit(_ctx(), str(world.tenant_id), visit_handle, ACCOUNT)
+    row = await _row(db)
+    assert row.state == "merged"
+    async with db() as session:
+        assert (await session.get(PixDeposit, deposit_id)).patient_id == account.id

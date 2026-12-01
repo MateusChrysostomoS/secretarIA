@@ -93,7 +93,7 @@ from secretaria.services.pending_identity import (
 logger = get_logger(__name__)
 
 # A visit caught waiting on its own identity has no step worth continuing in the account.
-_IDENTITY_STATES = frozenset(
+IDENTITY_STATES = frozenset(
     {FlowState.AWAITING_EMAIL, FlowState.AWAITING_EMAIL_CODE, FlowState.AWAITING_NAME}
 )
 # The code card's buttons: a card carrying any of them is the code exchange, never carried.
@@ -258,7 +258,7 @@ async def discard_visit(
     """`payer_moves` (TASK-107 H02): when given, the payer keys of the visit's conversation are
     COPIED to the account's (before the caller commits) if the conversation's step is handed
     over; the caller then `finish()`es after its commit or `undo()`es without one."""
-    patient, conversations = await _lock_visit(session, tenant_id, visit_external_id)
+    patient, conversations = await lock_visit(session, tenant_id, visit_external_id)
     if patient is None:
         return VisitDiscard(status="absent")
     conversation_ids = [conversation.id for conversation in conversations]
@@ -317,7 +317,7 @@ async def delete_patient_trail(
     return message_count
 
 
-async def _lock_visit(
+async def lock_visit(
     session: AsyncSession, tenant_id: UUID, external_id: str, *, lock: bool = True
 ) -> tuple[Patient | None, list[Conversation]]:
     """The visit's patient and conversations, locked FOR UPDATE (Postgres; SQLite ignores it).
@@ -505,7 +505,7 @@ async def _carry_into_account(
     # booking/payment in progress, which is handed over even to a conversation that looks "in
     # use" (H03: opening the account's chat after the switch is what made it look so), unless a
     # person is handling it or the account is itself in the middle of paying.
-    if conversations and conversations[-1].flow_state not in _IDENTITY_STATES:
+    if conversations and conversations[-1].flow_state not in IDENTITY_STATES:
         inherited = _inherit_step(
             tenant_id,
             conversations[-1],
@@ -849,11 +849,11 @@ async def discard_empty_visit(
     (and maybe its menu), which `discard_visit` removes with the same scope as a merge.
 
     The caller owns the commit, like `discard_visit`. The visit is locked BEFORE the emptiness
-    check (`_lock_visit`): a patient message being written right now either landed before the
+    check (`lock_visit`): a patient message being written right now either landed before the
     count (and refuses the discard) or waits and then finds the visit gone - the check and the
     delete see the same visit.
     """
-    patient, _ = await _lock_visit(session, tenant_id, external_id)
+    patient, _ = await lock_visit(session, tenant_id, external_id)
     if patient is None:
         return EmptyVisitDiscard(status="absent")
     conversation_ids = select(Conversation.id).where(Conversation.patient_id == patient.id)

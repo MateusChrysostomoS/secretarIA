@@ -1,4 +1,4 @@
-"""Join a Portal visit into the clinic's existing account - the queue's worker (TASK-107 S1).
+"""Join a Portal visit into the clinic's existing account - the queue's worker (TASK-107 S1, S3).
 
 brain-api asks for the join (`POST /internal/brain-message/visits/merge`, `.../merge-state`);
 the request is a ROW (`portal_visit_merges`) and this module is what runs it. Everything about
@@ -8,24 +8,32 @@ orchestration around it:
   1. read/upsert the row; a `merged` row is done (except its post-commit step, see 5);
   2. cheap pre-check without locks: what would the join do and does anything block it?
      Blocked -> record the reason on the row and END. Only the short, worker-side wait
-     (`busy`/`busy_unknown`: the turn that just finished) uses arq's `Retry`, a few times; every
+     (`busy`/`busy_unknown`: the turn that just ended) uses arq's `Retry`, a few times; every
      longer wait belongs to the sweep (`sweep_portal_visit_merges`, every 15 s) and to the state
      route's nudge. No rapid-fire retry loop;
-  3. the HANDSHAKE with the visit's own jobs: write the short "merge starting" mark of the visit,
-     re-read its "busy" mark; busy/unreadable -> remove the mark and wait;
-  4. ONE transaction: lock the row (`FOR UPDATE SKIP LOCKED` - the only thing that serialises
-     two runs), re-check the database blockers under the lock, then adopt / carry / discard AND
-     write the `merged` row. Only AFTER the commit is the Redis `visit_merged` cache written and
-     the starting mark removed - nothing of the visit is diverted before the commit. A real
-     failure (an exception) rolls back, counts `failed_attempts`, schedules a back-off
-     (`next_attempt_at`) and leaves the row `waiting`: no tight retry, nothing diverted;
-  5. after a join that threw the visit away (not an adoption), the account is greeted / shown
-     the menu exactly as before. That step is retryable on its own: the `merged` row carries
-     `wait_reason="after_pending"` until it succeeds.
+  3. the HANDSHAKE with the visit's own jobs: write the short "merge starting" mark of the visit
+     (this job's OWN member - it removes only its own, S3 M1), re-read its "busy" mark;
+     busy/unreadable -> wait;
+  4. ONE transaction, in a session of its OWN opened after the pre-check (S3 H1: nothing the
+     pre-check loaded is ever trusted again): lock the row (`FOR UPDATE SKIP LOCKED` - the only
+     thing that serialises two runs), re-read the row, the visit's and the account's records, and
+     decide EVERYTHING (is it still waiting? what is it? what blocks it? what step is carried?) from
+     those fresh reads; adopt / carry / discard AND write the `merged` row. Only AFTER the commit is
+     the Redis `visit_merged` cache written and the starting mark removed - nothing of the visit
+     is diverted before the commit;
+  5. a failure ANYWHERE in the job (the pre-check and the handshake included, S3 M2) is a real
+     failure: `failed_attempts`, a back-off (`next_attempt_at`); the row stays `waiting`, nothing is
+     diverted. A deadlock / serialization failure of the database is a SHORT retry that does not
+     count (S3 M4);
+  6. after a join that threw the visit away (not an adoption), the account is greeted / shown the
+     menu exactly as before. That step is a state of its own on the row (`after_state`), CLAIMED by
+     whoever runs it (S3 M3): only the claimant that sent it marks it `done`; a failure lets the
+     claim go and the step is done again.
 """
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from arq import Retry
 from sqlalchemy import or_, select
@@ -41,7 +49,7 @@ from secretaria.models import (
     PortalVisitMerge,
     Tenant,
 )
-from secretaria.models.portal_visit_merge import STATE_MERGED, STATE_WAITING
+from secretaria.models.portal_visit_merge import AFTER_PENDING, STATE_MERGED, STATE_WAITING
 from secretaria.services import visit_activity, visit_merge_queue as queue
 from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.entitlements_client import get_entitlements
@@ -87,8 +95,36 @@ async def merge_brain_message_visit(
         return
     tenant_uuid = UUID(tenant_id)
     redis = ctx.get("redis")
-    now = datetime.now(UTC)
+    token = uuid4().hex  # this run's own member of the "merge starting" mark
+    try:
+        await _run(ctx, redis, tenant_uuid, visit_external_id, into_external_id, token)
+    except Retry:
+        raise
+    except Exception as exc:
+        if _is_transient(exc) and (ctx.get("job_try") or 1) <= queue.TRANSIENT_RETRIES:
+            # A deadlock with a payment writer, a serialization failure: try again in a moment;
+            # not a failure of the join, so it earns no back-off (S3, M4).
+            logger.info(
+                "brain_message_merge_transient_retry",
+                tenant_id=tenant_id,
+                error=type(exc).__name__,
+            )
+            raise Retry(defer=visit_activity.MERGE_WAIT_DEFER_SECONDS) from exc
+        await _record_failure(tenant_uuid, visit_external_id, exc, datetime.now(UTC))
+    finally:
+        # Only this run's own member: the loser of the row lock never takes the winner's.
+        await visit_activity.clear_merge_starting(redis, tenant_uuid, visit_external_id, token)
 
+
+async def _run(
+    ctx: dict,
+    redis,
+    tenant_uuid: UUID,
+    visit_external_id: str,
+    into_external_id: str,
+    token: str,
+) -> None:
+    now = datetime.now(UTC)
     async with async_session_factory() as session:
         row = await queue.ensure_request(
             session, tenant_uuid, visit_external_id, into_external_id, now=now
@@ -96,11 +132,11 @@ async def merge_brain_message_visit(
         await session.commit()
         row_id = row.id
         if row.state == STATE_MERGED:
-            if row.wait_reason == queue.WAIT_AFTER_PENDING and _due(row, now):
+            if row.after_state == AFTER_PENDING:
                 await _run_after(ctx, tenant_uuid, row_id, row.into_external_id)
             return
-        if not _due(row, now):
-            logger.info("brain_message_merge_backing_off", tenant_id=tenant_id)
+        if not queue.due(row, now):
+            logger.info("brain_message_merge_backing_off", tenant_id=str(tenant_uuid))
             return
 
         # 2. the cheap look, no locks.
@@ -112,38 +148,41 @@ async def merge_brain_message_visit(
             return
 
         # 3. the handshake with the visit's own jobs.
-        started = await visit_activity.mark_merge_starting(redis, tenant_uuid, visit_external_id)
-        try:
-            blocker = await queue.handshake_blocker(redis, row, now, started=started)
-            if blocker is not None:
-                await _park(session, row, [blocker], now)
-                _maybe_retry(ctx, [blocker])
-                return
-            await session.commit()  # unreadable_since, wait_reason
+        started = await visit_activity.mark_merge_starting(
+            redis, tenant_uuid, visit_external_id, token
+        )
+        blocker = await queue.handshake_blocker(redis, row, now, started=started)
+        if blocker is not None:
+            await _park(session, row, [blocker], now)
+            _maybe_retry(ctx, [blocker])
+            return
+        await session.commit()  # unreadable_since, wait_reason
 
-            # 4. the transaction.
-            executed = await _transaction(session, redis, tenant_uuid, row_id, now)
-            if executed is None:
-                return
-        finally:
-            await visit_activity.clear_merge_starting(redis, tenant_uuid, visit_external_id)
+    # 4. the transaction - a session of its own: nothing loaded above is trusted again (H1).
+    async with async_session_factory() as tx:
+        executed = await _transaction(tx, redis, tenant_uuid, row_id, now)
+    await visit_activity.clear_merge_starting(redis, tenant_uuid, visit_external_id, token)
+    if executed is None:
+        return
 
     # Committed: only now is "V was merged into A" cached for the visit's jobs.
     await visit_activity.mark_merged(redis, tenant_uuid, visit_external_id, executed.into)
-    logger.info("brain_message_merge_done", tenant_id=tenant_id, outcome=executed.outcome)
+    logger.info("brain_message_merge_done", tenant_id=str(tenant_uuid), outcome=executed.outcome)
     if executed.needs_after:
         await _run_after(ctx, tenant_uuid, row_id, executed.into)
 
 
-class _Done:
-    def __init__(self, outcome: str, into: str, needs_after: bool) -> None:
-        self.outcome = outcome
-        self.into = into
-        self.needs_after = needs_after
-
-
-def _due(row: PortalVisitMerge, now: datetime) -> bool:
-    return row.next_attempt_at is None or as_utc(row.next_attempt_at) <= now
+def _is_transient(exc: BaseException) -> bool:
+    """A deadlock (40P01) or a serialization failure (40001) of Postgres, however wrapped."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        code = getattr(current, "sqlstate", None) or getattr(current, "pgcode", None)
+        if code in ("40P01", "40001"):
+            return True
+        current = getattr(current, "orig", None) or current.__cause__ or current.__context__
+    return False
 
 
 async def _blockers(session, redis, row: PortalVisitMerge, plan: queue.Plan, now: datetime):
@@ -159,6 +198,9 @@ async def _blockers(session, redis, row: PortalVisitMerge, plan: queue.Plan, now
 async def _park(session, row: PortalVisitMerge, blockers: list[str], now: datetime) -> None:
     row.wait_reason = blockers[0]
     row.updated_at = now
+    # The sweep's pace (S3, L6): a wait that belongs to the patient is looked at once a minute, an
+    # abandoned "simple" visit once an hour; a worker's wait every tick.
+    row.next_attempt_at = queue.wait_recheck(blockers[0], now)
     await session.commit()
     logger.info("brain_message_merge_waiting", tenant_id=str(row.tenant_id), blockers=blockers)
 
@@ -171,17 +213,25 @@ def _maybe_retry(ctx: dict, blockers: list[str]) -> None:
         raise Retry(defer=visit_activity.MERGE_WAIT_DEFER_SECONDS)
 
 
-async def _transaction(session, redis, tenant_uuid: UUID, row_id: UUID, now: datetime):
-    """The one transaction of the join. Returns what happened, or None when nothing was done
-    (locked by another run, still blocked, the account changed, or it failed - all recorded).
+async def _transaction(
+    session, redis, tenant_uuid: UUID, row_id: UUID, now: datetime
+) -> queue.Executed | None:
+    """The one transaction of the join, on a session opened for it. Returns what happened, or
+    None when nothing was done (locked by another run, already merged, still blocked, the account
+    changed - all recorded). Anything unexpected is undone and RAISED: the job records it.
+
+    S3 (H1): this session has loaded NOTHING before the lock, so what is read after it - the row,
+    the visit's and the account's records, their conversations - is what the database holds now,
+    and the whole decision (still waiting? what is it? what blocks it? which step is carried?)
+    is made from those reads. A run that comes in after another one committed finds `merged` and
+    leaves without touching anything.
 
     TASK-107 H02: the Redis keys the visit's conversation holds for the payer ("this answer is
     for consultation X", the value already given) are COPIED to the account's conversation before
     the commit, the old ones forgotten after it, the new ones forgotten if the commit did not
-    happen. A copy that cannot be made is a real failure of this attempt (recorded, backed off):
-    the join does not go on without them.
+    happen. A copy that cannot be made is a failure of this attempt: the join does not go on
+    without them.
     """
-    row = None
     moves = ConversationKeyMove(redis, tenant_uuid)
     try:
         row = await session.scalar(
@@ -195,14 +245,15 @@ async def _transaction(session, redis, tenant_uuid: UUID, row_id: UUID, now: dat
             return None
         if row.state != STATE_WAITING:
             await session.rollback()
+            logger.info("brain_message_merge_already_done", tenant_id=str(tenant_uuid))
             return None
         plan = await queue.classify(session, tenant_uuid, row, lock=True)
         if plan.kind == queue.KIND_SIMPLE and row.browser_completed_at is None:
             await _park(session, row, [queue.WAIT_AWAITING_BROWSER], now)
             return None
-        if plan.kind not in (queue.KIND_ABSENT,):
-            # The busy mark was just read in the handshake; the database half is re-checked
-            # here, under the locks, where nothing new can point at the visit.
+        if plan.kind != queue.KIND_ABSENT:
+            # The busy mark was just read in the handshake; the database half is decided here,
+            # under the locks, from what was read after them.
             blockers = await queue.visit_merge_blockers(
                 session, None, row, plan, now=now, check_busy=False
             )
@@ -210,36 +261,42 @@ async def _transaction(session, redis, tenant_uuid: UUID, row_id: UUID, now: dat
                 await _park(session, row, blockers, now)
                 return None
         executed = await queue.execute_plan(session, row, plan, now=now, payer_moves=moves)
-        into = row.into_external_id
+        executed = replace(executed, into=row.into_external_id)
         await session.commit()
         await moves.finish()
-        return _Done(executed.outcome, into, executed.needs_after)
+        return executed
     except queue.AccountChanged:
         # The account got a record with content meanwhile (rolled back): Rule B next time.
         await moves.undo()
-        row = await session.get(PortalVisitMerge, row_id)
+        row = await session.get(PortalVisitMerge, row_id, populate_existing=True)
         if row is not None:
             await _park(session, row, [queue.WAIT_ACCOUNT_CHANGED], now)
         return None
-    except Exception as exc:
+    except BaseException:
         await moves.undo()
         await session.rollback()
-        await _record_failure(row_id, tenant_uuid, exc, now)
-        return None
+        raise
 
 
-async def _record_failure(row_id: UUID, tenant_uuid: UUID, exc: Exception, now: datetime) -> None:
-    """A real failure: count it and back off. The row stays `waiting`, the visit keeps
-    working - nothing is diverted. Logs the exception TYPE only."""
-    async with async_session_factory() as session:
-        row = await session.get(PortalVisitMerge, row_id)
-        if row is None:
-            return
-        row.failed_attempts += 1
-        row.next_attempt_at = now + timedelta(seconds=queue.backoff_seconds(row.failed_attempts))
-        row.updated_at = now
-        attempts = row.failed_attempts
-        await session.commit()
+async def _record_failure(
+    tenant_uuid: UUID, visit_external_id: str, exc: Exception, now: datetime
+) -> None:
+    """A real failure ANYWHERE in the job: count it and back off. The row stays `waiting`, the
+    visit keeps working - nothing is diverted. Logs the exception TYPE only."""
+    attempts = None
+    try:
+        async with async_session_factory() as session:
+            row = await queue.find_row(session, tenant_uuid, visit_external_id)
+            if row is not None and row.state == STATE_WAITING:
+                row.failed_attempts += 1
+                row.next_attempt_at = now + timedelta(
+                    seconds=queue.backoff_seconds(row.failed_attempts)
+                )
+                row.updated_at = now
+                attempts = row.failed_attempts
+                await session.commit()
+    except Exception as recording:  # noqa: BLE001 - the database itself may be what failed
+        logger.error("brain_message_merge_failure_not_recorded", error=type(recording).__name__)
     logger.error(
         "brain_message_merge_failed",
         tenant_id=str(tenant_uuid),
@@ -249,19 +306,19 @@ async def _record_failure(row_id: UUID, tenant_uuid: UUID, exc: Exception, now: 
 
 
 async def _run_after(ctx: dict, tenant_uuid: UUID, row_id: UUID, into_external_id: str) -> None:
-    """The post-commit step; retryable on its own through the row's `after_pending`."""
+    """The post-commit step. CLAIMED first (a conditional UPDATE on the row's own `after_state`):
+    a run that did not claim writes nothing and says nothing; the claimant that sent the step -
+    or found it already sent - marks it `done`; a failure lets the claim go (the step stays
+    `pending`: arq's short Retry below, then the sweep, do it again)."""
+    async with async_session_factory() as session:
+        claimed = await queue.claim_after(session, row_id, datetime.now(UTC))
+    if claimed is None:
+        return
     try:
         await _after_merge(ctx, tenant_uuid, str(tenant_uuid), into_external_id)
     except Exception as exc:
-        now = datetime.now(UTC)
         async with async_session_factory() as session:
-            row = await session.get(PortalVisitMerge, row_id)
-            if row is not None:
-                # No `next_attempt_at`: arq's own short Retry below speaks again at once; the
-                # sweep (after its grace) and `AFTER_MAX_FAILURES` are the long tail.
-                row.failed_attempts += 1
-                row.updated_at = now
-                await session.commit()
+            await queue.release_after(session, row_id, claimed, datetime.now(UTC))
         logger.warning(
             "brain_message_merge_after_retry",
             tenant_id=str(tenant_uuid),
@@ -269,8 +326,7 @@ async def _run_after(ctx: dict, tenant_uuid: UUID, row_id: UUID, into_external_i
         )
         raise Retry(defer=5) from exc
     async with async_session_factory() as session:
-        await queue.mark_after_done(session, row_id)
-        await session.commit()
+        await queue.finish_after(session, row_id, claimed, datetime.now(UTC))
 
 
 async def _after_merge(ctx: dict, tenant_uuid: UUID, tenant_id: str, into_external_id: str) -> None:
@@ -401,9 +457,13 @@ async def sweep_portal_visit_merges(ctx: dict) -> None:
                     or_(
                         PortalVisitMerge.state == STATE_WAITING,
                         (PortalVisitMerge.state == STATE_MERGED)
-                        & (PortalVisitMerge.wait_reason == queue.WAIT_AFTER_PENDING)
+                        & (PortalVisitMerge.after_state == AFTER_PENDING)
                         & (PortalVisitMerge.failed_attempts < AFTER_MAX_FAILURES)
-                        & (PortalVisitMerge.updated_at <= now - AFTER_SWEEP_GRACE),
+                        & (PortalVisitMerge.updated_at <= now - AFTER_SWEEP_GRACE)
+                        & or_(
+                            PortalVisitMerge.after_claimed_at.is_(None),
+                            PortalVisitMerge.after_claimed_at < now - queue.AFTER_CLAIM_TTL,
+                        ),
                     ),
                     or_(
                         PortalVisitMerge.next_attempt_at.is_(None),

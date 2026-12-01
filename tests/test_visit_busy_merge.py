@@ -96,19 +96,19 @@ async def test_visit_is_busy_until_every_piece_of_work_lets_go() -> None:
     tenant = uuid4()
     await va.mark_busy(redis, tenant, VISIT, "turn")
     await va.mark_busy(redis, tenant, VISIT, "hooks")
-    assert await va.is_busy(redis, tenant, VISIT)
+    assert await va.read_busy(redis, tenant, VISIT) is True
     await va.clear_busy(redis, tenant, VISIT, "turn")
-    assert await va.is_busy(redis, tenant, VISIT)
+    assert await va.read_busy(redis, tenant, VISIT) is True
     await va.clear_busy(redis, tenant, VISIT, "hooks")
-    assert not await va.is_busy(redis, tenant, VISIT)
+    assert await va.read_busy(redis, tenant, VISIT) is not True
 
 
 async def test_busy_is_per_clinic_and_per_visit() -> None:
     redis = _Redis()
     tenant = uuid4()
     await va.mark_busy(redis, tenant, VISIT, "turn")
-    assert not await va.is_busy(redis, uuid4(), VISIT)
-    assert not await va.is_busy(redis, tenant, ACCOUNT)
+    assert await va.read_busy(redis, uuid4(), VISIT) is not True
+    assert await va.read_busy(redis, tenant, ACCOUNT) is not True
 
 
 async def test_a_mark_past_its_deadline_holds_nothing() -> None:
@@ -116,7 +116,7 @@ async def test_a_mark_past_its_deadline_holds_nothing() -> None:
     redis = _Redis()
     tenant = uuid4()
     await redis.zadd(va.busy_key(tenant, VISIT), {"dead-worker": 1.0})
-    assert not await va.is_busy(redis, tenant, VISIT)
+    assert await va.read_busy(redis, tenant, VISIT) is not True
 
 
 async def test_a_short_mark_never_shortens_a_longer_one() -> None:
@@ -148,7 +148,7 @@ async def test_everything_fails_open_and_quiet(redis) -> None:
     await va.mark_busy(redis, tenant, VISIT, "turn")
     await va.clear_busy(redis, tenant, VISIT, "turn")
     await va.mark_merged(redis, tenant, VISIT, ACCOUNT)
-    assert await va.is_busy(redis, tenant, VISIT) is False
+    assert (await va.read_busy(redis, tenant, VISIT) is True) is False
     assert await va.merged_into(redis, tenant, VISIT) is None
 
 
@@ -401,7 +401,7 @@ async def test_inbound_turn_holds_the_visit_and_always_lets_go(db, _worker, monk
         return True
 
     async def _persist(**kwargs):
-        seen.append(await va.is_busy(redis, tenant.id, VISIT))
+        seen.append(await va.read_busy(redis, tenant.id, VISIT) is True)
         return _ReplyContext(
             channel="brain_message",
             conversation_id=visit_conv.id,
@@ -411,7 +411,7 @@ async def test_inbound_turn_holds_the_visit_and_always_lets_go(db, _worker, monk
         )
 
     async def _turn(reply, *, redis=None):
-        seen.append(await va.is_busy(redis, tenant.id, VISIT))
+        seen.append(await va.read_busy(redis, tenant.id, VISIT) is True)
         raise RuntimeError("synthetic turn failure")
 
     monkeypatch.setattr(inbound, "_admit_portal_message", _admit)
@@ -421,7 +421,7 @@ async def test_inbound_turn_holds_the_visit_and_always_lets_go(db, _worker, monk
     with pytest.raises(RuntimeError):
         await tasks.process_brain_message_inbound({"redis": redis}, str(tenant.id), VISIT, "oi")
     assert seen == [True, True]
-    assert not await va.is_busy(redis, tenant.id, VISIT)
+    assert await va.read_busy(redis, tenant.id, VISIT) is not True
 
 
 # --- a visit job that arrives after (or during) the merge ------------------------------
@@ -457,7 +457,7 @@ async def test_message_queued_after_the_merge_goes_to_the_account(db, _worker, m
     assert routed == [(ACCOUNT, account.id)]
     async with db() as session:
         assert await session.scalar(select(Patient).where(Patient.external_id == VISIT)) is None
-    assert not await va.is_busy(redis, tenant.id, VISIT)
+    assert await va.read_busy(redis, tenant.id, VISIT) is not True
 
 
 async def test_message_during_a_waiting_merge_stays_in_the_visit(db, _worker, monkeypatch) -> None:
@@ -500,7 +500,7 @@ async def test_open_of_a_merged_visit_does_nothing(db, _worker, monkeypatch) -> 
     assert await _count(db, Patient) == 0
     assert await _count(db, Conversation) == 0
     assert await _count(db, ProcessedEvent) == 0
-    assert not await va.is_busy(redis, tenant.id, VISIT)
+    assert await va.read_busy(redis, tenant.id, VISIT) is not True
 
 
 async def test_enter_of_a_merged_visit_does_nothing(db, _worker, monkeypatch) -> None:
@@ -517,7 +517,7 @@ async def test_enter_of_a_merged_visit_does_nothing(db, _worker, monkeypatch) ->
     monkeypatch.setattr(open_job, "_brain_message_entry_decision", _must_not_decide)
     await tasks.process_brain_message_enter({"redis": redis}, str(tenant.id), VISIT)
     assert await _count(db, Message) == 3
-    assert not await va.is_busy(redis, tenant.id, VISIT)
+    assert await va.read_busy(redis, tenant.id, VISIT) is not True
 
 
 # --- the post-booking hooks job holds the visit too (E4) -------------------------------
@@ -539,7 +539,7 @@ async def test_post_booking_hooks_hold_the_visit_until_they_finish(
     )
     ((name, args, kwargs),) = redis.jobs
     assert name == "run_post_booking_hooks"
-    assert await va.is_busy(redis, tenant.id, VISIT)
+    assert await va.read_busy(redis, tenant.id, VISIT) is True
 
     # The code turn is over, the hooks job (the Pix "after", the e-mails) is not: wait.
     with pytest.raises(Retry):
@@ -547,7 +547,7 @@ async def test_post_booking_hooks_hold_the_visit_until_they_finish(
 
     monkeypatch.setattr(post_booking, "async_session_factory", db)
     await post_booking.run_post_booking_hooks({"redis": redis}, *args, **kwargs)
-    assert not await va.is_busy(redis, tenant.id, VISIT)
+    assert await va.read_busy(redis, tenant.id, VISIT) is not True
 
     await tasks.merge_brain_message_visit(_merge_ctx(redis), str(tenant.id), VISIT, ACCOUNT)
     assert await _count(db, Patient) == 1
@@ -563,7 +563,7 @@ async def test_post_booking_enqueue_failure_lets_the_visit_go() -> None:
     redis = _QueueDown()
     tenant = uuid4()
     await post_booking.enqueue_post_booking_hooks(redis, tenant, uuid4(), "flow", portal_ref=VISIT)
-    assert not await va.is_busy(redis, tenant, VISIT)
+    assert await va.read_busy(redis, tenant, VISIT) is not True
 
 
 async def test_post_booking_without_a_portal_visit_marks_nothing() -> None:

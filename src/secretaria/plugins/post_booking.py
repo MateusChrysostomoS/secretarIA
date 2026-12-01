@@ -80,7 +80,13 @@ async def enqueue_post_booking_hooks(
     busy: dict[str, str] = {}
     if portal_ref is not None:
         busy = {"portal_ref": portal_ref, "busy_member": f"hooks:{uuid4().hex}"}
-        await visit_activity.mark_busy(redis, tenant_id, portal_ref, busy["busy_member"])
+        await visit_activity.mark_busy(
+            redis,
+            tenant_id,
+            portal_ref,
+            busy["busy_member"],
+            ttl=visit_activity.QUEUED_BUSY_TTL_SECONDS,
+        )
     try:
         await redis.enqueue_job(
             "run_post_booking_hooks", str(tenant_id), str(appointment_id), source, **busy

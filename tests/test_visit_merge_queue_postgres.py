@@ -260,3 +260,46 @@ async def test_forced_join_carries_the_flow_in_progress_on_real_postgres(
     assert "qual é o seu CPF?" in bodies and "oi" not in bodies
     assert await redis.get(f"payer_pending:{tenant.id}:{account_conversation_id}") is not None
     assert await redis.get(f"payer_pending:{tenant.id}:{conversation.id}") is None
+
+
+@needs_pg
+async def test_a_second_job_whose_precheck_preceded_the_first_commit_changes_nothing(
+    maker, monkeypatch
+) -> None:
+    """TASK-107 S3 (H1) on real Postgres: job 2 has done its pre-check (row `waiting`) when job 1
+    runs the whole adoption and commits; job 2 then takes the row lock. It must read the row
+    AFTER the lock: `adopted` stays, the conversation's step stays, nothing is said."""
+    from secretaria.models import FlowState
+    from secretaria.services import visit_activity as va
+    from tests.test_visit_merge import _JoinRedis
+
+    tenant, patient, conversation = await _visit(maker, monkeypatch)
+    async with maker() as session:
+        (await session.get(Conversation, conversation.id)).flow_state = FlowState.AWAITING_DEPOSIT
+        await session.commit()
+    redis = _JoinRedis()
+    ran: list[bool] = []
+    real = va.mark_merge_starting
+
+    async def first_job_commits_here(redis_, tenant_id, external_id, token="manual"):
+        out = await real(redis_, tenant_id, external_id, token)
+        if not ran:
+            ran.append(True)
+            await tasks.merge_brain_message_visit(_ctx(redis), str(tenant.id), VISIT, ACCOUNT)
+        return out
+
+    monkeypatch.setattr(va, "mark_merge_starting", first_job_commits_here)
+    await tasks.merge_brain_message_visit(_ctx(redis), str(tenant.id), VISIT, ACCOUNT)
+
+    assert ran == [True]
+    async with maker() as session:
+        row = await session.scalar(select(PortalVisitMerge))
+        saved = await session.get(Conversation, conversation.id)
+        said = await session.scalar(
+            select(func.count())
+            .select_from(Message)
+            .where(Message.conversation_id == conversation.id)
+        )
+    assert (row.state, row.outcome, row.after_state) == ("merged", "adopted", None)
+    assert saved.flow_state == FlowState.AWAITING_DEPOSIT
+    assert said == 1  # the one message the fixture wrote: no menu, no greeting

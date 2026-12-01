@@ -470,7 +470,7 @@ async def test_failed_opening_after_the_join_retries_only_the_opening(
     assert await _count(db, ProcessedEvent) == 0
     async with db() as session:
         row = await session.scalar(select(PortalVisitMerge))
-        assert (row.state, row.wait_reason) == ("merged", "after_pending")
+        assert (row.state, row.after_state) == ("merged", "pending")
     # the visit is already gone: the join is not redone
     assert await _count(db, Patient) == (1 if stage == "menu" else 0)
     await tasks.merge_brain_message_visit(_ctx(), str(tenant.id), VISIT, ACCOUNT)

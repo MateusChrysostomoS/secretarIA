@@ -10,9 +10,10 @@ COORDINATION, never the source of truth: the durable fact "V was joined into A" 
     turn, a post-booking hooks job, an open/enter job) and a deadline by Redis's own clock,
     the same discipline as the "digitando..." automation flag (`services/typing_indicator.py`):
     a dead worker's member simply lapses, it never holds a visit forever.
-  * STARTING - a short mark ("the merge transaction is about to run", ~60 s) the merge job
-    writes BEFORE it re-reads BUSY. A visit job that sees it steps back and retries in a
-    couple of seconds, so no message is written into a visit while it is being joined.
+  * STARTING - a short mark ("the merge transaction is about to run", ~60 s), one member per
+    merge job (its own token; each job removes only its own), written BEFORE the job re-reads
+    BUSY. A visit job that sees it steps back and retries in a couple of seconds, so no message
+    is written into a visit while it is being joined.
   * MERGED - "this visit WAS merged into that account" (a plain string, kept for days). It is
     written only AFTER the merge committed - a cache that saves a visit job a database read,
     never an authority (the row decides).
@@ -47,6 +48,10 @@ REDIS_BUDGET_SECONDS = 0.2
 # A piece of work holds the visit at most this long: arq's default job timeout, so a mark
 # never outlives the job that took it by more than the moment arq needs to cancel it.
 BUSY_TTL_SECONDS = 300
+# The hooks job's mark, taken when the job is ENQUEUED: a queue that takes minutes must not let it
+# lapse before the job even starts (the job renews it with `BUSY_TTL_SECONDS` when it begins and
+# lets go at the end). S3, L4.
+QUEUED_BUSY_TTL_SECONDS = 900
 # Long enough for any message that was still queued when the merge ran.
 MERGED_TTL_SECONDS = 3 * 24 * 3600
 
@@ -152,42 +157,45 @@ async def read_busy(redis, tenant_id, external_id: str) -> bool | None:
         return None
 
 
-async def is_busy(redis, tenant_id, external_id: str) -> bool:
-    """Held right now? An unreadable mark reads as "no" (fail open) - the visit side's view;
-    the merge asks `read_busy` and waits on None."""
-    return await read_busy(redis, tenant_id, external_id) is True
+async def mark_merge_starting(redis, tenant_id, external_id: str, token: str = "manual") -> bool:
+    """Write the short "the merge is about to run" mark, OWNED by `token` (the job's own).
 
-
-async def mark_merge_starting(redis, tenant_id, external_id: str) -> bool:
-    """Write the short "the merge is about to run" mark. False when it could not be written."""
+    The mark is a set of owners like the busy mark: two merge jobs of the same visit (the route
+    enqueues without a lock, the sweep and the state route push too) each add their own member,
+    and each removes ONLY its own - the loser of the row lock leaving never takes the winner's
+    mark with it (S3, M1). False when it could not be written.
+    """
     if redis is None:
         return False
     try:
         async with asyncio.timeout(REDIS_BUDGET_SECONDS):
-            await redis.set(starting_key(tenant_id, external_id), "1", ex=STARTING_TTL_SECONDS)
+            await redis.eval(
+                _MARK, 1, starting_key(tenant_id, external_id), token, STARTING_TTL_SECONDS
+            )
         return True
     except Exception as exc:
         _failed("mark_starting", exc)
         return False
 
 
-async def clear_merge_starting(redis, tenant_id, external_id: str) -> None:
+async def clear_merge_starting(redis, tenant_id, external_id: str, token: str = "manual") -> None:
+    """Remove the mark of THIS owner (`token`) - never another job's."""
     if redis is None:
         return
     try:
         async with asyncio.timeout(REDIS_BUDGET_SECONDS):
-            await redis.delete(starting_key(tenant_id, external_id))
+            await redis.zrem(starting_key(tenant_id, external_id), token)
     except Exception as exc:
         _failed("clear_starting", exc)
 
 
 async def merge_starting(redis, tenant_id, external_id: str) -> bool:
-    """Is a merge of this visit about to run / running? Unreadable reads as "no"."""
+    """Is a merge of this visit about to run / running (any owner)? Unreadable reads as "no"."""
     if redis is None:
         return False
     try:
         async with asyncio.timeout(REDIS_BUDGET_SECONDS):
-            return bool(await redis.exists(starting_key(tenant_id, external_id)))
+            return bool(await redis.eval(_READ, 1, starting_key(tenant_id, external_id)))
     except Exception as exc:
         _failed("read_starting", exc)
         return False

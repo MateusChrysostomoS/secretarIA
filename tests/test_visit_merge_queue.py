@@ -971,7 +971,7 @@ async def test_a_visit_message_that_meets_the_starting_mark_retries_and_writes_n
     with pytest.raises(Retry):
         await tasks.process_brain_message_inbound({"redis": redis}, str(ctx.tenant.id), VISIT, "oi")
     assert persisted == []
-    assert not await va.is_busy(redis, ctx.tenant.id, VISIT)  # it let go of its own mark
+    assert await va.read_busy(redis, ctx.tenant.id, VISIT) is not True  # it let go of its own mark
 
     # the merge committed: the same message now goes to the ACCOUNT
     await va.clear_merge_starting(redis, ctx.tenant.id, VISIT)
@@ -988,7 +988,7 @@ async def test_open_and_enter_of_a_visit_step_back_while_the_merge_starts(db, _w
     run = getattr(tasks, f"process_brain_message_{job}")
     with pytest.raises(Retry):
         await run({"redis": redis}, str(ctx.tenant.id), VISIT)
-    assert not await va.is_busy(redis, ctx.tenant.id, VISIT)
+    assert await va.read_busy(redis, ctx.tenant.id, VISIT) is not True
 
 
 async def test_the_merged_cache_does_not_exist_while_waiting_nor_after_a_failure(
@@ -1304,7 +1304,7 @@ async def test_the_sweep_finishes_the_follow_up_of_a_merged_row_that_owes_it(db,
         tenant,
         state="merged",
         outcome="discarded",
-        wait_reason="after_pending",
+        after_state="pending",
         updated_at=datetime.now(UTC) - timedelta(minutes=2),
     )
     await sweep_portal_visit_merges({"redis": pool})
@@ -1348,11 +1348,11 @@ async def test_a_hooks_job_that_waited_in_the_queue_still_holds_the_visit_while_
     ((name, args, kwargs),) = redis.jobs
     # the job sat in the queue past the mark's life: the mark lapsed
     await redis.zadd(va.busy_key(ctx.tenant.id, VISIT), {kwargs["busy_member"]: 1.0})
-    assert not await va.is_busy(redis, ctx.tenant.id, VISIT)
+    assert await va.read_busy(redis, ctx.tenant.id, VISIT) is not True
     seen: list[bool] = []
 
     async def _hooks(ctx_, tenant_id, appointment_id, source="agent"):
-        seen.append(await va.is_busy(redis, ctx.tenant.id, VISIT))
+        seen.append(await va.read_busy(redis, ctx.tenant.id, VISIT) is True)
         # ... and a merge that fires now waits
         with pytest.raises(Retry):
             await tasks.merge_brain_message_visit(_ctx(redis), str(ctx.tenant.id), VISIT, ACCOUNT)
@@ -1361,7 +1361,7 @@ async def test_a_hooks_job_that_waited_in_the_queue_still_holds_the_visit_while_
     await post_booking.run_post_booking_hooks({"redis": redis}, *args, **kwargs)
 
     assert seen == [True]
-    assert not await va.is_busy(redis, ctx.tenant.id, VISIT)  # released at the end
+    assert await va.read_busy(redis, ctx.tenant.id, VISIT) is not True  # released at the end
 
 
 async def test_the_payment_promotion_marks_a_portal_visit_busy_for_its_hooks_job(db) -> None:
@@ -1376,7 +1376,7 @@ async def test_the_payment_promotion_marks_a_portal_visit_busy_for_its_hooks_job
         await fulfillment._enqueue_hooks(session, redis, tenant_row, appointment)
     ((name, _args, kwargs),) = redis.jobs
     assert name == "run_post_booking_hooks" and kwargs["portal_ref"] == VISIT
-    assert await va.is_busy(redis, tenant.id, VISIT)
+    assert await va.read_busy(redis, tenant.id, VISIT) is True
 
 
 async def test_the_payment_promotion_of_a_whatsapp_patient_marks_nothing(db) -> None:
@@ -1438,4 +1438,6 @@ def test_the_row_holds_no_personal_data() -> None:
         "requested_at",
         "updated_at",
         "merged_at",
+        "after_state",
+        "after_claimed_at",
     }

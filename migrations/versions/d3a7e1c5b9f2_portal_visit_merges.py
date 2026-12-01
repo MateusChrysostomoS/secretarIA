@@ -46,6 +46,9 @@ def upgrade() -> None:
             "updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
         ),
         sa.Column("merged_at", sa.DateTime(timezone=True), nullable=True),
+        # The post-commit step (the account's opening / menu): `pending` | `done` | NULL.
+        sa.Column("after_state", sa.String(length=16), nullable=True),
+        sa.Column("after_claimed_at", sa.DateTime(timezone=True), nullable=True),
         sa.UniqueConstraint("tenant_id", "visit_external_id", name="uq_portal_visit_merges_visit"),
     )
     op.create_index(

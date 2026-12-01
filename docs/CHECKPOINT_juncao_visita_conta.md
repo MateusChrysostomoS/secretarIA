@@ -4,7 +4,9 @@
 
 LOCAL, branch `task/TASK-107-juncao-visita` (worktree `C:/TECH/BRAIN-worktrees/TASK-107/secretarIA`), base `8753eb5`
 (= `integracao/103-104`). Sem push, sem deploy. **Com migração aditiva `d3a7e1c5b9f2`** (sobre `b7e2d4f6a8c1`).
-Etapa **S1** (núcleo) e etapa **S2** (modo forçado completo + proteções H01/H02/H03/H04/M01/M03/L01, commit seguinte; **sem migração nova**).
+Etapa **S1** (núcleo), etapa **S2** (modo forçado completo + proteções H01/H02/H03/H04/M01/M03/L01) e etapa **S3**
+(correções da revisão independente da S1: H1, M1-M5, L1-L4, L6). **A migração `d3a7e1c5b9f2` é uma só** (nunca foi
+aplicada em ambiente real): as colunas `after_state`/`after_claimed_at` da S3 entraram nela.
 Registro: `C:/TECH/BRAIN/tasks/TASK-107/` (brief `briefs/S1-secretaria-fila-adocao.md`, relatório
 `results/implementer-secretaria-S1.md`).
 
@@ -30,8 +32,9 @@ O Portal **não troca para a conta** enquanto a junção não terminou: pergunta
 
 Uma linha por `(clínica, visita)`; é a FONTE DA VERDADE de "V foi juntada em A". `state` = `waiting` | `merged`
 (`merging` nunca é gravado: é só o que a rota responde). `outcome` = `adopted` | `carried` | `discarded` | `absent`.
-`wait_reason` = último motivo de espera (códigos abaixo; numa linha `merged`, `after_pending` = o passo pós-commit —
-abertura/menu na conta — ainda está por fazer). `browser_completed_at`, `unreadable_since`, `failed_attempts`,
+`wait_reason` = último motivo de espera (códigos abaixo; só vale em linha `waiting`). `after_state` (`NULL` |
+`pending` | `done`) e `after_claimed_at` = o passo pós-commit (abertura/menu na conta) de uma linha `merged`, com
+reivindicação própria (S3, M3). `browser_completed_at`, `unreadable_since`, `failed_attempts`,
 `next_attempt_at` (recuo após falha), `requested_at`, `updated_at`, `merged_at`. Única `(tenant_id,
 visit_external_id)`; índice `(state, next_attempt_at)`. Sem nome, e-mail nem telefone. Entra na limpeza de pacientes
 da clínica (`services/tenant_patient_cleanup.py`).
@@ -63,20 +66,31 @@ os de worker valem até `FORCED_WORKER_CEILING_SECONDS` (330 s) contados desse i
 
 ## O job (`workers/portal/merge.py::merge_brain_message_visit`) e a varredura
 
-1. lê/faz upsert da linha; `merged` = fim (exceto `after_pending`); respeita `next_attempt_at`;
+1. lê/faz upsert da linha; `merged` = fim (exceto o passo pós-commit `pending`, que é reivindicado); respeita o recuo
+   (`queue.due`: só uma linha que FALHOU espera `next_attempt_at`);
 2. olhada barata sem lock; bloqueado → grava `wait_reason` e termina. Só `busy`/`busy_unknown` usam `Retry(defer=3)`,
    até `MERGE_BUSY_RETRIES`; o resto é da varredura e do empurrão da rota (`MERGE_MAX_TRIES` = 6);
-3. aperto de mão: grava a marca curta "junção começando" (`visit_merge_starting`, 60 s), relê "ocupada"; ocupada/
-   ilegível → remove a marca e espera;
-4. UMA transação: trava a linha (`FOR UPDATE SKIP LOCKED` — única serialização), reavalia os bloqueios de banco sob o
-   lock, adota/leva/descarta E grava a linha `merged`. Só depois do commit grava a marca `visit_merged V→A` (cache) e
-   remove a marca curta. Exceção: rollback, `failed_attempts += 1`, `next_attempt_at` (15 s, 60 s, 5 min, depois
-   15 min), log `error` só com o tipo da exceção; a linha continua `waiting`, nada é desviado;
-5. depois de descartar/levar (não adoção): abertura/menu na conta como antes, com retentativa própria
-   (`after_pending`).
+3. aperto de mão: grava a marca curta "junção começando" (60 s; um membro POR JOB, com o token do próprio job — cada
+   job remove só o seu, S3 M1), relê "ocupada"; ocupada/ilegível → espera;
+4. UMA transação, numa SESSÃO NOVA aberta depois da pré-checagem (S3 H1: nada do que a pré-checagem leu é reaproveitado):
+   trava a linha (`FOR UPDATE SKIP LOCKED` — única serialização), RELÊ a linha, a ficha de V, as de A e as conversas e
+   decide tudo (ainda `waiting`? qual regra? bloqueios? passo a levar? fatos a copiar?) com esses valores; linha já
+   `merged` = sai sem tocar em nada. Adota/leva/descarta E grava a linha `merged`. Só depois do commit grava a marca
+   `visit_merged V→A` (cache) e remove a marca curta;
+5. QUALQUER exceção do job (pré-checagem e aperto de mão inclusos, S3 M2): `failed_attempts += 1`, `next_attempt_at` (15 s,
+   60 s, 5 min, depois 15 min), log `error` só com o tipo da exceção; a linha continua `waiting`, nada é desviado.
+   Deadlock/serialização do Postgres (`40P01`/`40001`) = `Retry` curto (3 s, até 5 seguidos) SEM somar (S3 M4). Um pedido
+   novo do navegador (`browser_completed`) ou troca de conta zera `next_attempt_at` (a tentativa é imediata);
+6. depois de descartar/levar (não adoção): abertura/menu na conta como antes. É um estado PRÓPRIO da linha: quem vai
+   executar REIVINDICA (`claim_after`, UPDATE condicional, reivindicação some em 120 s); só o que reivindicou e enviou (ou
+   viu que já estava enviado) grava `done` (`finish_after`); falha solta a reivindicação (`release_after`) e o passo
+   continua `pending` (Retry curto, depois a varredura). Uma execução que não reivindicou não grava nada (S3 M3).
 
 Varredura `sweep_portal_visit_merges` (cron a cada 15 s no `arq_worker`): empurra as linhas `waiting` cujo recuo
-passou, as menos recentemente avaliadas primeiro (lote 20), e termina o `after_pending` de linhas `merged`.
+passou, as menos recentemente avaliadas primeiro (lote 20), e termina o passo `pending` de linhas `merged`. O ritmo da
+varredura (S3 L6) é o `next_attempt_at` que o job grava ao estacionar: espera do paciente (`flow`, `human`,
+`deposit_open`, `hold_payment`, `adjustment_pending`) = 60 s; `awaiting_browser` = 1 h; espera de worker = todo tick. O
+recuo NUNCA segura um empurrão (rota `merge-state`, pedido do navegador): só linha com falha real espera.
 
 ## Trabalho da visita (inbound/open/enter)
 
@@ -89,7 +103,8 @@ mensagem da conta A / open e enter não fazem nada. Falha de chave estrangeira n
 ## Marca "ocupada" (H04)
 
 `run_post_booking_hooks` renova a marca `hooks:<consulta>` ao COMEÇAR (o tempo de fila não conta; TTL = timeout do
-job). A promoção por pagamento (`fulfillment._enqueue_hooks`) passa o identificador do Portal quando o paciente é do
+job). A marca posta no ENFILEIRAMENTO dura 900 s (`QUEUED_BUSY_TTL_SECONDS`, S3 L4): fila de até 15 min não a deixa
+vencer antes de o job começar. A promoção por pagamento (`fulfillment._enqueue_hooks`) passa o identificador do Portal quando o paciente é do
 Portal.
 
 ## Modo forçado e proteções (S2)
@@ -146,6 +161,27 @@ pagamento/pergunta em andamento. Os bloqueios de paciente são ignorados; a leva
   simples (`EMAIL_INVALID_MESSAGE`, `EMAIL_CLAIM_RETRY_MESSAGE`, `EMAIL_PAUSED_MESSAGE`, `CODE_NOTICE_MESSAGE`)
   não vão para a conta.
 
+## Correções da revisão independente da S1 (S3)
+
+* **H1** — a transação da junção abre sessão nova depois da pré-checagem e decide só com o que lê depois do lock (vale
+  também para a levada forçada: passo, reservas, mensagens e chaves do pagador). Testes: `test_visit_merge_review_fixes.py`
+  (`test_h1_*`) + versão Postgres (`test_a_second_job_whose_precheck_preceded_the_first_commit_changes_nothing`).
+* **M1** marca "junção começando" com dono; **M2** toda exceção do job conta; **M3** `after_state`/`after_claimed_at`;
+  **M4** pedido do navegador zera o recuo, deadlock = retry curto; **M5** adoção de visita parada em passo de identidade
+  volta a `IDLE`; **L1** a rota `merge-state` só escreve UPDATE condicional (`WHERE state='waiting'`) e só quando o valor
+  muda; **L2** `merged/absent` só se a visita não está ocupada; **L3** ficha com mensagem de saída de humano ou
+  `reminder_opt_out` não é vazia; **L4** marca do job de avisos na fila dura 900 s; **L6** ritmo da varredura por tipo de espera.
+* **Aceitos sem mudança:** **L3 (parte)** — trabalho em voo do lado da CONTA (aberta em outra aba) quando a ficha vazia
+  dela é apagada na adoção: o job da conta falha por chave estrangeira e é reexecutado; baixa probabilidade, sem perda de
+  dado do paciente. **L5** — `max_tries=40` nos três jobs da visita: o arq só reexecuta em `Retry` ou morte do worker, uma
+  exceção comum não é reexecutada. **L7** — pedido de estado para OUTRA conta com a linha já `merged` responde `merged` (a
+  visita não existe mais).
+* **Anexo (M01) em produção:** o worker NÃO tem credenciais do armazenamento por desenho, então o caminho real é "a
+  mensagem fica sem o arquivo e o paciente é pedido para reenviar"; mover o arquivo só funcionaria se o worker ganhasse as
+  variáveis `ATTACHMENTS_R2_*` (decisão de infraestrutura, fora desta tarefa).
+* Limpeza: `visit_activity.is_busy` removida (sem chamador); `_Done` e `Executed` unificadas; `lock_visit`/`IDENTITY_STATES`
+  públicos em `visit_merge`.
+
 ## O que NÃO foi feito / ficou diferente
 
 Ver o relatório `tasks/TASK-107/results/implementer-secretaria-S2.md`. Resumo: o anexo só é movido se o worker tiver
@@ -157,6 +193,7 @@ estrito do M01, agora um teste normal.
 `tests/test_visit_merge_queue.py` (estado, rotas, adoção, Regra B, forçado, nada desviado, varredura, H04, migração),
 `tests/test_visit_merge_continuation.py` (continuação real: toque no Pix, CPF, promoção real + junção quieta),
 `tests/test_visit_merge_forced.py` (S2: continuações reais do modo forçado - CPF, outro horário, ponteiro do Pix "depois", botões do Pix, hook do Pix, anexo, aviso de pagamento, "Mudar e-mail", teto de 24 h),
+`tests/test_visit_merge_review_fixes.py` (S3: um teste por achado da revisão),
 `tests/test_visit_merge_queue_postgres.py` (opt-in `PAYMENTS_TEST_PG_URL`: UPDATE de `external_id` × INSERT
 concorrente; duas execuções → uma junção). Ajustados: `test_visit_merge*.py`, `test_visit_busy_merge.py` (o protocolo
 mudou; ver o relatório), `test_before_fulfillment.py`/`test_before_postgres_concurrency.py` (dublê do enfileirador

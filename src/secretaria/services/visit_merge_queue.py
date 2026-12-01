@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -55,6 +55,7 @@ from secretaria.models import (
     HandoverState,
     Message,
     MessageDirection,
+    MessageSender,
     Patient,
     PatientPaymentCustomer,
     PaymentAttentionItem,
@@ -72,6 +73,8 @@ from secretaria.models.pix_deposit import (
     FULFILLMENT_PROMOTING,
 )
 from secretaria.models.portal_visit_merge import (
+    AFTER_DONE,
+    AFTER_PENDING,
     OUTCOME_ABSENT,
     OUTCOME_ADOPTED,
     OUTCOME_CARRIED,
@@ -84,11 +87,14 @@ from secretaria.services.flow_router import reactivation_gap_minutes
 from secretaria.services.patient_context import as_utc
 from secretaria.services.payments.payer_data import ConversationKeyMove
 from secretaria.services.visit_merge import (
-    _IDENTITY_STATES,
-    _lock_visit,
+    IDENTITY_STATES,
+    WAIT_ADJUSTMENT_PENDING,
+    WAIT_DEPOSIT_OPEN,
+    WAIT_HOLD_PAYMENT,
     adjustment_count as _adjustment_count,
     delete_patient_trail,
     discard_visit,
+    lock_visit,
     owned_by as _owned_by_clause,
     payment_blockers,
 )
@@ -110,8 +116,12 @@ WAIT_HUMAN = "human"
 WAIT_AWAITING_BROWSER = "awaiting_browser"  # a "simple" visit is discarded only after the switch
 WAIT_ACCOUNT_CHANGED = "account_changed"  # the account got a record while we decided: re-evaluate
 WAIT_FAILING = "failing"  # `failed_attempts` reached the answer threshold
-# On a MERGED row: the post-commit step (opening / menu in the account) is still to be done.
-WAIT_AFTER_PENDING = "after_pending"
+
+# Waits that belong to the PATIENT (hours): the sweep looks at them once a minute; the state route
+# still pushes the job at once when the browser is open and the visit turns quiet.
+PATIENT_WAITS = frozenset(
+    {WAIT_FLOW, WAIT_HUMAN, WAIT_DEPOSIT_OPEN, WAIT_HOLD_PAYMENT, WAIT_ADJUSTMENT_PENDING}
+)
 
 WORKER_BLOCKERS = frozenset(
     {WAIT_BUSY, WAIT_BUSY_UNKNOWN, WAIT_PAID_UNCONFIRMED, WAIT_ADJUSTMENT_RESTORING}
@@ -129,11 +139,20 @@ FAILURE_BACKOFF_STEADY_SECONDS = 900
 # From this many failures on, the state route answers `waiting`, never `merging`: the patient
 # cannot be left staring at "carregando".
 FAILURES_BEFORE_WAITING_ANSWER = 3
+# The sweep's own pace (S3, L6): a visit waiting only for the PATIENT is looked at once a minute; a
+# "simple" visit still waiting for the browser (abandoned ones stay forever) once an hour. A
+# request that arrives (the route's push, `browser_completed`) is never held back by these.
+PATIENT_WAIT_RECHECK = timedelta(seconds=60)
+AWAITING_BROWSER_RECHECK = timedelta(hours=1)
+# The post-commit step's claim goes stale after this long (the claimant died).
+AFTER_CLAIM_TTL = timedelta(seconds=120)
+# A deadlock / serialization failure is a short retry, never a "real failure", this many in a row.
+TRANSIENT_RETRIES = 5
 
 ADOPTED_CONSENT_KIND = "visit_adopted"
 
 # The conversation steps that are NOT a patient flow in progress (they never block Rule B).
-_NOT_A_FLOW = frozenset({FlowState.IDLE, FlowState.MENU, FlowState.LLM}) | _IDENTITY_STATES
+_NOT_A_FLOW = frozenset({FlowState.IDLE, FlowState.MENU, FlowState.LLM}) | IDENTITY_STATES
 
 KIND_ABSENT = "absent"
 KIND_SIMPLE = "simple"
@@ -232,7 +251,28 @@ async def ensure_request(
         row.next_attempt_at = None
     if browser_completed and row.browser_completed_at is None:
         row.browser_completed_at = now
+        # The explicit request of the browser is the most important one: it is tried NOW, not
+        # after a back-off earned by earlier failures (S3, M4).
+        row.next_attempt_at = None
     return row
+
+
+def due(row: PortalVisitMerge, now: datetime) -> bool:
+    """May the JOB try this row now? A back-off (`next_attempt_at`) only holds a row that FAILED:
+    `next_attempt_at` is also the sweep's pace for waiting rows (S3, L6), which must never hold
+    back a push of the state route or the browser's request."""
+    return (
+        not row.failed_attempts or row.next_attempt_at is None or as_utc(row.next_attempt_at) <= now
+    )
+
+
+def wait_recheck(reason: str | None, now: datetime) -> datetime | None:
+    """When the sweep should look at a row parked for `reason` again (None: every tick)."""
+    if reason == WAIT_AWAITING_BROWSER:
+        return now + AWAITING_BROWSER_RECHECK
+    if reason in PATIENT_WAITS:
+        return now + PATIENT_WAIT_RECHECK
+    return None
 
 
 def backoff_seconds(failed_attempts: int) -> int:
@@ -266,12 +306,12 @@ async def classify(
 ) -> Plan:
     """Decide what merging this row means NOW. With `lock` the visit's and the account's
     records are locked FOR UPDATE (Postgres) in this order - the visit's first."""
-    visit, conversations = await _lock_visit(session, tenant_id, row.visit_external_id, lock=lock)
+    visit, conversations = await lock_visit(session, tenant_id, row.visit_external_id, lock=lock)
     if visit is None:
         return Plan(KIND_ABSENT)
     if is_simple_visit(visit):
         return Plan(KIND_SIMPLE, visit, conversations)
-    account, account_conversations = await _lock_visit(
+    account, account_conversations = await lock_visit(
         session, tenant_id, row.into_external_id, lock=lock
     )
     if account is None:
@@ -296,6 +336,8 @@ async def account_is_empty(
     """
     if account.lgpd_accepted or account.lgpd_accepted_at is not None:
         return False
+    if account.reminder_opt_out:  # a choice the patient made: not an empty record (S3, L3)
+        return False
     if any(c.handover_state == HandoverState.HUMAN_ACTIVE for c in conversations):
         return False
     conversation_ids = [c.id for c in conversations]
@@ -312,7 +354,12 @@ async def account_is_empty(
             .select_from(Message)
             .where(
                 Message.conversation_id.in_(conversation_ids),
-                or_(Message.direction == MessageDirection.INBOUND, Message.attachment.is_not(None)),
+                or_(
+                    Message.direction == MessageDirection.INBOUND,
+                    Message.attachment.is_not(None),
+                    # something a PERSON of the clinic wrote to this record (S3, L3)
+                    Message.sender == MessageSender.HUMAN,
+                ),
             )
         )
         if written:
@@ -390,8 +437,10 @@ def _owned_by(model, visit: Patient, conversation_ids: list[UUID]):
 async def _worker_db_blockers(
     session: AsyncSession, tenant_id: UUID, visit: Patient, conversation_ids: list[UUID]
 ) -> list[str]:
-    """The database half of the worker blockers: money still being confirmed, a difference
-    Pix's old slot being restored."""
+    """The database half of the worker blockers: money still being confirmed (a paid charge
+    not yet promoted, or promoted with its "garantida" notice still to go) and a service-change
+    difference whose old slot is being restored. Both mean a worker is still going to WRITE to
+    the visit's rows."""
     out: list[str] = []
     paid_unconfirmed = await session.scalar(
         select(func.count())
@@ -499,13 +548,61 @@ async def visit_merge_blockers(
 # --- the state route ----------------------------------------------------------------------
 
 
-def mark_absent(row: PortalVisitMerge, now: datetime) -> None:
-    row.state = STATE_MERGED
-    row.outcome = OUTCOME_ABSENT
-    row.merged_at = now
-    row.updated_at = now
-    row.wait_reason = None
-    row.next_attempt_at = None
+def _detached(row: PortalVisitMerge) -> PortalVisitMerge:
+    """A plain copy of the row that is NEVER attached to a session. The blockers write their notes
+    (`unreadable_since`) on the row they are given; handing them this copy keeps a poll from
+    rewriting the real row every 4 s (S3, L1) - the poll writes only what changed, below."""
+    return PortalVisitMerge(
+        id=row.id,
+        tenant_id=row.tenant_id,
+        visit_external_id=row.visit_external_id,
+        into_external_id=row.into_external_id,
+        state=row.state,
+        outcome=row.outcome,
+        wait_reason=row.wait_reason,
+        browser_completed_at=row.browser_completed_at,
+        unreadable_since=row.unreadable_since,
+        failed_attempts=row.failed_attempts,
+        next_attempt_at=row.next_attempt_at,
+        requested_at=row.requested_at,
+        updated_at=row.updated_at,
+    )
+
+
+def _same_instant(a: datetime | None, b: datetime | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    return as_utc(a) == as_utc(b)
+
+
+async def _write_if_waiting(session: AsyncSession, row_id: UUID, **values) -> bool:
+    """The route's ONLY way to write the row: a conditional UPDATE that touches a row still
+    `waiting` and nothing else - never the `outcome` of a row the job just merged, never its
+    follow-up step. False when the row is no longer waiting (the job got there first)."""
+    result = await session.execute(
+        update(PortalVisitMerge)
+        .where(PortalVisitMerge.id == row_id, PortalVisitMerge.state == STATE_WAITING)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    return bool(result.rowcount)
+
+
+async def _note_wait(
+    session: AsyncSession,
+    row: PortalVisitMerge,
+    seen: PortalVisitMerge,
+    wait_reason: str | None,
+    now: datetime,
+) -> None:
+    """Record what the poll saw - the wait reason, the unreadable-mark note - ONLY if it changed."""
+    values: dict = {}
+    if wait_reason != row.wait_reason:
+        values["wait_reason"] = wait_reason
+    if not _same_instant(seen.unreadable_since, row.unreadable_since):
+        values["unreadable_since"] = seen.unreadable_since
+    if values:
+        await _write_if_waiting(session, row.id, updated_at=now, **values)
 
 
 async def answer_merge_state(
@@ -519,35 +616,55 @@ async def answer_merge_state(
 ) -> StateAnswer:
     """The answer to brain-api's poll (every 4 s per waiting visit): cheap, no lock.
 
-    Order: upsert the row; already merged; visit has no record here (merged, `absent`); visit
-    never accepted the terms (`none`: the Portal switches at once, as before); blockers
-    (`waiting`); quiet (`merging`, and the caller nudges the queue) - except that after
-    `FAILURES_BEFORE_WAITING_ANSWER` real failures it answers `waiting`. Commits.
+    Order: upsert the row; already merged; visit has no record here (merged, `absent` - unless a
+    job of the visit may be creating it right now: then `waiting`); visit never accepted the terms
+    (`none`: the Portal switches at once, as before); blockers (`waiting`); quiet (`merging`, and
+    the caller nudges the queue) - except that after `FAILURES_BEFORE_WAITING_ANSWER` real
+    failures it answers `waiting`. Commits.
+
+    S3 (L1): a poll WRITES only what changed, and only as a conditional UPDATE of a row that is
+    still `waiting` - the job may merge it between the read and the write, and its `outcome` and
+    follow-up step are never the route's to touch.
     """
     now = now or datetime.now(UTC)
     row = await ensure_request(session, tenant_id, visit_external_id, into_external_id, now=now)
+    await session.commit()
     if row.state == STATE_MERGED:
-        await session.commit()
         return StateAnswer("merged")
+    seen = _detached(row)
     plan = await classify(session, tenant_id, row, lock=False)
     if plan.kind == KIND_ABSENT:
-        mark_absent(row, now)
+        # S3 (L2): "no record yet" is `merged/absent` only when no job of the visit may be creating
+        # that record this very moment (an `open` / inbound reads the row first, then writes).
+        blocker = await busy_blocker(redis, seen, now)
+        if blocker is not None:
+            await _note_wait(session, row, seen, blocker, now)
+            await session.commit()
+            return StateAnswer("waiting")
+        await _write_if_waiting(
+            session,
+            row.id,
+            state=STATE_MERGED,
+            outcome=OUTCOME_ABSENT,
+            merged_at=now,
+            updated_at=now,
+            wait_reason=None,
+            next_attempt_at=None,
+        )
         await session.commit()
-        return StateAnswer("merged")
+        return StateAnswer("merged")  # (or the job merged it first: merged either way)
     if plan.kind == KIND_SIMPLE:
-        await session.commit()
         return StateAnswer("none")
-    blockers = await visit_merge_blockers(session, redis, row, plan, now=now)
+    blockers = await visit_merge_blockers(session, redis, seen, plan, now=now)
     if blockers:
-        row.wait_reason = blockers[0]
-        row.updated_at = now
+        await _note_wait(session, row, seen, blockers[0], now)
         await session.commit()
         return StateAnswer("waiting")
     if row.failed_attempts >= FAILURES_BEFORE_WAITING_ANSWER:
-        row.wait_reason = WAIT_FAILING
-        row.updated_at = now
+        await _note_wait(session, row, seen, WAIT_FAILING, now)
         await session.commit()
         return StateAnswer("waiting")
+    await _note_wait(session, row, seen, row.wait_reason, now)
     await session.commit()
     return StateAnswer("merging", push=True)
 
@@ -559,6 +676,7 @@ async def answer_merge_state(
 class Executed:
     outcome: str
     needs_after: bool  # the account still has to be greeted / shown the menu (post-commit)
+    into: str = ""  # the account the visit was joined into (set by the job after the plan ran)
 
 
 class AccountChanged(Exception):
@@ -590,6 +708,13 @@ async def adopt_visit(
             session, account.id, [conversation.id for conversation in plan.account_conversations]
         )
         await session.flush()
+    # S3 (M5): a visit parked on its OWN identity (waiting for an e-mail, a code, a name) has no
+    # step worth keeping in an account whose address is already proven: the conversation goes back
+    # to rest, nothing else of it is touched (the entry trigger stays mute on an identity step).
+    for conversation in plan.conversations:
+        if conversation.flow_state in IDENTITY_STATES:
+            conversation.flow_state = FlowState.IDLE
+            conversation.flow_step = None
     visit.external_id = into
     try:
         await session.flush()
@@ -662,7 +787,9 @@ def _mark_merged(row: PortalVisitMerge, outcome: str, now: datetime, *, needs_af
     row.outcome = outcome
     row.merged_at = now
     row.updated_at = now
-    row.wait_reason = WAIT_AFTER_PENDING if needs_after else None
+    row.wait_reason = None
+    row.after_state = AFTER_PENDING if needs_after else None
+    row.after_claimed_at = None
     row.failed_attempts = 0
     row.next_attempt_at = None
     row.unreadable_since = None
@@ -689,8 +816,65 @@ async def execute_plan(
     return await carry_or_discard_visit(session, row, plan, now=now, payer_moves=payer_moves)
 
 
-async def mark_after_done(session: AsyncSession, row_id: UUID) -> None:
-    row = await session.get(PortalVisitMerge, row_id)
-    if row is not None and row.wait_reason == WAIT_AFTER_PENDING:
-        row.wait_reason = None
-        row.updated_at = datetime.now(UTC)
+async def claim_after(session: AsyncSession, row_id: UUID, now: datetime) -> datetime | None:
+    """Claim the post-commit step of a MERGED row: a conditional UPDATE (`after_state='pending'`
+    and no live claim). Returns the claim's instant (the claimant's proof), or None when the step
+    is not pending or somebody holds it. Commits. S3 (M3)."""
+    stale = now - AFTER_CLAIM_TTL
+    result = await session.execute(
+        update(PortalVisitMerge)
+        .where(
+            PortalVisitMerge.id == row_id,
+            PortalVisitMerge.state == STATE_MERGED,
+            PortalVisitMerge.after_state == AFTER_PENDING,
+            or_(
+                PortalVisitMerge.after_claimed_at.is_(None),
+                PortalVisitMerge.after_claimed_at < stale,
+            ),
+        )
+        .values(after_claimed_at=now, updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    return now if result.rowcount else None
+
+
+async def finish_after(
+    session: AsyncSession, row_id: UUID, claimed_at: datetime, now: datetime
+) -> bool:
+    """`done` - written only by the claimant (its `claimed_at` is still the row's) that SENT the
+    step or confirmed it had been sent. Commits."""
+    result = await session.execute(
+        update(PortalVisitMerge)
+        .where(
+            PortalVisitMerge.id == row_id,
+            PortalVisitMerge.after_state == AFTER_PENDING,
+            PortalVisitMerge.after_claimed_at == claimed_at,
+        )
+        .values(after_state=AFTER_DONE, after_claimed_at=None, updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    return bool(result.rowcount)
+
+
+async def release_after(
+    session: AsyncSession, row_id: UUID, claimed_at: datetime, now: datetime
+) -> None:
+    """The claimant failed: let the claim go (the step stays `pending`, the sweep or the job's own
+    Retry does it again) and count the failure. Commits."""
+    await session.execute(
+        update(PortalVisitMerge)
+        .where(
+            PortalVisitMerge.id == row_id,
+            PortalVisitMerge.after_state == AFTER_PENDING,
+            PortalVisitMerge.after_claimed_at == claimed_at,
+        )
+        .values(
+            after_claimed_at=None,
+            failed_attempts=PortalVisitMerge.failed_attempts + 1,
+            updated_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
