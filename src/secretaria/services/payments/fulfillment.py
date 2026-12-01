@@ -69,24 +69,44 @@ def _aware(value: datetime) -> datetime:
 async def _tell_patient(
     session: AsyncSession, tenant: Tenant, deposit: PixDeposit, text: str
 ) -> bool:
-    """Best-effort notice to the patient of `deposit`. True when it was delivered."""
-    if deposit.patient_id is None:
-        return False
-    patient = await session.get(Patient, deposit.patient_id)
-    if patient is None or patient.tenant_id != tenant.id:
-        return False
-    try:
-        await notify.deliver(
-            session,
-            tenant,
-            patient,
-            [notify.Text(text)],
-            conversation_id=deposit.conversation_id,
-        )
-    except notify.DeliveryError as exc:
-        logger.warning("payment_notice_undeliverable", code=exc.code, tenant_id=str(tenant.id))
-        return False
-    return True
+    """Best-effort notice to the patient of `deposit`. True when it was delivered.
+
+    TASK-107 (M03): the charge is RE-READ right before the send and the notice goes to the
+    patient and conversation it names NOW. The in-memory copy a promotion carries can be older
+    than a join of a Portal visit into an account (the consultation, the charge and the
+    conversation moved, the visit's were deleted); sending to the stale ones would fail - and,
+    with a second run already having concluded the charge, nobody would send it again. When the
+    send fails and the charge now names another conversation, it is tried ONCE more there before
+    the caller gives the claim back.
+    """
+    tried: tuple | None = None
+    for _attempt in (1, 2):
+        try:
+            await session.refresh(deposit)
+        except Exception as exc:  # noqa: BLE001 - keep what we have rather than lose the notice
+            logger.warning("payment_notice_refresh_failed", error_type=type(exc).__name__)
+        target = (deposit.patient_id, deposit.conversation_id)
+        if target == tried or deposit.patient_id is None:
+            return False
+        tried = target
+        patient = await session.get(Patient, deposit.patient_id)
+        if patient is None or patient.tenant_id != tenant.id:
+            continue
+        try:
+            await notify.deliver(
+                session,
+                tenant,
+                patient,
+                [notify.Text(text)],
+                conversation_id=deposit.conversation_id,
+            )
+        except notify.DeliveryError as exc:
+            logger.warning(
+                "payment_notice_undeliverable", code=exc.code, tenant_id=str(tenant.id)
+            )
+            continue
+        return True
+    return False
 
 
 async def _send_once(
@@ -296,6 +316,47 @@ async def _retry_or_give_up(
     return "promotion_failed"
 
 
+async def _confirmation_text(
+    session: AsyncSession,
+    tenant: Tenant,
+    deposit: PixDeposit,
+    snapshot: booking_promotion.BookingSnapshot,
+    *,
+    late: bool,
+) -> str:
+    """The "consulta confirmada" notice of a promoted charge (also what the recovery re-sends)."""
+    patient = await session.get(Patient, deposit.patient_id) if deposit.patient_id else None
+    unit = await unit_booking.tenant_unit(session, tenant.id, snapshot.unit_id)
+    # TASK-083 follow-up: the doctor named in the confirmation and in the patient's link details.
+    professional_name = await unit_booking.professional_name(
+        session, tenant.id, snapshot.professional_id
+    )
+    return booking_promotion.confirmation_text(
+        tenant,
+        snapshot,
+        patient.name if patient else None,
+        late_reopened=late,
+        unit=unit,
+        professional_name=professional_name,
+    )
+
+
+async def resend_unsent_confirmation(
+    session: AsyncSession, tenant: Tenant, deposit: PixDeposit
+) -> str:
+    """TASK-107 (M03): a PAID `before` charge already concluded (`confirmed`) whose confirmation
+    notice was never delivered - the run that claimed it failed after another run had finished -
+    gets it now, in the conversation the charge names today. Same claim as the promotion
+    (`_send_once`): `sent`, `already` or `failed`; `skipped` when there is nothing to say."""
+    snapshot = booking_promotion.BookingSnapshot.from_deposit(deposit)
+    if snapshot is None:
+        return "skipped"
+    text = await _confirmation_text(
+        session, tenant, deposit, snapshot, late=deposit.resolved_at is not None
+    )
+    return await _send_once(session, tenant, deposit, text)
+
+
 async def _finish(
     session: AsyncSession,
     tenant: Tenant,
@@ -317,20 +378,7 @@ async def _finish(
         # Fired ONCE, by the call that created the appointment (a retry never re-fires them).
         await _enqueue_hooks(session, redis, tenant, appointment)
 
-    patient = await session.get(Patient, deposit.patient_id) if deposit.patient_id else None
-    unit = await unit_booking.tenant_unit(session, tenant.id, snapshot.unit_id)
-    # TASK-083 follow-up: the doctor named in the confirmation and in the patient's link details.
-    professional_name = await unit_booking.professional_name(
-        session, tenant.id, snapshot.professional_id
-    )
-    text = booking_promotion.confirmation_text(
-        tenant,
-        snapshot,
-        patient.name if patient else None,
-        late_reopened=late,
-        unit=unit,
-        professional_name=professional_name,
-    )
+    text = await _confirmation_text(session, tenant, deposit, snapshot, late=late)
     if await _send_once(session, tenant, deposit, text) == "failed":
         started = _promotion_started_at(deposit)
         if started is not None and datetime.now(UTC) - started < GIVE_UP_AFTER:

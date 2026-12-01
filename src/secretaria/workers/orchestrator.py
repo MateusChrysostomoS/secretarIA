@@ -424,7 +424,7 @@ async def _send_bot_reply_inner(reply: _ReplyContext, redis=None) -> None:
         return
 
     # A file arrived: the fixed receipt, behind the same entitlement gate.
-    if reply.attachment_received:
+    if reply.attachment_received or reply.attachment_lost:
         await _handle_attachment_received(reply, redis=redis)
         return
 

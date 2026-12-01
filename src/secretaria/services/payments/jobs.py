@@ -28,22 +28,24 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, null, select, update
+from sqlalchemy import and_, func, null, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.core.logging import get_logger
-from secretaria.models import Appointment, PaymentWebhookEvent, PixDeposit, Tenant
+from secretaria.models import Appointment, Patient, PaymentWebhookEvent, PixDeposit, Tenant
 from secretaria.models.appointment import LIVE_APPOINTMENT_STATUSES
 from secretaria.models.clinic_payment_account import PAYMENT_PROVIDERS
 from secretaria.models.payment_webhook_event import EVENT_RECEIVED
 from secretaria.models.pix_deposit import (
     DEPOSIT_TIMING_AFTER,
     DEPOSIT_TIMING_BEFORE,
+    FULFILLMENT_CONFIRMED,
     FULFILLMENT_NONE,
     FULFILLMENT_PROMOTING,
     PixDepositStatus,
 )
 from secretaria.services import tenant_config as cfg
+from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.payments import alerts, registry
 from secretaria.services.payments.db_utils import insert_ignore
 from secretaria.services.payments.provider import (
@@ -452,15 +454,27 @@ async def recover_paid_notices(
     processor sends NO notice when the payment found it cancelled/missing (it opens a clinic
     item instead), so the NULL marker there is not a lost notice (session 07, TASK-067).
     """
-    from secretaria.services.payments import deposit_lifecycle
+    from secretaria.services.payments import deposit_lifecycle, fulfillment
 
+    # `after`: the notice of a deposit paid on a consultation that already existed. `before`
+    # (TASK-107 M03): the confirmation of a promotion that was already concluded (`confirmed`)
+    # but never delivered - only for a Portal patient, whose conversation can move with a join
+    # (a WhatsApp notice outside its window is given up on purpose, see `fulfillment._finish`).
     ids = (
         await session.scalars(
             select(PixDeposit.id)
             .join(Appointment, Appointment.id == PixDeposit.appointment_id)
+            .outerjoin(Patient, Patient.id == PixDeposit.patient_id)
             .where(
                 PixDeposit.status == PixDepositStatus.PAID,
-                PixDeposit.deposit_timing == DEPOSIT_TIMING_AFTER,
+                or_(
+                    PixDeposit.deposit_timing == DEPOSIT_TIMING_AFTER,
+                    and_(
+                        PixDeposit.deposit_timing == DEPOSIT_TIMING_BEFORE,
+                        PixDeposit.fulfillment_status == FULFILLMENT_CONFIRMED,
+                        Patient.channel == CHANNEL_BRAIN_MESSAGE,
+                    ),
+                ),
                 PixDeposit.paid_notice_sent_at.is_(None),
                 Appointment.tenant_id == PixDeposit.tenant_id,
                 Appointment.status.in_(LIVE_APPOINTMENT_STATUSES),
@@ -489,9 +503,16 @@ async def recover_paid_notices(
                 and appointment is not None
                 and appointment.status in LIVE_APPOINTMENT_STATUSES
             ):
-                await deposit_lifecycle._notify_paid(session, tenant, deposit)
-                deposit.paid_notice_sent_at = now
-                sent += 1
+                if deposit.deposit_timing == DEPOSIT_TIMING_BEFORE:
+                    outcome = await fulfillment.resend_unsent_confirmation(
+                        session, tenant, deposit
+                    )
+                    if outcome == "sent":
+                        sent += 1
+                else:
+                    await deposit_lifecycle._notify_paid(session, tenant, deposit)
+                    deposit.paid_notice_sent_at = now
+                    sent += 1
             await session.commit()
         except Exception as exc:  # noqa: BLE001
             await session.rollback()

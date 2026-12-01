@@ -1166,17 +1166,14 @@ async def test_a_unique_violation_is_still_a_quiet_duplicate(db, _worker, monkey
     )  # no Retry, no error
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "TASK-107 S2 (M01): a file that arrives for a visit joined by RULE B is still redirected "
-        "to the account with the visit patient's storage prefix; S2 refuses/re-scopes it. "
-        "Adoption keeps the prefix valid (the patient UUID never changes)."
-    ),
-)
 async def test_an_attachment_for_a_visit_joined_by_rule_b_is_not_handed_over_with_a_foreign_prefix(
     db, _worker, monkeypatch
 ) -> None:
+    """TASK-107 S2 (M01), was the S1 `xfail`: a file that arrives (through the visit's own job,
+    the Redis mark path) for a visit joined by RULE B is filed under the ACCOUNT's prefix. The
+    full scenarios - the clinic cleanup, a storage that cannot copy - are in
+    test_visit_merge_forced.py."""
+    from secretaria.services import media_storage
     from secretaria.workers.portal import inbound
 
     ctx = await _scenario(db)
@@ -1189,13 +1186,25 @@ async def test_an_attachment_for_a_visit_joined_by_rule_b_is_not_handed_over_wit
         seen.append(attachment)
         return None
 
+    async def _copy(source, target):
+        return None
+
+    async def _forget(key):
+        return None
+
     monkeypatch.setattr(inbound, "_route_inbound_turn", _route)
-    visit_prefix = f"brain-message/{ctx.tenant.id}/{ctx.visit.id}/"
+    monkeypatch.setattr(media_storage, "copy_object", _copy)
+    monkeypatch.setattr(media_storage, "delete_object", _forget)
+    visit_prefix = media_storage.object_key_prefix(ctx.tenant.id, ctx.visit.id)
+    account_prefix = media_storage.object_key_prefix(ctx.tenant.id, ctx.account.id)
     attachment = {"r2_object_key": f"{visit_prefix}file.pdf", "filename": "file.pdf"}
     await tasks.process_brain_message_inbound(
         {"redis": redis}, str(ctx.tenant.id), VISIT, None, attachment=attachment
     )
-    assert all(a is None or not a["r2_object_key"].startswith(visit_prefix) for a in seen)
+    (filed,) = seen
+    assert filed is not None
+    assert filed["r2_object_key"].startswith(account_prefix)
+    assert not filed["r2_object_key"].startswith(visit_prefix)
 
 
 # --- a "simple" visit (never accepted the terms) ----------------------------------------------

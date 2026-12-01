@@ -46,6 +46,7 @@ from secretaria.services import visit_activity, visit_merge_queue as queue
 from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.entitlements_client import get_entitlements
 from secretaria.services.patient_context import as_utc
+from secretaria.services.payments.payer_data import ConversationKeyMove
 from secretaria.workers.portal.open import (
     _enter_ledger_key,
     _latest_message,
@@ -121,7 +122,7 @@ async def merge_brain_message_visit(
             await session.commit()  # unreadable_since, wait_reason
 
             # 4. the transaction.
-            executed = await _transaction(session, tenant_uuid, row_id, now)
+            executed = await _transaction(session, redis, tenant_uuid, row_id, now)
             if executed is None:
                 return
         finally:
@@ -170,10 +171,18 @@ def _maybe_retry(ctx: dict, blockers: list[str]) -> None:
         raise Retry(defer=visit_activity.MERGE_WAIT_DEFER_SECONDS)
 
 
-async def _transaction(session, tenant_uuid: UUID, row_id: UUID, now: datetime):
+async def _transaction(session, redis, tenant_uuid: UUID, row_id: UUID, now: datetime):
     """The one transaction of the join. Returns what happened, or None when nothing was done
-    (locked by another run, still blocked, the account changed, or it failed - all recorded)."""
+    (locked by another run, still blocked, the account changed, or it failed - all recorded).
+
+    TASK-107 H02: the Redis keys the visit's conversation holds for the payer ("this answer is
+    for consultation X", the value already given) are COPIED to the account's conversation before
+    the commit, the old ones forgotten after it, the new ones forgotten if the commit did not
+    happen. A copy that cannot be made is a real failure of this attempt (recorded, backed off):
+    the join does not go on without them.
+    """
     row = None
+    moves = ConversationKeyMove(redis, tenant_uuid)
     try:
         row = await session.scalar(
             select(PortalVisitMerge)
@@ -200,17 +209,20 @@ async def _transaction(session, tenant_uuid: UUID, row_id: UUID, now: datetime):
             if blockers:
                 await _park(session, row, blockers, now)
                 return None
-        executed = await queue.execute_plan(session, row, plan, now=now)
+        executed = await queue.execute_plan(session, row, plan, now=now, payer_moves=moves)
         into = row.into_external_id
         await session.commit()
+        await moves.finish()
         return _Done(executed.outcome, into, executed.needs_after)
     except queue.AccountChanged:
         # The account got a record with content meanwhile (rolled back): Rule B next time.
+        await moves.undo()
         row = await session.get(PortalVisitMerge, row_id)
         if row is not None:
             await _park(session, row, [queue.WAIT_ACCOUNT_CHANGED], now)
         return None
     except Exception as exc:
+        await moves.undo()
         await session.rollback()
         await _record_failure(row_id, tenant_uuid, exc, now)
         return None

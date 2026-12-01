@@ -464,7 +464,9 @@ async def test_carry_leaves_an_account_conversation_in_use_alone(db) -> None:
         body="oi",
     )
     async with db() as session:
-        (await session.get(Conversation, visit_conv.id)).flow_state = FlowState.AWAITING_DEPOSIT
+        # TASK-107 S2 (H03): a PAYMENT step of the visit is handed over even to a chat in use
+        # (tests/test_visit_merge_forced.py); the old rule below is for every OTHER step.
+        (await session.get(Conversation, visit_conv.id)).flow_state = FlowState.EDIT_BOOKING
         (await session.get(Conversation, account_conv.id)).flow_state = FlowState.MANAGE_BOOKING
         await session.commit()
     async with db() as session:
@@ -549,29 +551,53 @@ async def test_adjustment_hold_keeps_its_patient(db) -> None:
     assert hold.patient_id == account.id
 
 
-async def test_only_the_hold_a_deposit_pays_for_moves(db) -> None:
-    """M1: a stray live hold of the visit (an abandoned pick) is not pushed into the account's
-    conversation next to its own; it goes with the visit, as before."""
+async def _stray_hold(db, tenant, patient, conversation, appointment) -> BookingHold:
+    async with db() as session:
+        hold = BookingHold(
+            tenant_id=tenant.id,
+            patient_id=patient.id,
+            conversation_id=conversation.id,
+            start_at=appointment.start_at + timedelta(hours=1),
+            end_at=appointment.start_at + timedelta(hours=2),
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+        )
+        session.add(hold)
+        await session.commit()
+        return hold
+
+
+async def test_a_live_stray_hold_of_the_visit_follows_it_into_the_account(db) -> None:
+    """TASK-107 S2 (H01), was M1: the visit's live reservation (an abandoned pick, any phase) is
+    the patient's choice kept for the answer they are about to give - it moves to the account's
+    conversation and patient instead of going away with the visit."""
     tenant = await _tenant(db)
     visit, visit_conv = await _portal_patient(db, tenant, VISIT)
-    await _portal_patient(db, tenant, ACCOUNT)
+    account, account_conv = await _portal_patient(db, tenant, ACCOUNT)
     appointment = await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
-    async with db() as session:
-        session.add(
-            BookingHold(
-                tenant_id=tenant.id,
-                patient_id=visit.id,
-                conversation_id=visit_conv.id,
-                start_at=appointment.start_at + timedelta(hours=1),
-                end_at=appointment.start_at + timedelta(hours=2),
-                expires_at=datetime.now(UTC) + timedelta(minutes=10),
-            )
-        )
-        await session.commit()
+    stray = await _stray_hold(db, tenant, visit, visit_conv, appointment)
     async with db() as session:
         await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
         await session.commit()
-    assert await _count(db, BookingHold) == 0
+    async with db() as session:
+        moved = await session.get(BookingHold, stray.id)
+    assert (moved.conversation_id, moved.patient_id) == (account_conv.id, account.id)
+
+
+async def test_a_stray_hold_is_not_pushed_next_to_the_accounts_own_live_hold(db) -> None:
+    """M1 still holds: never two live reservations in the account's conversation. A loose one of
+    the visit (no Pix behind it) goes with the visit when the account already has its own."""
+    tenant = await _tenant(db)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT)
+    account, account_conv = await _portal_patient(db, tenant, ACCOUNT)
+    appointment = await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
+    await _stray_hold(db, tenant, visit, visit_conv, appointment)
+    own = await _stray_hold(db, tenant, account, account_conv, appointment)
+    async with db() as session:
+        await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
+        await session.commit()
+    async with db() as session:
+        holds = list(await session.scalars(select(BookingHold)))
+    assert [hold.id for hold in holds] == [own.id]
 
 
 async def test_abandoned_pix_alone_carries_only_the_charge(db) -> None:
@@ -749,7 +775,8 @@ async def test_carry_leaves_an_open_flow_of_the_account_alone(db) -> None:
     await _book(db, tenant, visit, visit_conv, created_at=_recent(60))
     await _add_message(db, account_conv, created_at=_recent(45 * 60), body="Qual dia?")
     async with db() as session:
-        (await session.get(Conversation, visit_conv.id)).flow_state = FlowState.AWAITING_DEPOSIT
+        # A non-payment step of the visit (see the note in the "in use" test above).
+        (await session.get(Conversation, visit_conv.id)).flow_state = FlowState.EDIT_BOOKING
         (await session.get(Conversation, account_conv.id)).flow_state = FlowState.MANAGE_BOOKING
         await session.commit()
     async with db() as session:

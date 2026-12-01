@@ -4,7 +4,7 @@
 
 LOCAL, branch `task/TASK-107-juncao-visita` (worktree `C:/TECH/BRAIN-worktrees/TASK-107/secretarIA`), base `8753eb5`
 (= `integracao/103-104`). Sem push, sem deploy. **Com migração aditiva `d3a7e1c5b9f2`** (sobre `b7e2d4f6a8c1`).
-Etapa **S1** (núcleo). A etapa **S2** (modo forçado completo + proteções H01/H02/H03/M01/M03) vem depois.
+Etapa **S1** (núcleo) e etapa **S2** (modo forçado completo + proteções H01/H02/H03/H04/M01/M03/L01, commit seguinte; **sem migração nova**).
 Registro: `C:/TECH/BRAIN/tasks/TASK-107/` (brief `briefs/S1-secretaria-fila-adocao.md`, relatório
 `results/implementer-secretaria-S1.md`).
 
@@ -92,17 +92,71 @@ mensagem da conta A / open e enter não fazem nada. Falha de chave estrangeira n
 job). A promoção por pagamento (`fulfillment._enqueue_hooks`) passa o identificador do Portal quando o paciente é do
 Portal.
 
-## O que ficou para a S2
+## Modo forçado e proteções (S2)
 
-Modo forçado completo (S1 usa a levada da TASK-103), H01/H02/H03/M01/M03. Há um teste `xfail` estrito
-(`tests/test_visit_merge_queue.py::test_an_attachment_for_a_visit_joined_by_rule_b_is_not_handed_over_with_a_foreign_prefix`)
-apontando para o M01: anexo que chega para visita juntada pela Regra B. Na adoção o anexo funciona (o prefixo é o
-UUID do paciente, que não muda).
+O modo forçado (`browser_completed_at` preenchido, ou `requested_at` > 24 h) junta uma visita que tem
+pagamento/pergunta em andamento. Os bloqueios de paciente são ignorados; a levada
+(`visit_merge._carry_into_account`) agora leva o fluxo em andamento inteiro. Nada abaixo muda a Regra A
+(adoção): lá nada se move.
+
+* **H01 - a pergunta e a escolha guardada vão junto** (`visit_merge.flow_in_flight`, `CARRY_TRIGGER_STATES`,
+  `_carry_holds`). Uma visita sem consulta e sem sinal é "levável" quando a conversa está em
+  `AWAITING_PAYER_DATA` ou `SERVICE_CATALOG` (qualquer passo: confirmação, "escolher outro horário" depois de
+  Pix vencido, seletor de dia/horário aberto depois de "horário tomado") ou quando tem reserva viva (fase
+  `code` ou `payment`). `AWAITING_DEPOSIT` não dispara sozinho: o Pix em espera é levado pela cobrança viva; uma
+  espera cuja única cobrança morreu (vencida, não paga) continua sendo só "a cobrança vai, nada mais". Vai junto:
+  o passo completo (todos os `flow_*`), as reservas vivas (conversa e ficha da conta; nunca duas reservas vivas
+  na conversa da conta - se ela já tem a sua, a solta da visita não vai, a de um Pix sempre vai) e as mensagens
+  de saída do robô: a partir da consulta/sinal (como na TASK-103), senão a partir da reserva viva mais antiga,
+  senão SÓ a última mensagem de saída do robô. Filtros da TASK-103 mantidos. Com o fluxo levado não se empilha
+  abertura/menu por cima (`VisitDiscard.carried_in_flight`).
+* **H02 - o lembrete "esta resposta é da consulta X" vai junto** (`payer_data.ConversationKeyMove`,
+  `merge._transaction`). As chaves `payer_pending:*` e `payer_data:document|email:*` da conversa da visita são
+  COPIADAS para a da conta antes do commit (TTL restante preservado); depois do commit apaga-se as antigas
+  (`finish`); se o commit falhar, apagam-se as novas (`undo`). Só quando o passo é herdado. Redis que não copia
+  (`PayerKeyMoveFailed`) = falha real da tentativa: `failed_attempts`, recuo, nada é movido nem apagado.
+* **H03 - a conta herda a etapa do pagamento mesmo "em uso"** (`visit_merge._inherit_step`,
+  `account_in_payment_flow`, `payment_blockers`). Um passo de `IN_FLIGHT_STATES` (`AWAITING_DEPOSIT`,
+  `AWAITING_PAYER_DATA`, `SERVICE_CATALOG`) é herdado mesmo que a conversa da conta pareça em uso (a abertura
+  depois da troca de tela é o que a faz parecer); NÃO é herdado (as linhas vão, o passo não, log
+  `brain_message_merge_step_not_inherited` com `reason`) se a conta está em `HUMAN_ACTIVE` ou já está em
+  pagamento vivo dela (passo vivo dentro da janela de reativação, Pix aberto, reserva de pagamento, ajuste
+  pendente - o mesmo critério dos bloqueios da visita, avaliado ANTES de mover as linhas da visita). Fora do
+  fluxo de pagamento vale a regra antiga de "em uso". (Desvio do brief: o conjunto de passos é o do H01, inclusive
+  `SERVICE_CATALOG` em qualquer passo, para o seletor de horário também funcionar numa conta "em uso".)
+* **H04 - o trabalho que pede o sinal não desiste quando a ficha mudou** (`plugins/pix_deposit.py::_post_booking`,
+  `_current_patient`). Relê a consulta pelo id e segue com a ficha ATUAL dela (a da conta); só sai com
+  `pix_deposit_post_booking_row_missing` se a consulta em si não existe. Os outros hooks que escrevem na conversa
+  (`plugins/pending_identity.py`) já saem em silêncio com ficha/conversa ausente, e a visita juntada responde
+  `NOT_PENDING` ao pedido do código: nada a reler lá.
+* **M01 - anexo não herda a chave da visita** (`workers/portal/inbound.py::_rescope_attachment`,
+  `media_storage.copy_object`). Uma mensagem com anexo redirecionada para a conta (marca ou linha da fila) tem o
+  objeto copiado para o prefixo da ficha da conta e o original apagado depois do commit. O worker NÃO tem
+  credenciais do armazenamento por desenho: sem poder copiar, a mensagem é gravada SEM o arquivo
+  (`attachment_lost`) e o paciente recebe `ATTACHMENT_RESEND_MESSAGE` pedindo para reenviar - na prática, em
+  produção, este é o caminho. A limpeza da clínica não devolve `attachment_scope_invalid`.
+* **M03 - o aviso de pagamento não se perde entre duas execuções** (`fulfillment._tell_patient`,
+  `fulfillment.resend_unsent_confirmation`, `payments/jobs.py::recover_paid_notices`). O envio relê o sinal antes
+  de enviar e usa o paciente/conversa ATUAIS; se falhar e o sinal agora nomeia outra conversa, tenta UMA vez ali
+  antes de devolver a reivindicação. A recuperação passou a ver sinal `before` pago, `confirmed`, sem aviso, de
+  paciente do Portal (antes só `after`) e reenvia a confirmação na conversa atual. Evidência de que faltava: a
+  consulta do recuperador era restrita a `deposit_timing = after`, e a promoção `before` só reenvia enquanto o
+  sinal não está `confirmed`.
+* **L01** (`visit_merge._IDENTITY_NOTICES`): `EMAIL_REQUEST_MESSAGE` e as outras perguntas de identidade em texto
+  simples (`EMAIL_INVALID_MESSAGE`, `EMAIL_CLAIM_RETRY_MESSAGE`, `EMAIL_PAUSED_MESSAGE`, `CODE_NOTICE_MESSAGE`)
+  não vão para a conta.
+
+## O que NÃO foi feito / ficou diferente
+
+Ver o relatório `tasks/TASK-107/results/implementer-secretaria-S2.md`. Resumo: o anexo só é movido se o worker tiver
+credenciais do armazenamento (hoje: reenvio); `test_visit_merge_queue.py` tinha o `xfail`
+estrito do M01, agora um teste normal.
 
 ## Testes
 
 `tests/test_visit_merge_queue.py` (estado, rotas, adoção, Regra B, forçado, nada desviado, varredura, H04, migração),
 `tests/test_visit_merge_continuation.py` (continuação real: toque no Pix, CPF, promoção real + junção quieta),
+`tests/test_visit_merge_forced.py` (S2: continuações reais do modo forçado - CPF, outro horário, ponteiro do Pix "depois", botões do Pix, hook do Pix, anexo, aviso de pagamento, "Mudar e-mail", teto de 24 h),
 `tests/test_visit_merge_queue_postgres.py` (opt-in `PAYMENTS_TEST_PG_URL`: UPDATE de `external_id` × INSERT
 concorrente; duas execuções → uma junção). Ajustados: `test_visit_merge*.py`, `test_visit_busy_merge.py` (o protocolo
 mudou; ver o relatório), `test_before_fulfillment.py`/`test_before_postgres_concurrency.py` (dublê do enfileirador

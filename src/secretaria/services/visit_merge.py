@@ -64,13 +64,27 @@ from secretaria.models import (
 from secretaria.models.appointment import Appointment
 from secretaria.models.booking_hold import BookingHold
 from secretaria.models.conversation_pii_token_map import ConversationPiiTokenMap
+from secretaria.models.deposit_adjustment import (
+    STATUS_ASKED,
+    STATUS_AWAITING_CHOICE,
+    STATUS_AWAITING_PAYMENT,
+    STATUS_OLD_SLOT_LOST,
+    DepositAdjustment,
+)
+from secretaria.services.booking_hold import BLOCKING_PHASE
 from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.flow_router import reactivation_gap_minutes
 from secretaria.services.patient_context import as_utc
+from secretaria.services.payments.payer_data import ConversationKeyMove
 from secretaria.services.pending_identity import (
     CODE_GIVE_UP_MESSAGE,
     CODE_GIVE_UP_UNCONFIRMED_MESSAGE,
     CODE_INVALID_MESSAGE,
+    CODE_NOTICE_MESSAGE,
+    EMAIL_CLAIM_RETRY_MESSAGE,
+    EMAIL_INVALID_MESSAGE,
+    EMAIL_PAUSED_MESSAGE,
+    EMAIL_REQUEST_MESSAGE,
     IDENTITY_BACK_ACTION,
     IDENTITY_CHANGE_EMAIL_ACTION,
     IDENTITY_RESEND_ACTION,
@@ -86,13 +100,131 @@ _IDENTITY_STATES = frozenset(
 _IDENTITY_CARD_ACTIONS = frozenset(
     {IDENTITY_BACK_ACTION, IDENTITY_RESEND_ACTION, IDENTITY_CHANGE_EMAIL_ACTION}
 )
-# The code exchange's plain-text notices (wrong code, dead end): thrown away like the card.
+# The identity exchange's plain-text lines (wrong code, dead end, the e-mail question and its
+# re-asks - L01: "Mudar e-mail" after a booking sends `EMAIL_REQUEST_MESSAGE` as plain text, and a
+# question already answered in the visit must not reappear in the account): thrown away like the
+# card. ANY plain-text identity question that is added to `services/pending_identity.py` joins here.
 _IDENTITY_NOTICES = frozenset(
-    {CODE_INVALID_MESSAGE, CODE_GIVE_UP_MESSAGE, CODE_GIVE_UP_UNCONFIRMED_MESSAGE}
+    {
+        CODE_INVALID_MESSAGE,
+        CODE_GIVE_UP_MESSAGE,
+        CODE_GIVE_UP_UNCONFIRMED_MESSAGE,
+        CODE_NOTICE_MESSAGE,
+        EMAIL_REQUEST_MESSAGE,
+        EMAIL_INVALID_MESSAGE,
+        EMAIL_CLAIM_RETRY_MESSAGE,
+        EMAIL_PAUSED_MESSAGE,
+    }
 )
 # A charge that can still be paid, or was paid: the booking it stands for is the patient's.
 _LIVE_DEPOSIT_STATUSES = frozenset({PixDepositStatus.AWAITING, PixDepositStatus.PAID})
 CARRIED_CONSENT_KIND = "visit_terms_carried"
+
+# --- a booking / payment in progress on a conversation (TASK-107 S2: H01, H03) ----------------
+# The steps in which the patient is in the MIDDLE of a booking or of paying for it, with the
+# choice (service, day, slot, the Pix, the CPF being asked) kept in the conversation's `flow_*`:
+# AWAITING_PAYER_DATA (the provider asked for the CPF/e-mail), AWAITING_DEPOSIT (a Pix waits) and
+# SERVICE_CATALOG at ANY step (the confirmation, the "choose another time" after a Pix expired,
+# and the day/slot picker opened after "horário tomado"). A step in this set is handed to the
+# account even when its chat looks "in use" (`_inherit_step`).
+IN_FLIGHT_STATES = frozenset(
+    {FlowState.AWAITING_PAYER_DATA, FlowState.AWAITING_DEPOSIT, FlowState.SERVICE_CATALOG}
+)
+# What makes a visit WORTH carrying although it has no consultation and no live payment yet: the
+# question and the kept choice the patient is about to answer (H01). AWAITING_DEPOSIT is not here
+# on purpose: a Pix wait is carried because of the live charge behind it, and a wait whose only
+# charge is dead (expired, unpaid) is a stale step the expiry would clear, not a booking.
+CARRY_TRIGGER_STATES = frozenset({FlowState.AWAITING_PAYER_DATA, FlowState.SERVICE_CATALOG})
+# Patient blockers about MONEY (the same codes the merge queue answers): a Pix waiting for the
+# patient, a reservation that backs one, a service-change difference waiting for an answer.
+WAIT_DEPOSIT_OPEN = "deposit_open"
+WAIT_HOLD_PAYMENT = "hold_payment"
+WAIT_ADJUSTMENT_PENDING = "adjustment_pending"
+PENDING_ADJUSTMENTS = (
+    STATUS_AWAITING_PAYMENT,
+    STATUS_AWAITING_CHOICE,
+    STATUS_OLD_SLOT_LOST,
+    STATUS_ASKED,
+)
+# Why a visit's step was NOT handed to the account (logged, never personal data).
+STEP_KEPT_HUMAN = "human_active"
+STEP_KEPT_ACCOUNT_PAYING = "account_in_payment_flow"
+STEP_KEPT_ACCOUNT_IN_USE = "account_in_use"
+
+
+def owned_by(model, visit: Patient, conversation_ids: list[UUID]):
+    """Rows that belong to the visit: by its patient, or by its conversation."""
+    clause = model.patient_id == visit.id
+    if conversation_ids:
+        clause = or_(clause, model.conversation_id.in_(conversation_ids))
+    return clause
+
+
+async def adjustment_count(
+    session: AsyncSession,
+    tenant_id: UUID,
+    visit: Patient,
+    conversation_ids: list[UUID],
+    statuses: tuple[str, ...],
+) -> int:
+    appointments = select(Appointment.id).where(
+        Appointment.tenant_id == tenant_id, owned_by(Appointment, visit, conversation_ids)
+    )
+    return (
+        await session.scalar(
+            select(func.count())
+            .select_from(DepositAdjustment)
+            .where(
+                DepositAdjustment.tenant_id == tenant_id,
+                DepositAdjustment.appointment_id.in_(appointments),
+                DepositAdjustment.status.in_(statuses),
+            )
+        )
+        or 0
+    )
+
+
+async def payment_blockers(
+    session: AsyncSession,
+    tenant_id: UUID,
+    patient: Patient,
+    conversation_ids: list[UUID],
+    now: datetime,
+) -> list[str]:
+    """The patient-side MONEY blockers of a record: a Pix waiting, a payment-phase reservation,
+    a pending service-change difference. ONE definition, used by the merge queue (the visit) and
+    by the step hand-over (the account, H03)."""
+    out: list[str] = []
+    if await session.scalar(
+        select(func.count())
+        .select_from(PixDeposit)
+        .where(
+            PixDeposit.tenant_id == tenant_id,
+            owned_by(PixDeposit, patient, conversation_ids),
+            PixDeposit.status == PixDepositStatus.AWAITING,
+            PixDeposit.expires_at > now,
+        )
+    ):
+        out.append(WAIT_DEPOSIT_OPEN)
+    if await session.scalar(
+        select(func.count())
+        .select_from(BookingHold)
+        .where(
+            BookingHold.tenant_id == tenant_id,
+            owned_by(BookingHold, patient, conversation_ids),
+            BookingHold.phase == BLOCKING_PHASE,
+            BookingHold.expires_at > now,
+        )
+    ):
+        out.append(WAIT_HOLD_PAYMENT)
+    if await adjustment_count(session, tenant_id, patient, conversation_ids, PENDING_ADJUSTMENTS):
+        out.append(WAIT_ADJUSTMENT_PENDING)
+    return out
+
+
+def flow_in_flight(conversations: list[Conversation]) -> bool:
+    """Is any of these conversations holding a question / kept choice worth carrying (H01)?"""
+    return any(conversation.flow_state in CARRY_TRIGGER_STATES for conversation in conversations)
 
 
 @dataclass(frozen=True)
@@ -102,6 +234,9 @@ class VisitDiscard:
     carried_appointments: int = 0
     carried_messages: int = 0
     carried_deposits: int = 0
+    # A booking/payment in progress went into the account (its step, reservations, question):
+    # the patient lands on it, so nothing is said on top (TASK-107 H01).
+    carried_in_flight: bool = False
 
 
 @dataclass(frozen=True)
@@ -109,6 +244,7 @@ class _Carried:
     appointments: int = 0
     deposits: int = 0
     messages: int = 0
+    in_flight: bool = False
 
 
 async def discard_visit(
@@ -117,7 +253,11 @@ async def discard_visit(
     visit_external_id: str,
     *,
     into_external_id: str | None = None,
+    payer_moves: ConversationKeyMove | None = None,
 ) -> VisitDiscard:
+    """`payer_moves` (TASK-107 H02): when given, the payer keys of the visit's conversation are
+    COPIED to the account's (before the caller commits) if the conversation's step is handed
+    over; the caller then `finish()`es after its commit or `undo()`es without one."""
     patient, conversations = await _lock_visit(session, tenant_id, visit_external_id)
     if patient is None:
         return VisitDiscard(status="absent")
@@ -125,7 +265,12 @@ async def discard_visit(
     carried = _Carried()
     if into_external_id is not None and into_external_id != visit_external_id:
         carried = await _carry_into_account(
-            session, tenant_id, patient, conversations, into_external_id
+            session,
+            tenant_id,
+            patient,
+            conversations,
+            into_external_id,
+            payer_moves=payer_moves,
         )
     message_count = await delete_patient_trail(session, patient.id, conversation_ids)
     logger.info(
@@ -142,6 +287,7 @@ async def discard_visit(
         carried_appointments=carried.appointments,
         carried_messages=carried.messages,
         carried_deposits=carried.deposits,
+        carried_in_flight=carried.in_flight,
     )
 
 
@@ -215,23 +361,27 @@ async def _carry_into_account(
     visit: Patient,
     conversations: list[Conversation],
     into_external_id: str,
+    *,
+    payer_moves: ConversationKeyMove | None = None,
 ) -> _Carried:
-    """Move what the visit booked onto the account's patient and conversation.
+    """Move what the visit booked - and what it is in the MIDDLE of - onto the account's patient
+    and conversation.
 
     Every Pix deposit of the visit moves, whatever its status: an expired charge can still be
     paid late. The full carry (reminders, release offers, holds, payment customer, consent,
-    step, messages) is triggered by an appointment or a LIVE deposit (awaiting or paid); an
-    expired, never-paid charge alone is not a booking and takes only itself and the attention
-    items about it. Nothing here deletes the visit: `discard_visit` does that afterwards, and
-    what was moved is no longer the visit's.
+    step, messages) is triggered by an appointment, a LIVE deposit (awaiting or paid), a live
+    reservation (any phase) or a conversation in the middle of a booking/payment
+    (`IN_FLIGHT_STATES`, TASK-107 H01): the last two are a visit that has not booked yet but whose
+    question (the CPF, the other time) and kept choice the patient is about to answer. An expired,
+    never-paid charge alone is not a booking and takes only itself and the attention items about
+    it. Nothing here deletes the visit: `discard_visit` does that afterwards, and what was moved
+    is no longer the visit's.
     """
     conversation_ids = [conversation.id for conversation in conversations]
+    now = datetime.now(UTC)
 
     def owned_by_visit(model):
-        clause = model.patient_id == visit.id
-        if conversation_ids:
-            clause = or_(clause, model.conversation_id.in_(conversation_ids))
-        return clause
+        return owned_by(model, visit, conversation_ids)
 
     appointments = list(
         await session.scalars(
@@ -245,10 +395,27 @@ async def _carry_into_account(
             select(PixDeposit).where(PixDeposit.tenant_id == tenant_id, owned_by_visit(PixDeposit))
         )
     )
-    if not appointments and not deposits:
+    live_holds = list(
+        await session.scalars(
+            select(BookingHold)
+            .where(
+                BookingHold.tenant_id == tenant_id,
+                owned_by_visit(BookingHold),
+                BookingHold.expires_at > now,
+            )
+            .order_by(BookingHold.created_at)
+        )
+    )
+    in_flight = flow_in_flight(conversations) or bool(live_holds)
+    if not appointments and not deposits and not in_flight:
         return _Carried()
 
     account, account_conversation = await _account_rows(session, tenant_id, into_external_id)
+    # H03: is the ACCOUNT already paying for something of its own? Asked BEFORE the visit's rows
+    # move: afterwards the Pix, the reservation and the step the visit brings would answer "yes".
+    account_paying = await account_in_payment_flow(
+        session, tenant_id, account, account_conversation, now
+    )
     visit_conversations = {str(conversation_id) for conversation_id in conversation_ids}
     # Every charge follows, whatever its status (N3): the provider still accepts a Pix after
     # its due date (`event_processor._claim_paid` takes EXPIRED -> PAID), and the promotion
@@ -274,7 +441,7 @@ async def _carry_into_account(
         for deposit in deposits
         if deposit.status in _LIVE_DEPOSIT_STATUSES or deposit.appointment_id is not None
     ]
-    if not appointments and not live_deposits:
+    if not appointments and not live_deposits and not in_flight:
         # An expired, never-paid charge is not a booking (M4): the account inherits no step,
         # consent or message from it - only the charges and the clinic's items about them.
         await session.execute(
@@ -288,7 +455,15 @@ async def _carry_into_account(
         )
         await session.flush()
         return _Carried(deposits=len(deposits))
-    booked_at = min(as_utc(row.created_at) for row in (*appointments, *live_deposits))
+    # Where the carried messages start (H01): the first booking, else the oldest live
+    # reservation, else (a question with nothing booked or held) only the LAST thing the bot said.
+    booking_rows = (*appointments, *live_deposits)
+    if booking_rows:
+        anchor: datetime | None = min(as_utc(row.created_at) for row in booking_rows)
+    elif live_holds:
+        anchor = min(as_utc(hold.created_at) for hold in live_holds)
+    else:
+        anchor = None
     account_busy = await _conversation_in_use(session, tenant_id, account_conversation)
 
     for model in (DepositReleaseOffer, AppointmentReminder, PaymentAttentionItem):
@@ -313,49 +488,64 @@ async def _carry_into_account(
             )
             .values(conversation_id=account_conversation.id)
         )
-        # Only the slot an awaiting deposit is paying for moves into the account's
-        # conversation; any other hold of the visit (an abandoned pick) goes with it, as before.
-        # Awaiting: the Pix wait. Paid with no consultation yet: the webhook extended the hold so
-        # the promotion still finds the slot free.
-        paid_for = [
-            deposit.hold_id
-            for deposit in live_deposits
-            if deposit.appointment_id is None and deposit.hold_id is not None
-        ]
-        if paid_for:
-            await session.execute(
-                update(BookingHold)
-                .where(
-                    BookingHold.id.in_(paid_for),
-                    BookingHold.conversation_id.in_(conversation_ids),
-                    BookingHold.expires_at > datetime.now(UTC),
-                )
-                .values(conversation_id=account_conversation.id)
-            )
+        await _carry_holds(
+            session,
+            tenant_id,
+            conversation_ids,
+            account_conversation,
+            live_holds=live_holds,
+            live_deposits=live_deposits,
+            now=now,
+        )
 
     await _carry_payment_customers(session, tenant_id, visit, account)
     _carry_patient_facts(session, visit, account)
     # The account's step is taken over only when it is stale: not while a person of the
-    # clinic is handling it, not while the account is talking there right now.
-    if conversations and conversations[-1].flow_state not in _IDENTITY_STATES and not account_busy:
-        _carry_flow_step(conversations[-1], account_conversation)
+    # clinic is handling it, not while the account is talking there right now - EXCEPT a
+    # booking/payment in progress, which is handed over even to a conversation that looks "in
+    # use" (H03: opening the account's chat after the switch is what made it look so), unless a
+    # person is handling it or the account is itself in the middle of paying.
+    if conversations and conversations[-1].flow_state not in _IDENTITY_STATES:
+        inherited = _inherit_step(
+            tenant_id,
+            conversations[-1],
+            account_conversation,
+            account_busy=account_busy,
+            account_paying=account_paying,
+        )
+        if inherited and payer_moves is not None:
+            # H02: "this answer is for consultation X" and the value already given live in Redis
+            # under the visit conversation's UUID: they follow the step to the account's.
+            await payer_moves.copy(source=conversations[-1].id, target=account_conversation.id)
 
     moved_messages = 0
     if conversation_ids:
-        rows = await session.execute(
-            select(
-                Message.id,
-                Message.created_at,
-                Message.direction,
-                Message.sender,
-                Message.body,
-                Message.attachment,
-                Message.interactive,
-            ).where(Message.conversation_id.in_(conversation_ids))
+        rows = list(
+            await session.execute(
+                select(
+                    Message.id,
+                    Message.created_at,
+                    Message.direction,
+                    Message.sender,
+                    Message.body,
+                    Message.attachment,
+                    Message.interactive,
+                )
+                .where(Message.conversation_id.in_(conversation_ids))
+                .order_by(Message.created_at)
+            )
         )
-        message_ids = [
-            row.id for row in rows if as_utc(row.created_at) >= booked_at and _carried_message(row)
-        ]
+        if anchor is not None:
+            message_ids = [
+                row.id for row in rows if as_utc(row.created_at) >= anchor and _carried_message(row)
+            ]
+        else:
+            spoken = [
+                row
+                for row in rows
+                if row.direction == MessageDirection.OUTBOUND and row.sender == MessageSender.BOT
+            ]
+            message_ids = [spoken[-1].id] if spoken and _carried_message(spoken[-1]) else []
         if message_ids:
             await session.execute(
                 update(Message)
@@ -364,7 +554,143 @@ async def _carry_into_account(
             )
         moved_messages = len(message_ids)
     await session.flush()
-    return _Carried(appointments=len(appointments), deposits=len(deposits), messages=moved_messages)
+    return _Carried(
+        appointments=len(appointments),
+        deposits=len(deposits),
+        messages=moved_messages,
+        in_flight=in_flight,
+    )
+
+
+async def _carry_holds(
+    session: AsyncSession,
+    tenant_id: UUID,
+    conversation_ids: list[UUID],
+    account_conversation: Conversation,
+    *,
+    live_holds: list[BookingHold],
+    live_deposits: list[PixDeposit],
+    now: datetime,
+) -> None:
+    """The reservations that follow the visit into the account's conversation.
+
+    The slot an awaiting deposit is paying for (awaiting: the Pix wait; paid with no consultation
+    yet: the webhook extended the hold so the promotion still finds the slot free), and - TASK-107
+    H01 - every other LIVE reservation of the visit (phase `code` and `payment`): it is the
+    patient's choice, kept for the answer they are about to give. Never a second live reservation
+    in the account's conversation: if it already has one of its own, the visit's loose one (no Pix
+    behind it) is dropped with the visit. Whatever is not moved is deleted with the visit's
+    conversation, as before.
+    """
+    paid_for = {
+        deposit.hold_id
+        for deposit in live_deposits
+        if deposit.appointment_id is None and deposit.hold_id is not None
+    }
+    account_has_hold = bool(
+        await session.scalar(
+            select(func.count())
+            .select_from(BookingHold)
+            .where(
+                BookingHold.conversation_id == account_conversation.id,
+                BookingHold.expires_at > now,
+            )
+        )
+    )
+    movable = set(paid_for)
+    dropped = 0
+    for hold in live_holds:
+        if hold.conversation_id not in conversation_ids or hold.id in movable:
+            continue
+        if hold.charge_id is not None or not account_has_hold:
+            movable.add(hold.id)
+        else:
+            dropped += 1
+    if movable:
+        await session.execute(
+            update(BookingHold)
+            .where(
+                BookingHold.id.in_(movable),
+                BookingHold.conversation_id.in_(conversation_ids),
+                BookingHold.expires_at > now,
+            )
+            .values(conversation_id=account_conversation.id)
+            # The visit's holds were read above (aware/naive datetimes differ per dialect): the
+            # statement is what counts, the loaded copies are deleted with the visit anyway.
+            .execution_options(synchronize_session=False)
+        )
+    if dropped:
+        logger.info(
+            "brain_message_merge_hold_not_moved",
+            tenant_id=str(tenant_id),
+            holds=dropped,
+            reason="account_has_its_own",
+        )
+
+
+async def _flow_is_live(
+    session: AsyncSession, tenant_id: UUID, conversation: Conversation, now: datetime
+) -> bool:
+    """A booking/payment step that would still be RESUMED: in progress and inside the clinic's
+    reactivation window (an older one is offered "quer continuar?" instead, never resumed)."""
+    if conversation.flow_state not in IN_FLIGHT_STATES:
+        return False
+    latest = await session.scalar(
+        select(func.max(Message.created_at)).where(Message.conversation_id == conversation.id)
+    )
+    if latest is None:
+        return True
+    tenant = await session.get(Tenant, tenant_id)
+    if tenant is None:
+        return True
+    return now - as_utc(latest) < timedelta(minutes=reactivation_gap_minutes(tenant))
+
+
+async def account_in_payment_flow(
+    session: AsyncSession,
+    tenant_id: UUID,
+    account: Patient,
+    conversation: Conversation,
+    now: datetime,
+) -> bool:
+    """Is the ACCOUNT already in a booking/payment of its own (H03)? The same criterion that
+    holds a visit back in Rule B: a live booking step, a Pix waiting, a payment-phase
+    reservation or a pending service-change difference."""
+    if await _flow_is_live(session, tenant_id, conversation, now):
+        return True
+    return bool(await payment_blockers(session, tenant_id, account, [conversation.id], now))
+
+
+def _inherit_step(
+    tenant_id: UUID,
+    source: Conversation,
+    target: Conversation,
+    *,
+    account_busy: bool,
+    account_paying: bool,
+) -> bool:
+    """Hand the visit's step to the account's conversation when that is right. True = handed.
+
+    A booking/payment in progress (`IN_FLIGHT_STATES`) is handed over even if the account's chat
+    looks "in use"; it is NOT when a person of the clinic is handling the account's chat or when
+    the account is itself in the middle of paying (the lines were carried, the step was not: the
+    log says which). Any other step keeps the old rule: only into a chat that is not in use.
+    """
+    if source.flow_state in IN_FLIGHT_STATES:
+        if target.handover_state == HandoverState.HUMAN_ACTIVE:
+            reason = STEP_KEPT_HUMAN
+        elif account_paying:
+            reason = STEP_KEPT_ACCOUNT_PAYING
+        else:
+            _carry_flow_step(source, target)
+            return True
+    elif account_busy:
+        reason = STEP_KEPT_ACCOUNT_IN_USE
+    else:
+        _carry_flow_step(source, target)
+        return True
+    logger.info("brain_message_merge_step_not_inherited", tenant_id=str(tenant_id), reason=reason)
+    return False
 
 
 async def _account_rows(

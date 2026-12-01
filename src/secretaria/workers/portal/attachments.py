@@ -24,6 +24,11 @@ logger = get_logger(__name__)
 #: for the exams it receives, not a capability of this channel).
 ATTACHMENT_RECEIVED_MESSAGE = "Recebi seu arquivo, a equipe da clínica vai conferir."
 
+#: TASK-107 (M01): the file reached a visit that had just been joined into the account and
+#: could not be filed under the account's record - never attached to the wrong record, so
+#: it is asked for again.
+ATTACHMENT_RESEND_MESSAGE = "Não consegui guardar seu arquivo agora. Pode enviá-lo de novo?"
+
 async def _handle_attachment_received(reply: _ReplyContext, redis=None) -> None:
     """Acknowledge a file with the fixed receipt - entitlement-gated, on the channel's
     own sender. The shape of `_handle_service_unavailable`: resolve the tenant the
@@ -55,4 +60,8 @@ async def _handle_attachment_received(reply: _ReplyContext, redis=None) -> None:
     sender = _reply_sender(reply, tenant, None)
     if sender is None:
         return
-    await _send_simple_text(reply.patient_ref, ATTACHMENT_RECEIVED_MESSAGE, client=sender)
+    await _send_simple_text(
+        reply.patient_ref,
+        ATTACHMENT_RESEND_MESSAGE if reply.attachment_lost else ATTACHMENT_RECEIVED_MESSAGE,
+        client=sender,
+    )

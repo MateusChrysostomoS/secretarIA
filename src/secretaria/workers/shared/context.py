@@ -72,6 +72,10 @@ class _ReplyContext:
     # A Brain-Message patient sent a FILE: the whole answer is the fixed receipt
     # (`_handle_attachment_received`) - transport, not analysis.
     attachment_received: bool = False
+    # TASK-107 (M01): the file arrived for a visit already joined into an account and its
+    # storage key could not be re-scoped to the account: the message is kept WITHOUT the
+    # file and the patient is asked to send it again (`_handle_attachment_received`).
+    attachment_lost: bool = False
     # Set when this inbound is a returning patient's answer to the "quer
     # continuar?" prompt: drives resume-vs-reset in `_send_bot_reply`.
     reactivation: "_ReactivationDirective | None" = None

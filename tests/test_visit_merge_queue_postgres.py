@@ -167,3 +167,96 @@ async def test_two_runs_of_the_job_for_the_same_row_join_it_once(maker, monkeypa
         saved = await session.get(Patient, patient.id)
     assert [(row.state, row.outcome) for row in rows] == [("merged", "adopted")]
     assert audits == 1 and saved.external_id == ACCOUNT
+
+
+@needs_pg
+async def test_forced_join_carries_the_flow_in_progress_on_real_postgres(
+    maker, monkeypatch
+) -> None:
+    """TASK-107 S2 (H01/H02/H03): the forced carry of a visit with a question and a live
+    reservation (timestamp comparisons, bulk UPDATEs under the row locks) on real Postgres."""
+    from secretaria.models import BookingHold, FlowState
+    from secretaria.services.payments import payer_data as pdata
+    from tests.test_visit_merge import _JoinRedis
+
+    tenant, patient, conversation = await _visit(maker, monkeypatch)
+    async with maker() as session:
+        account = Patient(
+            tenant_id=tenant.id,
+            channel="brain_message",
+            external_id=ACCOUNT,
+            name="Maria",
+            lgpd_accepted_at=datetime.now(UTC) - timedelta(days=30),
+        )
+        session.add(account)
+        await session.flush()
+        account_conversation = Conversation(tenant_id=tenant.id, patient_id=account.id)
+        session.add(account_conversation)
+        await session.flush()
+        session.add(
+            Message(
+                conversation_id=account_conversation.id,
+                direction=MessageDirection.OUTBOUND,
+                sender=MessageSender.BOT,
+                body="menu da conta",
+            )
+        )
+        visit_conversation = await session.get(Conversation, conversation.id)
+        visit_conversation.flow_state = FlowState.AWAITING_PAYER_DATA
+        visit_conversation.flow_step = pdata.step_for("before", "document", 0)
+        visit_conversation.flow_selected_type = "Consulta"
+        start = datetime.now(UTC) + timedelta(days=3)
+        hold = BookingHold(
+            tenant_id=tenant.id,
+            patient_id=patient.id,
+            conversation_id=conversation.id,
+            start_at=start,
+            end_at=start + timedelta(minutes=30),
+            expires_at=datetime.now(UTC) + timedelta(minutes=30),
+            phase="code",
+        )
+        session.add(hold)
+        session.add(
+            Message(
+                conversation_id=conversation.id,
+                direction=MessageDirection.OUTBOUND,
+                sender=MessageSender.BOT,
+                body="qual é o seu CPF?",
+                created_at=datetime.now(UTC) + timedelta(seconds=5),  # after the reservation
+            )
+        )
+        session.add(
+            PortalVisitMerge(
+                tenant_id=tenant.id,
+                visit_external_id=VISIT,
+                into_external_id=ACCOUNT,
+                state="waiting",
+                failed_attempts=0,
+                requested_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
+                browser_completed_at=datetime.now(UTC),
+            )
+        )
+        await session.commit()
+        hold_id, account_conversation_id = hold.id, account_conversation.id
+    redis = _JoinRedis()
+    await redis.set(f"payer_pending:{tenant.id}:{conversation.id}", str(uuid4()), ex=600)
+
+    await tasks.merge_brain_message_visit(_ctx(redis), str(tenant.id), VISIT, ACCOUNT)
+
+    async with maker() as session:
+        row = await session.scalar(select(PortalVisitMerge))
+        moved = await session.get(BookingHold, hold_id)
+        carried = await session.get(Conversation, account_conversation_id)
+        bodies = list(
+            await session.scalars(
+                select(Message.body).where(Message.conversation_id == account_conversation_id)
+            )
+        )
+    assert (row.state, row.outcome) == ("merged", "carried")
+    assert (moved.conversation_id, moved.patient_id) == (account_conversation_id, account.id)
+    assert carried.flow_state == FlowState.AWAITING_PAYER_DATA
+    # what the bot said from the reservation on (the question); the greeting before it stays
+    assert "qual é o seu CPF?" in bodies and "oi" not in bodies
+    assert await redis.get(f"payer_pending:{tenant.id}:{account_conversation_id}") is not None
+    assert await redis.get(f"payer_pending:{tenant.id}:{conversation.id}") is None

@@ -198,6 +198,12 @@ class FakeRedis:
         self.ttls[key] = seconds
         return True
 
+    async def ttl(self, key):
+        """Redis semantics: -2 no such key, -1 no expiry, else the seconds left."""
+        if key not in self.store:
+            return -2
+        return self.ttls.get(key, -1)
+
     async def delete(self, *keys):
         removed = 0
         for key in keys:

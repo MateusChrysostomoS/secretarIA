@@ -146,6 +146,28 @@ async def put_object(key: str, body: BinaryIO, content_type: str) -> None:
         raise MediaStorageUnavailable("upload failed") from exc
 
 
+async def copy_object(source_key: str, target_key: str) -> None:
+    """Copy one object inside the bucket (server side - no bytes cross this process).
+
+    Raises `MediaStorageUnavailable` on any failure, an unconfigured storage included: the
+    arq worker holds no storage credentials by design (see the module docstring), so a caller
+    in the worker must be ready for exactly that.
+    """
+
+    def _copy() -> None:
+        _r2().copy_object(
+            Bucket=_bucket(),
+            Key=target_key,
+            CopySource={"Bucket": _bucket(), "Key": source_key},
+        )
+
+    try:
+        await anyio.to_thread.run_sync(_copy)
+    except (BotoCoreError, ClientError) as exc:
+        logger.error("media_storage_copy_failed", error=type(exc).__name__)
+        raise MediaStorageUnavailable("copy failed") from exc
+
+
 async def delete_object_required(key: str) -> None:
     """Strict idempotent deletion for erasure; keep DB references on failure."""
     def _delete() -> None:

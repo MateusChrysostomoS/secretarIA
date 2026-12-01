@@ -1,5 +1,6 @@
 """inbound - split out of workers/tasks.py (TASK-023)."""
 
+import re
 from hashlib import sha256
 from uuid import UUID, uuid4
 
@@ -22,7 +23,7 @@ from secretaria.models import (
     Tenant,
 )
 from secretaria.schemas.webhook import decode_action_id
-from secretaria.services import list_options, visit_activity, visit_merge_queue
+from secretaria.services import list_options, media_storage, visit_activity, visit_merge_queue
 from secretaria.services.channel_sender import (
     CHANNEL_BRAIN_MESSAGE,
 )
@@ -349,6 +350,46 @@ def _log_discarded_attachment(attachment: dict | None, reason: str) -> None:
             r2_object_key=attachment.get("r2_object_key"),
         )
 
+_OTHER_PATIENT_KEY = re.compile(r"^[0-9a-fA-F-]{36}/[^/]+$")
+
+
+async def _rescope_attachment(
+    tenant_id: UUID, patient_id: UUID, attachment: dict
+) -> tuple[dict | None, str | None]:
+    """The file's record with a storage key under THIS patient's prefix (TASK-107, M01).
+
+    The API stores a file under `brain-message/<tenant>/<patient uuid>/` BEFORE it enqueues the
+    job. When the message was meant for a visit that was joined into an account (the visit's
+    record is gone, the message is redirected), the key still names the VISIT's patient: the
+    clinic cleanup (`tenant_patient_cleanup`) rejects a file outside its patient's prefix
+    (`attachment_scope_invalid`), and an erasure by prefix would miss it. So the object is moved
+    (copied, the old one forgotten after the commit) to the account's prefix. Returns
+    `(record, key_to_forget)`; `(None, None)` when it cannot be done - a key outside this clinic,
+    or a storage that cannot copy (the worker holds no storage credentials by design): the caller
+    keeps the message WITHOUT the file and asks the patient to send it again.
+    """
+    key = attachment.get("r2_object_key")
+    prefix = media_storage.object_key_prefix(tenant_id, patient_id)
+    if not isinstance(key, str) or key.startswith(prefix):
+        return attachment, None  # already this patient's (every normal turn, and an adoption)
+    clinic_root = f"{media_storage.KEY_PREFIX}/{tenant_id}/"
+    if (
+        ".." in key.split("/")
+        or not key.startswith(clinic_root)
+        or not _OTHER_PATIENT_KEY.match(key.removeprefix(clinic_root))
+    ):
+        # Not the shape the API gives a file of ANOTHER patient of this clinic: not this
+        # function's case (it never happens in production) - left as it was.
+        return attachment, None
+    target = media_storage.new_object_key(prefix)
+    try:
+        await media_storage.copy_object(key, target)
+    except media_storage.MediaStorageUnavailable:
+        logger.warning("brain_message_attachment_rescope_failed", tenant_id=str(tenant_id))
+        return None, None
+    return {**attachment, "r2_object_key": target}, key
+
+
 async def _persist_brain_message_inbound(
     *,
     tenant_id: UUID,
@@ -381,6 +422,9 @@ async def _persist_brain_message_inbound(
         hook is kept so it can be turned on from the caller's side without
         touching this function.
     """
+    forget_after_commit: str | None = None
+    copied_to: str | None = None
+    original_attachment = attachment
     async with async_session_factory() as session:
         try:
             async with session.begin():
@@ -494,7 +538,24 @@ async def _persist_brain_message_inbound(
                     # TASK-085 R: and the three choices after a change's Pix expired unpaid.
                     action_button = decoded
 
-                return await _route_inbound_turn(
+                # A file stored for another record of the same person (a visit joined into
+                # this account) is filed under THIS patient's prefix, or not attached at all.
+                file_lost = False
+                original_filename = (attachment or {}).get("filename") or "anexo"
+                body = (
+                    text
+                    if attachment is None
+                    else attachment_body(text, attachment.get("filename") or "anexo")
+                )
+                if attachment is not None:
+                    attachment, forget_after_commit = await _rescope_attachment(
+                        tenant.id, patient.id, attachment
+                    )
+                    file_lost = attachment is None
+                    copied_to = attachment.get("r2_object_key") if forget_after_commit else None
+                    if file_lost:
+                        body = attachment_body(text, original_filename)
+                reply = await _route_inbound_turn(
                     session,
                     tenant=tenant,
                     patient=patient,
@@ -502,18 +563,17 @@ async def _persist_brain_message_inbound(
                     channel=CHANNEL_BRAIN_MESSAGE,
                     is_returning_patient=is_returning_patient,
                     # A file's row is never empty: its caption, or the placeholder.
-                    body=(
-                        text
-                        if attachment is None
-                        else attachment_body(text, attachment.get("filename") or "anexo")
-                    ),
+                    body=body,
                     # No Meta id exists for a message Meta never carried.
                     inbound_wam_id=None,
                     interactive_reply_id=interactive_reply_id,
                     action_button=action_button,
                     attachment=attachment,
+                    attachment_lost=file_lost,
                 )
         except IntegrityError as exc:
+            if copied_to is not None:
+                await media_storage.delete_object(copied_to)
             if _is_foreign_key_violation(exc):
                 # The visit's record was joined into an account under this very write: the
                 # message is NOT a duplicate and must not be lost - retry (TASK-107).
@@ -522,8 +582,12 @@ async def _persist_brain_message_inbound(
             # A concurrent call already claimed this dedupe id, or raced us to
             # the (tenant, channel, external_id) constraint.
             logger.info("brain_message_duplicate_race", dedupe_id=dedupe_id)
-            _log_discarded_attachment(attachment, "integrity_race")
+            _log_discarded_attachment(original_attachment, "integrity_race")
             return None
+        if forget_after_commit is not None:
+            # The row points at the account's copy now: the visit-scoped original can go.
+            await media_storage.delete_object(forget_after_commit)
+        return reply
 
 async def process_brain_message_inbound(
     ctx: dict,

@@ -119,6 +119,7 @@ async def _route_inbound_turn(
     greeting_button: str | None = None,
     interactive_reply_id: str | None = None,
     attachment: dict | None = None,
+    attachment_lost: bool = False,
 ) -> _ReplyContext | None:
     """Decide what the bot should answer, for an ALREADY-RESOLVED turn.
 
@@ -312,14 +313,15 @@ async def _route_inbound_turn(
     # placeholder as a wrong code and drop the state. `flow_state` is left as it was,
     # so the patient's next typed message continues whatever the file interrupted.
     # Consent was checked by the API before the bytes were stored.
-    if attachment is not None:
+    if attachment is not None or attachment_lost:
         return _ReplyContext(
             channel=channel,
             conversation_id=conversation.id,
             tenant_id=tenant.id,
             patient_ref=patient_ref,
             inbound_body=body or "",
-            attachment_received=True,
+            attachment_received=attachment is not None,
+            attachment_lost=attachment is None,
         )
 
     # `/menu` (and /reset, /recomeçar, /inicio): a NON-DESTRUCTIVE

@@ -19,10 +19,12 @@ and the join is a queue with a state, not a fire-and-forget job:
     (`visit_merge_blockers`): no worker still writing to it and no payment/question waiting for
     the patient. Until then the answer is `waiting` and the Portal stays on the visit. The join
     itself is the TASK-103 carry (`visit_merge.discard_visit`), unchanged.
-  * FORCED mode (S1: the same carry; S2 completes it). When the browser already switched
+  * FORCED mode (completed by S2). When the browser already switched
     (`browser_completed_at`) or the request is older than 24 h, waiting for the patient is
     pointless: the patient blockers are ignored; the worker blockers still hold for a few
-    minutes, counted from that instant.
+    minutes, counted from that instant. The carry then takes the patient's flow IN PROGRESS
+    with it (`visit_merge._carry_into_account`: the question, the kept choice, the
+    reservations, the payer's Redis keys - `payer_data.ConversationKeyMove`).
   * NOTHING is diverted before the commit. The merge job writes a short STARTING mark, re-reads
     BUSY, runs the transaction that ALSO writes the `merged` row, and only then caches
     `visit_merged` (services/visit_activity.py). A visit job that finds the STARTING mark steps
@@ -62,12 +64,7 @@ from secretaria.models import (
     Tenant,
 )
 from secretaria.models.deposit_adjustment import (
-    STATUS_ASKED,
-    STATUS_AWAITING_CHOICE,
-    STATUS_AWAITING_PAYMENT,
-    STATUS_OLD_SLOT_LOST,
     STATUS_RESTORING,
-    DepositAdjustment,
 )
 from secretaria.models.pix_deposit import (
     FULFILLMENT_CONFIRMED,
@@ -83,14 +80,17 @@ from secretaria.models.portal_visit_merge import (
     STATE_WAITING,
 )
 from secretaria.services import visit_activity
-from secretaria.services.booking_hold import BLOCKING_PHASE
 from secretaria.services.flow_router import reactivation_gap_minutes
 from secretaria.services.patient_context import as_utc
+from secretaria.services.payments.payer_data import ConversationKeyMove
 from secretaria.services.visit_merge import (
     _IDENTITY_STATES,
     _lock_visit,
+    adjustment_count as _adjustment_count,
     delete_patient_trail,
     discard_visit,
+    owned_by as _owned_by_clause,
+    payment_blockers,
 )
 
 logger = get_logger(__name__)
@@ -104,9 +104,8 @@ WAIT_ADJUSTMENT_RESTORING = "adjustment_restoring"
 # Patient blockers (minutes/hours): the PATIENT is in the middle of something (Rule B only).
 WAIT_FLOW = "flow"
 WAIT_HUMAN = "human"
-WAIT_DEPOSIT_OPEN = "deposit_open"
-WAIT_HOLD_PAYMENT = "hold_payment"
-WAIT_ADJUSTMENT_PENDING = "adjustment_pending"
+# `deposit_open`, `hold_payment` and `adjustment_pending` are defined with the criterion itself
+# (`visit_merge.payment_blockers`), which the step hand-over also applies to the ACCOUNT.
 # Other reasons the job waits.
 WAIT_AWAITING_BROWSER = "awaiting_browser"  # a "simple" visit is discarded only after the switch
 WAIT_ACCOUNT_CHANGED = "account_changed"  # the account got a record while we decided: re-evaluate
@@ -135,12 +134,6 @@ ADOPTED_CONSENT_KIND = "visit_adopted"
 
 # The conversation steps that are NOT a patient flow in progress (they never block Rule B).
 _NOT_A_FLOW = frozenset({FlowState.IDLE, FlowState.MENU, FlowState.LLM}) | _IDENTITY_STATES
-_PENDING_ADJUSTMENTS = (
-    STATUS_AWAITING_PAYMENT,
-    STATUS_AWAITING_CHOICE,
-    STATUS_OLD_SLOT_LOST,
-    STATUS_ASKED,
-)
 
 KIND_ABSENT = "absent"
 KIND_SIMPLE = "simple"
@@ -391,10 +384,7 @@ async def handshake_blocker(
 
 
 def _owned_by(model, visit: Patient, conversation_ids: list[UUID]):
-    clause = model.patient_id == visit.id
-    if conversation_ids:
-        clause = or_(clause, model.conversation_id.in_(conversation_ids))
-    return clause
+    return _owned_by_clause(model, visit, conversation_ids)
 
 
 async def _worker_db_blockers(
@@ -427,30 +417,6 @@ async def _worker_db_blockers(
     return out
 
 
-async def _adjustment_count(
-    session: AsyncSession,
-    tenant_id: UUID,
-    visit: Patient,
-    conversation_ids: list[UUID],
-    statuses: tuple[str, ...],
-) -> int:
-    appointments = select(Appointment.id).where(
-        Appointment.tenant_id == tenant_id, _owned_by(Appointment, visit, conversation_ids)
-    )
-    return (
-        await session.scalar(
-            select(func.count())
-            .select_from(DepositAdjustment)
-            .where(
-                DepositAdjustment.tenant_id == tenant_id,
-                DepositAdjustment.appointment_id.in_(appointments),
-                DepositAdjustment.status.in_(statuses),
-            )
-        )
-        or 0
-    )
-
-
 async def _patient_blockers(
     session: AsyncSession,
     tenant_id: UUID,
@@ -479,30 +445,7 @@ async def _patient_blockers(
                 break
     if any(c.handover_state == HandoverState.HUMAN_ACTIVE for c in conversations):
         out.append(WAIT_HUMAN)
-    if await session.scalar(
-        select(func.count())
-        .select_from(PixDeposit)
-        .where(
-            PixDeposit.tenant_id == tenant_id,
-            _owned_by(PixDeposit, visit, conversation_ids),
-            PixDeposit.status == PixDepositStatus.AWAITING,
-            PixDeposit.expires_at > now,
-        )
-    ):
-        out.append(WAIT_DEPOSIT_OPEN)
-    if await session.scalar(
-        select(func.count())
-        .select_from(BookingHold)
-        .where(
-            BookingHold.tenant_id == tenant_id,
-            _owned_by(BookingHold, visit, conversation_ids),
-            BookingHold.phase == BLOCKING_PHASE,
-            BookingHold.expires_at > now,
-        )
-    ):
-        out.append(WAIT_HOLD_PAYMENT)
-    if await _adjustment_count(session, tenant_id, visit, conversation_ids, _PENDING_ADJUSTMENTS):
-        out.append(WAIT_ADJUSTMENT_PENDING)
+    out += await payment_blockers(session, tenant_id, visit, conversation_ids, now)
     return out
 
 
@@ -682,19 +625,33 @@ async def adopt_visit(
 
 
 async def carry_or_discard_visit(
-    session: AsyncSession, row: PortalVisitMerge, plan: Plan, *, now: datetime
+    session: AsyncSession,
+    row: PortalVisitMerge,
+    plan: Plan,
+    *,
+    now: datetime,
+    payer_moves: ConversationKeyMove | None = None,
 ) -> Executed:
-    """Rule B (and the discard of a "simple" visit): the TASK-103 carry, unchanged, plus the
-    `merged` row in the SAME transaction. The caller commits."""
+    """Rule B (and the discard of a "simple" visit): the TASK-103 carry, completed by TASK-107 S2
+    (the booking/payment in progress goes along), plus the `merged` row in the SAME transaction.
+    The caller commits - and finishes (or undoes) `payer_moves` around that commit."""
     result = await discard_visit(
-        session, row.tenant_id, row.visit_external_id, into_external_id=row.into_external_id
+        session,
+        row.tenant_id,
+        row.visit_external_id,
+        into_external_id=row.into_external_id,
+        payer_moves=payer_moves,
     )
     carried = bool(
-        result.carried_appointments or result.carried_deposits or result.carried_messages
+        result.carried_appointments
+        or result.carried_deposits
+        or result.carried_messages
+        or result.carried_in_flight
     )
     outcome = OUTCOME_CARRIED if carried else OUTCOME_DISCARDED
-    # Messages carried into the account ARE what the patient lands on: no opening on top.
-    needs_after = not result.carried_messages
+    # Messages carried into the account - or a booking/payment in progress (its step and its
+    # question) - ARE what the patient lands on: no opening on top.
+    needs_after = not (result.carried_messages or result.carried_in_flight)
     _mark_merged(row, outcome, now, needs_after=needs_after)
     await session.flush()
     return Executed(outcome, needs_after=needs_after)
@@ -712,7 +669,12 @@ def _mark_merged(row: PortalVisitMerge, outcome: str, now: datetime, *, needs_af
 
 
 async def execute_plan(
-    session: AsyncSession, row: PortalVisitMerge, plan: Plan, *, now: datetime
+    session: AsyncSession,
+    row: PortalVisitMerge,
+    plan: Plan,
+    *,
+    now: datetime,
+    payer_moves: ConversationKeyMove | None = None,
 ) -> Executed:
     """Do what `plan` says, writing the `merged` row in the SAME transaction. The caller
     commits; `AccountChanged` means "evaluate again later" (nothing was kept)."""
@@ -724,7 +686,7 @@ async def execute_plan(
         return Executed(OUTCOME_ABSENT, needs_after=True)
     if plan.kind == KIND_ADOPT:
         return await adopt_visit(session, row, plan, now=now)
-    return await carry_or_discard_visit(session, row, plan, now=now)
+    return await carry_or_discard_visit(session, row, plan, now=now, payer_moves=payer_moves)
 
 
 async def mark_after_done(session: AsyncSession, row_id: UUID) -> None:

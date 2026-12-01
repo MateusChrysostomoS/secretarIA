@@ -38,6 +38,16 @@ from secretaria.services.payments import deposit_lifecycle, notify, payer_data, 
 logger = get_logger(__name__)
 
 
+async def _current_patient(session, ctx: PostBookingContext, appointment) -> Patient | None:
+    """The patient the consultation belongs to NOW (re-read by id), else the one the context
+    carried when it is still there."""
+    if appointment is not None and appointment.patient_id is not None:
+        current = await session.get(Patient, appointment.patient_id)
+        if current is not None and current.tenant_id == ctx.tenant.id:
+            return current
+    return await session.get(Patient, ctx.patient.id)
+
+
 async def _post_booking(ctx: PostBookingContext) -> None:
     if ctx.patient is None:
         logger.debug("pix_deposit_post_booking_skipped_no_patient", tenant_id=str(ctx.tenant.id))
@@ -46,8 +56,13 @@ async def _post_booking(ctx: PostBookingContext) -> None:
     try:
         async with async_session_factory() as session:
             tenant = await session.get(Tenant, ctx.tenant.id)
-            patient = await session.get(Patient, ctx.patient.id)
             appointment = await session.get(Appointment, ctx.appointment.id)
+            # TASK-107 H04: the patient is the CONSULTATION's current one, not the one the job
+            # loaded when it started. A visit of the Portal joined into an account in between
+            # (its record deleted, the consultation moved) must not make the hook give up
+            # and skip the Pix: it goes on with the account's record and conversation. It
+            # gives up only when the consultation itself is gone.
+            patient = await _current_patient(session, ctx, appointment)
             if tenant is None or patient is None or appointment is None:
                 logger.warning(
                     "pix_deposit_post_booking_row_missing",
@@ -55,6 +70,11 @@ async def _post_booking(ctx: PostBookingContext) -> None:
                     appointment_id=str(ctx.appointment.id),
                 )
                 return
+            if patient.id != ctx.patient.id:
+                logger.info(
+                    "pix_deposit_post_booking_followed_the_consultation",
+                    tenant_id=str(ctx.tenant.id),
+                )
 
             conversation_id = await notify.conversation_id_for(session, tenant.id, patient.id)
             try:
