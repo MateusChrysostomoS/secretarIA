@@ -251,6 +251,18 @@ pagamento/pergunta em andamento. Os bloqueios de paciente são ignorados; a leva
 * **A13** - `tests/test_unit_gate_wiring.py`: o dublê do `reply` ganhou `attachment_lost=False` (campo novo do
   `_ReplyContext` da S2); era a única regressão da suíte inteira em `8f185e9`.
 
+## Pagamento vivo dos dois lados - regra inteira (S9, H-19)
+
+`account_paying` fechava "cobrança x cobrança" e "pergunta x pergunta", mas deixava passar a combinação cruzada (a conta com
+um Pix aberto e a visita parada na pergunta de CPF com a escolha guardada no passo: a junção mantinha o `AWAITING_DEPOSIT` da
+conta, copiava a pergunta e apagava a conversa que guardava a escolha). Agora há UMA definição de "pagamento vivo" de um lado,
+usada para os DOIS lados (`visit_merge.has_live_payment`): cobrança aberta, reserva de pagamento viva, ajuste de sinal pendente
+(`payment_blockers`), pergunta do pagador viva (`payer_question_alive`) ou passo de pagamento vivo (`_flow_is_live`:
+`AWAITING_DEPOSIT`, `SERVICE_CATALOG` dentro da janela de reativação, `AWAITING_PAYER_DATA` pela regra do pagador). Se os DOIS
+lados têm pagamento vivo, em QUALQUER combinação, a junção espera (`account_paying`) em todos os modos (normal, forçado pelo
+navegador, teto de 24 h); a rota responde `waiting` no mesmo estado. `account_in_payment_flow` é essa mesma função para a conta.
+O bloqueio de um passo parado dura, no máximo, a janela de reativação (6 h por padrão) contada da última mensagem do lado.
+
 ## Canal (S8)
 
 As decisões "só no Portal" do Pix (botão com a cobrança no id; toque recusado/legado nunca executa) NÃO comparam o canal no

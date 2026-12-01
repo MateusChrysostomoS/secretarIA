@@ -753,13 +753,9 @@ async def test_h03_the_pix_card_buttons_work_in_an_account_chat_that_looks_in_us
     ("account_fields", "reason"),
     [
         ({"handover_state": HandoverState.HUMAN_ACTIVE}, "human_active"),
-        (
-            {"flow_state": FlowState.SERVICE_CATALOG, "flow_step": fr.STEP_AWAITING_CONFIRMATION},
-            "account_in_payment_flow",
-        ),
     ],
 )
-async def test_h03_the_lines_come_over_but_not_the_step_over_a_human_or_the_accounts_own_payment(
+async def test_h03_the_lines_come_over_but_not_the_step_over_a_human_without_a_payment_of_its_own(
     db, env, account_fields, reason
 ) -> None:
     redis = FakeRedis()
@@ -1299,6 +1295,8 @@ async def test_h07_two_open_pix_never_share_a_conversation_the_join_waits(db, en
     # ...and the join goes ahead as soon as the account's own Pix is over
     async with db() as session:
         (await session.get(PixDeposit, own.id)).status = PixDepositStatus.CANCELLED_REFUNDED
+        # (the expiry / cancel hooks take the conversation out of the wait, too)
+        (await session.get(Conversation, account_conversation.id)).flow_state = FlowState.IDLE
         await session.commit()
     row = await _join(db, world, forced=False)
     assert (row.state, row.outcome) == ("merged", "carried")
@@ -2269,3 +2267,139 @@ async def test_h18_whenever_the_visits_payer_question_is_carried_the_cpf_issues_
         (deposit,) = list(await session.scalars(select(PixDeposit)))
     assert deposit.appointment_id == appointment.id and deposit.patient_id == account.id
     assert [log for log in logs if log.get("verdict") == "nothing_pending"] == []
+
+
+# --- S9 (H-19): the crossed combinations wait, and the continuation survives ---------------------
+
+
+async def _answer_the_cpf_as_the_account(db, env, world, redis, conversation):
+    """The patient types the CPF as the ACCOUNT, in the chat that now holds the visit's question:
+    the booking the VISIT chose is replayed and its Pix is issued (the kept choice)."""
+    reply = await tasks._persist_brain_message_inbound(
+        tenant_id=world.tenant_id, external_id=ACCOUNT, text=TYPED_DOCUMENT
+    )
+    assert reply is not None and reply.payer_data_answer == DOCUMENT
+    assert reply.conversation_id == conversation.id
+    tenant = await _tenant(db, world)
+    assert await tasks._keep_payer_data(reply, tenant=tenant, redis=redis)
+    async with db() as session:
+        replayed = await session.get(Conversation, conversation.id)
+    assert (replayed.flow_state, replayed.flow_step) == (
+        FlowState.SERVICE_CATALOG,
+        fr.STEP_AWAITING_CONFIRMATION,
+    )
+    result = await fr._handle_confirmation(
+        replayed,
+        tenant,
+        _Calendar(),
+        fr.LABEL_CONFIRM,
+        "Maria",
+        professionals=[],
+        gate=_turn_booking_gate(reply, tenant, redis=redis),
+    )
+    assert result.flow_state is FlowState.AWAITING_DEPOSIT
+    await tasks._apply_flow_result(reply, result, None, redis=redis, tenant=tenant, waba_token=None)
+
+
+async def test_h19_an_account_with_an_open_pix_holds_a_visit_that_waits_for_the_cpf_until_it_ends(
+    db, env
+) -> None:
+    """The reviewer's case: the browser switched while the visit sat on the provider's CPF question
+    (the reservation was released, the choice lives in the step) and the account already has a Pix
+    open. The join WAITS (the account's wait step is not kept over the visit's choice); when the
+    account's Pix ends the question comes along and the CPF resumes the VISIT's booking."""
+    from secretaria.models.pix_deposit import PixDepositStatus
+
+    redis = FakeRedis()
+    world = await _visit_world(db)
+    await _after_the_code_the_provider_wants_the_cpf(db, world, redis)
+    account, account_conversation = await _account(
+        db, world.tenant_id, in_use=True, flow_state=FlowState.AWAITING_DEPOSIT
+    )
+    own = await _account_pix(
+        db, world.tenant_id, account, account_conversation, status=PixDepositStatus.AWAITING
+    )
+
+    row = await _join(db, world)  # forced: the old Portal already switched
+
+    assert (row.state, row.wait_reason) == ("waiting", "account_paying")
+    async with db() as session:
+        visit_conversation = await session.get(Conversation, world.conversation.id)
+        assert visit_conversation is not None  # the conversation that keeps the choice stands
+        assert visit_conversation.flow_selected_slot == "2030-03-04T10:00"
+        assert (await session.get(Conversation, account_conversation.id)).flow_state == (
+            FlowState.AWAITING_DEPOSIT
+        )
+    async with db() as session:
+        from secretaria.services import visit_merge_queue as queue
+
+        answer = await queue.answer_merge_state(
+            session, redis, world.tenant_id, world.patient.external_id, ACCOUNT
+        )
+    assert answer.state == "waiting"
+
+    # the account's Pix is paid / expires: its wait ends, then the join goes through
+    async with db() as session:
+        (await session.get(PixDeposit, own.id)).status = PixDepositStatus.EXPIRED
+        (await session.get(Conversation, account_conversation.id)).flow_state = FlowState.IDLE
+        await session.execute(update(PortalVisitMerge).values(next_attempt_at=None))
+        await session.commit()
+    row = await _join(db, world, forced=False)
+    assert (row.state, row.outcome) == ("merged", "carried")
+    account, conversation = await _the_account(db, world.tenant_id)
+    assert conversation.flow_state == FlowState.AWAITING_PAYER_DATA
+    assert conversation.flow_selected_slot == "2030-03-04T10:00"  # the visit's choice came along
+
+    await _answer_the_cpf_as_the_account(db, env, world, redis, conversation)
+    async with db() as session:
+        deposits = list(await session.scalars(select(PixDeposit).where(PixDeposit.id != own.id)))
+        (hold,) = list(await session.scalars(select(BookingHold)))
+    assert len(deposits) == 1 and deposits[0].patient_id == account.id  # the visit's booking's Pix
+    assert env.provider.calls[-1][1].payer_document == DOCUMENT
+    assert hold.phase == "payment" and hold.conversation_id == conversation.id
+
+
+async def test_h19_the_reverse_an_account_waiting_for_the_cpf_holds_a_visit_with_an_open_pix(
+    db, env
+) -> None:
+    redis = FakeRedis()
+    world = await _visit_waiting_for_the_pix(db, env, redis)
+    deposit = await _the_visits_charge(db)
+    account, account_conversation = await _account(
+        db,
+        world.tenant_id,
+        in_use=True,
+        flow_state=FlowState.AWAITING_PAYER_DATA,
+        flow_step=pdata.step_for("before", "document", 0),
+    )
+
+    row = await _join(db, world)
+
+    assert (row.state, row.wait_reason) == ("waiting", "account_paying")
+    async with db() as session:
+        assert (await session.get(PixDeposit, deposit.id)).patient_id == world.patient.id  # unmoved
+        assert (await session.get(Conversation, account_conversation.id)).flow_state == (
+            FlowState.AWAITING_PAYER_DATA
+        )
+
+    # the account's question lapses on its own: its old step is left behind, its chat long quiet
+    async with db() as session:
+        for message in await session.scalars(
+            select(Message).where(Message.conversation_id == account_conversation.id)
+        ):
+            message.created_at = datetime.now(UTC) - timedelta(minutes=40)
+        await session.execute(update(PortalVisitMerge).values(next_attempt_at=None))
+        await session.commit()
+    row = await _join(db, world, forced=False)
+    assert (row.state, row.outcome) == ("merged", "carried")
+    _, conversation = await _the_account(db, world.tenant_id)
+    assert conversation.flow_state == FlowState.AWAITING_DEPOSIT  # the visit's Pix wait
+    title, option_id = await _tap(db, conversation.id, "")
+    assert option_id == f"deposit_paid|{deposit.id}"
+    reply = await tasks._persist_brain_message_inbound(
+        tenant_id=world.tenant_id,
+        external_id=ACCOUNT,
+        text=title,
+        interactive_reply_id=option_id,
+    )
+    assert reply.deposit_wait_action == "paid" and reply.deposit_wait_id == deposit.id

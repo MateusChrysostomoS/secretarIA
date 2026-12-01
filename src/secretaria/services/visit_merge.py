@@ -726,6 +726,29 @@ async def _flow_is_live(
     return now - as_utc(latest) < timedelta(minutes=reactivation_gap_minutes(tenant))
 
 
+async def has_live_payment(
+    session: AsyncSession,
+    redis,
+    tenant_id: UUID,
+    patient: Patient,
+    conversations: list[Conversation],
+    now: datetime,
+) -> bool:
+    """THE definition of "this side (a visit or an account) has a payment alive" (TASK-107 S9,
+    H-19), the same for BOTH sides of a join: a Pix waiting, a payment-phase reservation, a pending
+    service-change difference (`payment_blockers`), a payer question still standing
+    (`payer_question_alive`) or a live booking/payment step (`_flow_is_live`: `AWAITING_DEPOSIT`,
+    `SERVICE_CATALOG`, and `AWAITING_PAYER_DATA` by the payer rule)."""
+    if await payment_blockers(session, tenant_id, patient, [c.id for c in conversations], now):
+        return True
+    if await payer_question_alive(session, redis, tenant_id, conversations, now):
+        return True
+    for conversation in conversations:
+        if await _flow_is_live(session, tenant_id, conversation, now, redis):
+            return True
+    return False
+
+
 async def account_in_payment_flow(
     session: AsyncSession,
     tenant_id: UUID,
@@ -734,12 +757,9 @@ async def account_in_payment_flow(
     now: datetime,
     redis=None,
 ) -> bool:
-    """Is the ACCOUNT already in a booking/payment of its own (H03)? The same criterion that
-    holds a visit back in Rule B: a live booking step, a Pix waiting, a payment-phase
-    reservation or a pending service-change difference."""
-    if await _flow_is_live(session, tenant_id, conversation, now, redis):
-        return True
-    return bool(await payment_blockers(session, tenant_id, account, [conversation.id], now))
+    """Is the ACCOUNT already in a booking/payment of its own (H03)? `has_live_payment` for the
+    account's conversation."""
+    return await has_live_payment(session, redis, tenant_id, account, [conversation], now)
 
 
 def _inherit_step(

@@ -49,6 +49,8 @@ from tests.test_visit_merge_queue import (  # noqa: F401 - fixtures
     _body,
     _deposit,
     _hold,
+    _pending_adjustment_on,
+    _put_recent_message,
     _scenario,
     _set,
     _state,
@@ -903,6 +905,124 @@ async def test_m23_failing_rows_answer_waiting_and_an_account_changed_park_is_fo
             select(PortalVisitMerge).where(PortalVisitMerge.tenant_id == tenant.id)
         )
     assert row.state == "merged"
+
+
+# --- S9 (H-19): a payment alive on BOTH sides, in ANY combination, makes the join wait ---------
+
+
+async def _live_pix(ctx, patient, conversation):
+    await _deposit(
+        ctx.db,
+        ctx.tenant,
+        patient,
+        conversation,
+        expires_at=datetime.now(UTC) + timedelta(minutes=20),
+    )
+
+
+async def _live_hold(ctx, patient, conversation):
+    await _hold(ctx.db, ctx.tenant, patient, conversation)
+
+
+async def _live_adjustment(ctx, patient, conversation):
+    await _pending_adjustment_on(
+        SimpleNamespace(db=ctx.db, tenant=ctx.tenant, visit=patient, conversation=conversation)
+    )
+
+
+async def _live_payer_question(ctx, patient, conversation):
+    await _put_recent_message(ctx.db, conversation)
+    await _set(
+        ctx.db,
+        Conversation,
+        conversation.id,
+        flow_state=FlowState.AWAITING_PAYER_DATA,
+        flow_step="payer_data:before:doc:0",
+    )
+
+
+async def _live_booking_step(ctx, patient, conversation):
+    await _put_recent_message(ctx.db, conversation)
+    await _set(
+        ctx.db,
+        Conversation,
+        conversation.id,
+        flow_state=FlowState.SERVICE_CATALOG,
+        flow_step="awaiting_confirmation",
+    )
+
+
+async def _live_payment_wait_step(ctx, patient, conversation):
+    """The Pix wait step with its charge gone (the step alone is what is alive)."""
+    await _put_recent_message(ctx.db, conversation)
+    await _set(ctx.db, Conversation, conversation.id, flow_state=FlowState.AWAITING_DEPOSIT)
+
+
+LIVE_PAYMENTS = {
+    "pix": _live_pix,
+    "hold": _live_hold,
+    "adjustment": _live_adjustment,
+    "payer_question": _live_payer_question,
+    "booking_step": _live_booking_step,
+    "payment_wait_step": _live_payment_wait_step,
+}
+MODES = ("normal", "forced_by_the_browser", "past_the_24h_cap")
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("visit_kind", sorted(LIVE_PAYMENTS))
+@pytest.mark.parametrize("account_kind", sorted(LIVE_PAYMENTS))
+async def test_h19_a_payment_alive_on_both_sides_never_joins_in_any_mode(
+    db, qapi, _worker, account_kind, visit_kind, mode
+) -> None:
+    """Matrix (account x visit x mode): both sides with a live payment of ANY kind - a Pix, a
+    reservation, a service-change difference, a payer question, a live booking step, the Pix wait
+    step - never join: nothing moves or is deleted, the worker parks the row, the public answer is
+    `waiting` (the S7 route x worker invariant)."""
+    ctx = await _scenario(db, qapi)
+    await LIVE_PAYMENTS[visit_kind](ctx, ctx.visit, ctx.conversation)
+    await LIVE_PAYMENTS[account_kind](ctx, ctx.account, ctx.account_conversation)
+    fields = {}
+    if mode == "forced_by_the_browser":
+        fields = {"browser_completed": True}
+    elif mode == "past_the_24h_cap":
+        fields = {"requested_at": datetime.now(UTC) - timedelta(hours=25)}
+    await _row(db, ctx.tenant, **fields)
+
+    async with db() as session:
+        answer = (
+            await queue.answer_merge_state(session, qapi.pool, ctx.tenant.id, VISIT, ACCOUNT)
+        ).state
+    await tasks.merge_brain_message_visit(
+        _ctx(qapi.pool, job_try=va.MERGE_BUSY_RETRIES + 1), str(ctx.tenant.id), VISIT, ACCOUNT
+    )
+
+    row = await _the_row(db)
+    assert row.state == "waiting", (account_kind, visit_kind, mode, row.state)
+    if mode != "normal":  # the patient's own blockers are off: this one is what holds it
+        assert row.wait_reason == "account_paying", (account_kind, visit_kind, mode)
+    assert answer == "waiting", (account_kind, visit_kind, mode, answer)
+    async with db() as session:
+        assert (await session.get(Patient, ctx.visit.id)).external_id == VISIT
+        assert (await session.get(Patient, ctx.account.id)).external_id == ACCOUNT
+        assert await session.get(Conversation, ctx.conversation.id) is not None
+    assert await _count(db, Patient) == 2
+
+
+@pytest.mark.parametrize("kind", sorted(LIVE_PAYMENTS))
+async def test_h19_a_payment_alive_on_only_one_side_does_not_hold_a_forced_join(
+    db, qapi, _worker, kind
+) -> None:
+    """The control of the matrix: with a live payment on ONE side only the join is not held by this
+    rule (the visit's own, in forced mode, is carried; the account's is simply kept)."""
+    ctx = await _scenario(db, qapi)
+    await LIVE_PAYMENTS[kind](ctx, ctx.account, ctx.account_conversation)
+    await _row(db, ctx.tenant, browser_completed=True)
+    await tasks.merge_brain_message_visit(
+        _ctx(qapi.pool, job_try=va.MERGE_BUSY_RETRIES + 1), str(ctx.tenant.id), VISIT, ACCOUNT
+    )
+    row = await _the_row(db)
+    assert row.state == "merged", (kind, row.wait_reason)
 
 
 _unused = (MERGE_URL, KEY, _body, _scenario, PixDeposit, PortalVisitMerge, uuid4, UTC, datetime)

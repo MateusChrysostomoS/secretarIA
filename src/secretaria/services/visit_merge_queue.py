@@ -95,9 +95,9 @@ from secretaria.services.visit_merge import (
     adjustment_count as _adjustment_count,
     delete_patient_trail,
     discard_visit,
+    has_live_payment,
     lock_visit,
     owned_by as _owned_by_clause,
-    payer_question_alive,
     payment_blockers,
 )
 
@@ -663,9 +663,9 @@ async def visit_merge_blockers(
         account_blocker = await account_busy_blocker(redis, row, plan)
         if account_blocker is not None and account_blocker not in codes:
             codes.append(account_blocker)
-    if forced is not None and plan.kind == KIND_CARRY:
-        # Neither the browser's switch nor the 24 h cap lifts this one (S4, A3): two live payments
-        # in one conversation would let a Pix card act on the wrong charge.
+    if plan.kind == KIND_CARRY and WAIT_ACCOUNT_PAYING not in codes:
+        # In EVERY mode - the browser's switch and the 24 h cap lift the patient's own blockers,
+        # never this one (S4 A3, S9 H-19): two live payments in one conversation.
         if await _account_paying_blocker(session, redis, row.tenant_id, plan, now):
             codes.append(WAIT_ACCOUNT_PAYING)
     return codes
@@ -674,25 +674,21 @@ async def visit_merge_blockers(
 async def _account_paying_blocker(
     session: AsyncSession, redis, tenant_id: UUID, plan: Plan, now: datetime
 ) -> bool:
-    """Does the visit hold a live payment while the account has one of its own? Both sides use the
-    ONE criterion of `payment_blockers` (a Pix waiting, a payment-phase reservation, a pending
-    service-change difference). No exception for an account a person of the clinic is handling (S5,
-    H-10): two open Pix must never share a conversation; the older "the lines go, the step does not"
-    (H03) stays only for a human WITHOUT a live payment of the account."""
+    """Does the visit hold a live payment while the account has one of its own - in ANY combination
+    (a Pix, a reservation, a service-change difference, a payer question, a live booking/payment
+    step, on either side)? One definition for both sides (`visit_merge.has_live_payment`, S9 H-19):
+    a join over two payments at once would hand the patient the wrong one - two open Pix in one
+    conversation, a payer question in front of another consultation's pointer, the visit's kept
+    choice deleted under the account's Pix wait. No exception for an account a person of the clinic
+    is handling (S5, H-10)."""
     account = plan.account
     if plan.visit is None or account is None or not plan.account_conversations:
         return False
-    visit_ids = [c.id for c in plan.conversations]
-    account_ids = [c.id for c in plan.account_conversations]
-    if await payment_blockers(
-        session, tenant_id, plan.visit, visit_ids, now
-    ) and await payment_blockers(session, tenant_id, account, account_ids, now):
-        return True
-    # S6 (H-15): TWO payer questions at once - even with no Pix issued and no reservation yet -
-    # would put the visit's question in front of the pointer of ANOTHER consultation: wait for one.
-    return await payer_question_alive(
-        session, redis, tenant_id, plan.conversations, now
-    ) and await payer_question_alive(session, redis, tenant_id, plan.account_conversations, now)
+    return await has_live_payment(
+        session, redis, tenant_id, plan.visit, plan.conversations, now
+    ) and await has_live_payment(
+        session, redis, tenant_id, account, plan.account_conversations, now
+    )
 
 
 # --- the state route ----------------------------------------------------------------------
