@@ -31,7 +31,6 @@ from secretaria.models import (
 )
 from secretaria.services import deposit_wait
 from secretaria.services.booking_hold import conversation_has_live_charge, latest_hold_in
-from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.flow_router import (
     LABEL_RETRY_MENU,
     LABEL_RETRY_YES,
@@ -60,6 +59,7 @@ from secretaria.workers.shared.booking_hold import (
     _taken_day_picker,
     _tenant_tzinfo,
 )
+from secretaria.workers.shared.channel_policy import policy_for
 from secretaria.workers.shared.context import _ReplyContext
 from secretaria.workers.shared.deposit_fallback import (
     DepositWaived,
@@ -186,7 +186,7 @@ async def _handle_deposit_wait(
         waba_token=waba_token,
         body=deposit_lifecycle.before_wait_card_text(until),
         buttons=deposit_lifecycle.wait_buttons(
-            deposit.id if reply.channel == CHANNEL_BRAIN_MESSAGE else None
+            deposit.id if policy_for(reply.channel).names_the_charge_in_pix_buttons else None
         ),
         event="deposit_wait_card_repeated",
     )
@@ -213,7 +213,7 @@ async def _resend_wait_card(reply: _ReplyContext, tenant: Tenant, waba_token: st
         waba_token=waba_token,
         body=deposit_lifecycle.before_wait_card_text(until),
         buttons=deposit_lifecycle.wait_buttons(
-            deposit.id if reply.channel == CHANNEL_BRAIN_MESSAGE else None
+            deposit.id if policy_for(reply.channel).names_the_charge_in_pix_buttons else None
         ),
         event="deposit_wait_card_resent",
     )

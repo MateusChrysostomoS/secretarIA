@@ -22,7 +22,6 @@ from secretaria.schemas.webhook import (
 )
 from secretaria.services import deposit_wait
 from secretaria.services.answer_masks import CODE_MASK
-from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.clinic_region import load_clinic_region
 from secretaria.services.flow_router import (
     LABEL_CONFIRM,
@@ -328,7 +327,7 @@ async def _route_inbound_turn(
     # window of the last cards) is not a typed message, and with a Pix still open nothing it says
     # may run - not even through the commands below (`/menu` voids the waiting charge, "Voltar" is
     # a menu command). It is answered with the notice and the CURRENT card of the open charge.
-    if channel == CHANNEL_BRAIN_MESSAGE and tap_rejected:
+    if policy.refuses_stale_pix_taps and tap_rejected:
         open_charges = await deposit_wait.open_deposits(session, conversation)
         if open_charges or conversation.flow_state == FlowState.AWAITING_DEPOSIT:
             return _ReplyContext(
@@ -801,7 +800,7 @@ async def _route_inbound_turn(
             elif tapped_verdict == "paid":
                 current, verdict = tapped, "paid"
         elif (
-            channel == CHANNEL_BRAIN_MESSAGE
+            policy.refuses_stale_pix_taps
             and verdict == "waiting"
             and (tap_rejected or (tap_kind != "other" and interactive_reply_id is not None))
         ):

@@ -21,7 +21,7 @@ from secretaria.models import Conversation, PixDeposit, PixDepositStatus, Tenant
 from secretaria.models.conversation import FlowState
 from secretaria.services import deposit_wait
 from secretaria.services.booking_hold import latest_hold_in
-from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE, sender_persists_outbound
+from secretaria.services.channel_sender import sender_persists_outbound
 from secretaria.services.flow_router import (
     LABEL_RETRY_MENU,
     LABEL_RETRY_YES,
@@ -32,6 +32,7 @@ from secretaria.services.payments import booking_charge, deposit_lifecycle
 from secretaria.services.payments.failure_reason import FailureReason
 from secretaria.services.whatsapp import interactive_buttons_record
 from secretaria.workers.shared.booking_hold import _tenant_tzinfo
+from secretaria.workers.shared.channel_policy import policy_for
 from secretaria.workers.shared.context import _ReplyContext
 from secretaria.workers.shared.deposit_fallback import _confirm_failed, _confirm_without_deposit
 from secretaria.workers.shared.sender import _record_outbound, _reply_sender
@@ -86,7 +87,9 @@ async def _send_deposit_request_notice(
                 if kind == "buttons":
                     # The Portal's card carries WHICH charge it is about (TASK-107 S5, H-10).
                     buttons = deposit_lifecycle.wait_buttons(
-                        request["deposit_id"] if reply.channel == CHANNEL_BRAIN_MESSAGE else None
+                        request["deposit_id"]
+                        if policy_for(reply.channel).names_the_charge_in_pix_buttons
+                        else None
                     )
                     result = await sender.send_buttons(
                         to=reply.patient_ref, body=body, buttons=buttons

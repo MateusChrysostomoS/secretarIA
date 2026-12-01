@@ -25,6 +25,8 @@ def test_portal_policy_values() -> None:
     assert PORTAL.shows_typing_indicator is True
     assert PORTAL.consent_scope == "no Portal Brain-Message"
     assert PORTAL.requires_whatsapp_activation is False
+    assert PORTAL.names_the_charge_in_pix_buttons is True
+    assert PORTAL.refuses_stale_pix_taps is True
 
 
 def test_whatsapp_policy_values() -> None:
@@ -38,6 +40,8 @@ def test_whatsapp_policy_values() -> None:
     assert WHATSAPP.shows_typing_indicator is False
     assert WHATSAPP.consent_scope == "no WhatsApp"
     assert WHATSAPP.requires_whatsapp_activation is True
+    assert WHATSAPP.names_the_charge_in_pix_buttons is False
+    assert WHATSAPP.refuses_stale_pix_taps is False
 
 
 @pytest.mark.parametrize("channel", [None, "", "telegram", "WHATSAPP"])

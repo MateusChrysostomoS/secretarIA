@@ -251,6 +251,12 @@ pagamento/pergunta em andamento. Os bloqueios de paciente são ignorados; a leva
 * **A13** - `tests/test_unit_gate_wiring.py`: o dublê do `reply` ganhou `attachment_lost=False` (campo novo do
   `_ReplyContext` da S2); era a única regressão da suíte inteira em `8f185e9`.
 
+## Canal (S8)
+
+As decisões "só no Portal" do Pix (botão com a cobrança no id; toque recusado/legado nunca executa) NÃO comparam o canal no
+código neutro: são os atributos `names_the_charge_in_pix_buttons` e `refuses_stale_pix_taps` de
+`workers/shared/channel_policy.py` (regra do repo, `tests/test_channel_branches.py` com o `ALLOWED` original).
+
 ## Correções da 4ª rodada da revisão do Codex (S7)
 
 Os três achados eram resíduos nas BORDAS de correções anteriores; cada um ganhou um teste de INVARIANTE.
