@@ -43,8 +43,15 @@ confirmação. Decisão do dono (2026-11-30): levar para a conta.
   apontando para elas (ex.: Pix pago promovendo a consulta) ou terminou antes (e é visto e levado) ou espera a fusão
   e falha na chave estrangeira, refazendo com os dados já movidos (prova em Postgres: `tasks/TASK-103/evidence/07`).
 - `discard_visit(..., into_external_id=...)` (só o job de fusão passa o argumento) chama `_carry_into_account` quando
-  a visita tem consulta (`appointments`) ou sinal VIVO (`pix_deposits` aguardando ou pago, ou já ligado a consulta),
-  por `patient_id` OU `conversation_id`; um Pix expirado sozinho não muda nada. Move para a ficha/conversa da conta:
+  a visita tem consulta (`appointments`) ou qualquer sinal (`pix_deposits`), por `patient_id` OU `conversation_id`.
+  TODO sinal da visita vai para a conta, qualquer status (N3, dono 2026-11-30): o provedor aceita Pix depois do
+  vencimento (`event_processor._claim_paid` leva EXPIRED → PAID) e a promoção cria a consulta com o paciente e o
+  `booking_snapshot` do sinal. Um Pix EXPIRED sozinho (sem consulta nem sinal vivo) leva só ele mesmo e os itens de
+  atenção dele (`payment_attention_items` com aquele `deposit_id`), criando ficha/conversa da conta se faltarem — sem
+  etapa, aceite LGPD nem mensagens (M4). A transferência completa abaixo exige consulta ou sinal VIVO (aguardando,
+  pago, ou já ligado a consulta). O status lido pela fusão pode estar velho (o webhook não trava a visita): as linhas
+  vão do mesmo jeito, e a escrita da fusão só toca paciente/conversa/snapshot, nunca o status (prova em Postgres:
+  `tests/test_visit_merge_late_pix.py`, opt-in `PAYMENTS_TEST_PG_URL`). Move para a ficha/conversa da conta:
   consultas, sinais (inclusive `booking_snapshot.conversation_id`, lido pela promoção paga), `deposit_release_offers`,
   `appointment_reminders`, `payment_attention_items`, `patient_payment_customers` (o da visita só se a conta não
   tiver um do mesmo provedor), o paciente de TODAS as reservas (a de ajuste de serviço não tem conversa) e, para a
@@ -62,12 +69,14 @@ confirmação. Decisão do dono (2026-11-30): levar para a conta.
   (só no canal Portal e só nesta clínica).
 - `discard_empty_visit` (retenção, TASK-042) trava a visita ANTES de contar se ela está vazia: a checagem e o
   descarte veem a mesma visita.
-- Visita sem consulta nem sinal vivo: comportamento idêntico ao de 2026-10-01 (nada criado, nada movido).
+- Visita sem consulta nem sinal (de qualquer status): comportamento idêntico ao de 2026-10-01 (nada criado, nada
+  movido).
 - No job, se mensagens foram levadas, nenhuma abertura é empilhada, qualquer que seja a idade delas
   (`brain_message_merge_opening_carried`): a paciente cai na confirmação ou no Pix, e uma espera de Pix não vira menu.
-- Log: `visit_discarded carried_appointments=N carried_messages=M` e `brain_message_merge_discarded
-  carried_appointments=N` (sem dados pessoais).
-- Testes: `tests/test_visit_merge_carry.py` (21). Prova local (kit sintético, e-mail desligado no início): consulta
+- Log: `visit_discarded carried_appointments=N carried_deposits=D carried_messages=M` e
+  `brain_message_merge_discarded carried_appointments=N` (sem dados pessoais).
+- Testes: `tests/test_visit_merge_carry.py` (21) e `tests/test_visit_merge_late_pix.py` (Pix vencido pago depois da
+  fusão: consulta criada na conta, ou `slot_taken` com o item de atenção na conta; corrida em Postgres). Prova local (kit sintético, e-mail desligado no início): consulta
   na ficha da conta, listada em "Suas consultas", confirmação na conversa da conta, agenda com o nome —
   `C:/TECH/BRAIN/tasks/TASK-103/`. Revisão Codex e respostas: `tasks/TASK-103/REVIEW.md`.
 - Não coberto / risco aceito (detalhe e veredito do revisor em `tasks/TASK-103/REVIEW.md`):
@@ -80,8 +89,10 @@ confirmação. Decisão do dono (2026-11-30): levar para a conta.
     separada);
   - a trava pode entrar em impasse com o webhook de pagamento (ordens de trava opostas); o Postgres aborta um lado e
     os dois repetem (Retry do job, varredura de pagamentos);
-  - um Pix expirado que o provedor confirma DEPOIS da fusão fica com o vínculo antigo e vira atenção para a clínica —
-    igual antes desta tarefa;
+  - (resolvido, N3) um Pix expirado que o provedor confirma DEPOIS da fusão ficava com o vínculo antigo; agora o sinal
+    já está na conta e a promoção cria a consulta ali (ou pede à clínica, com a paciente identificada). Resta: uma
+    conta criada aqui só por esse sinal (nunca tinha falado com a clínica) não herda nome nem aceite da visita (M4);
+    se o dinheiro chegar antes de a paciente informar o nome na conta, o evento da consulta tardia pode sair sem nome;
   - a falha de chave que a trava provoca numa promoção concorrente sai no log do worker com os parâmetros do INSERT
     (o motor do banco não esconde parâmetros) — risco de nome do atendido em log, anterior a esta tarefa; corrigir é
     `hide_parameters` no motor (mudança global, separada);

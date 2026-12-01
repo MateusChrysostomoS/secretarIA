@@ -24,8 +24,9 @@ when the account never talked to this clinic. The account inherits the visit's c
 its own audit row), the visit's step when the account's own is stale, and the bot's messages
 from the first booking on (the confirmation, the Pix card). The greeting, e-mail, code
 exchange and files are still thrown away, so the opening still shows once. A visit that
-booked nothing (an expired charge alone is not a booking) carries nothing and is discarded
-exactly as before. Codex review of these rules: BRAIN `tasks/TASK-103/REVIEW.md`.
+booked nothing is discarded exactly as before - except that an expired charge, which is not
+a booking but can still be paid late, is moved alone into the account (no consent, step or
+message comes with it). Codex review of these rules: BRAIN `tasks/TASK-103/REVIEW.md`.
 
 The function does not commit: the caller owns the transaction. Children are deleted
 explicitly because SQLite (tests) does not enforce ON DELETE CASCADE.
@@ -100,11 +101,13 @@ class VisitDiscard:
     messages: int = 0
     carried_appointments: int = 0
     carried_messages: int = 0
+    carried_deposits: int = 0
 
 
 @dataclass(frozen=True)
 class _Carried:
     appointments: int = 0
+    deposits: int = 0
     messages: int = 0
 
 
@@ -143,6 +146,7 @@ async def discard_visit(
         tenant_id=str(tenant_id),
         messages=message_count,
         carried_appointments=carried.appointments,
+        carried_deposits=carried.deposits,
         carried_messages=carried.messages,
     )
     return VisitDiscard(
@@ -150,6 +154,7 @@ async def discard_visit(
         messages=message_count,
         carried_appointments=carried.appointments,
         carried_messages=carried.messages,
+        carried_deposits=carried.deposits,
     )
 
 
@@ -198,11 +203,12 @@ async def _carry_into_account(
 ) -> _Carried:
     """Move what the visit booked onto the account's patient and conversation.
 
-    Triggered by an appointment or a LIVE Pix deposit (awaiting or paid) of the visit - an
-    expired, never-paid charge alone is not a booking and changes nothing. Everything else
-    that can point at a visit (reminders, release offers, attention items, payment customer,
-    holds) only exists alongside one of those. Nothing here deletes the visit:
-    `discard_visit` does that afterwards, and what was moved is no longer the visit's.
+    Every Pix deposit of the visit moves, whatever its status: an expired charge can still be
+    paid late. The full carry (reminders, release offers, holds, payment customer, consent,
+    step, messages) is triggered by an appointment or a LIVE deposit (awaiting or paid); an
+    expired, never-paid charge alone is not a booking and takes only itself and the attention
+    items about it. Nothing here deletes the visit: `discard_visit` does that afterwards, and
+    what was moved is no longer the visit's.
     """
     conversation_ids = [conversation.id for conversation in conversations]
 
@@ -224,19 +230,16 @@ async def _carry_into_account(
             select(PixDeposit).where(PixDeposit.tenant_id == tenant_id, owned_by_visit(PixDeposit))
         )
     )
-    live_deposits = [
-        deposit
-        for deposit in deposits
-        if deposit.status in _LIVE_DEPOSIT_STATUSES or deposit.appointment_id is not None
-    ]
-    if not appointments and not live_deposits:
+    if not appointments and not deposits:
         return _Carried()
-    booked_at = min(as_utc(row.created_at) for row in (*appointments, *live_deposits))
 
     account, account_conversation = await _account_rows(session, tenant_id, into_external_id)
-    account_busy = await _conversation_in_use(session, tenant_id, account_conversation)
     visit_conversations = {str(conversation_id) for conversation_id in conversation_ids}
-
+    # Every charge follows, whatever its status (N3): the provider still accepts a Pix after
+    # its due date (`event_processor._claim_paid` takes EXPIRED -> PAID), and the promotion
+    # builds the consultation from the deposit's patient and snapshot - both must be alive. A
+    # status read here may already be stale (the webhook does not lock the visit); the rows
+    # move all the same, and the flush only writes these columns, never the status.
     for row in (*appointments, *deposits):
         if row.patient_id == visit.id:
             row.patient_id = account.id
@@ -250,6 +253,28 @@ async def _carry_into_account(
                 **snapshot,
                 "conversation_id": str(account_conversation.id),
             }
+
+    live_deposits = [
+        deposit
+        for deposit in deposits
+        if deposit.status in _LIVE_DEPOSIT_STATUSES or deposit.appointment_id is not None
+    ]
+    if not appointments and not live_deposits:
+        # An expired, never-paid charge is not a booking (M4): the account inherits no step,
+        # consent or message from it - only the charges and the clinic's items about them.
+        await session.execute(
+            update(PaymentAttentionItem)
+            .where(
+                PaymentAttentionItem.tenant_id == tenant_id,
+                PaymentAttentionItem.patient_id == visit.id,
+                PaymentAttentionItem.deposit_id.in_([deposit.id for deposit in deposits]),
+            )
+            .values(patient_id=account.id)
+        )
+        await session.flush()
+        return _Carried(deposits=len(deposits))
+    booked_at = min(as_utc(row.created_at) for row in (*appointments, *live_deposits))
+    account_busy = await _conversation_in_use(session, tenant_id, account_conversation)
 
     for model in (DepositReleaseOffer, AppointmentReminder, PaymentAttentionItem):
         await session.execute(
@@ -324,7 +349,7 @@ async def _carry_into_account(
             )
         moved_messages = len(message_ids)
     await session.flush()
-    return _Carried(appointments=len(appointments), messages=moved_messages)
+    return _Carried(appointments=len(appointments), deposits=len(deposits), messages=moved_messages)
 
 
 async def _account_rows(

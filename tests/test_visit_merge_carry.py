@@ -569,32 +569,70 @@ async def test_only_the_hold_a_deposit_pays_for_moves(db) -> None:
     assert await _count(db, BookingHold) == 0
 
 
-async def test_abandoned_pix_alone_carries_nothing(db) -> None:
-    """M4: an expired, never-paid charge is not a booking: the visit goes exactly as before."""
+async def test_abandoned_pix_alone_carries_only_the_charge(db) -> None:
+    """M4 + N3: an expired, never-paid charge is not a booking - the account inherits no step,
+    no consent and no message from it. But the provider may still be paid late (EXPIRED ->
+    PAID), so the charge itself and what points at it follow the account (opened here when it
+    never talked to this clinic), its snapshot naming the account's conversation."""
     tenant = await _tenant(db)
-    visit, _ = await _portal_patient(db, tenant, VISIT, messages=3)
+    visit, visit_conv = await _portal_patient(db, tenant, VISIT, messages=3)
     async with db() as session:
+        (await session.get(Conversation, visit_conv.id)).flow_state = FlowState.AWAITING_DEPOSIT
+        deposit = PixDeposit(
+            tenant_id=tenant.id,
+            patient_id=visit.id,
+            conversation_id=None,  # the expiry clears it; the snapshot keeps the conversation
+            amount_cents=6000,
+            percent_applied=30,
+            status=PixDepositStatus.EXPIRED,
+            provider="asaas",
+            provider_charge_id="pay_dead",
+            deposit_timing=DEPOSIT_TIMING_BEFORE,
+            created_at=_recent(600),
+            booking_snapshot={
+                "conversation_id": str(visit_conv.id),
+                "start_at": "2026-12-03T13:30:00+00:00",
+                "end_at": "2026-12-03T14:00:00+00:00",
+            },
+        )
+        session.add(deposit)
+        await session.flush()
         session.add(
-            PixDeposit(
+            PaymentAttentionItem(
                 tenant_id=tenant.id,
+                deposit_id=deposit.id,
                 patient_id=visit.id,
-                conversation_id=None,
-                amount_cents=6000,
-                percent_applied=30,
-                status=PixDepositStatus.EXPIRED,
                 provider="asaas",
-                provider_charge_id="pay_dead",
-                deposit_timing=DEPOSIT_TIMING_BEFORE,
-                created_at=_recent(600),
+                reason="amount_under",
+                dedupe_key="asaas:pay_dead:amount_under",
             )
         )
         await session.commit()
     async with db() as session:
         result = await discard_visit(session, tenant.id, VISIT, into_external_id=ACCOUNT)
         await session.commit()
-    assert result.carried_appointments == 0
-    assert await _count(db, Patient) == 0
-    assert await _count(db, Conversation) == 0
+    assert (result.carried_appointments, result.carried_messages) == (0, 0)
+    async with db() as session:
+        account = await session.scalar(select(Patient).where(Patient.external_id == ACCOUNT))
+        account_conv = await session.scalar(select(Conversation))
+        moved = await session.get(PixDeposit, deposit.id)
+        item = await session.scalar(select(PaymentAttentionItem))
+        carried_consent = await session.scalar(
+            select(func.count())
+            .select_from(ConsentEvent)
+            .where(ConsentEvent.kind == "visit_terms_carried")
+        )
+    assert await _count(db, Patient) == 1
+    assert account_conv.patient_id == account.id
+    assert (moved.patient_id, moved.conversation_id) == (account.id, None)
+    assert moved.booking_snapshot["conversation_id"] == str(account_conv.id)
+    assert moved.booking_snapshot["start_at"] == "2026-12-03T13:30:00+00:00"
+    assert item.patient_id == account.id
+    # Nothing else of the visit: no consent, no step, no message (the opening still shows once).
+    assert account.lgpd_accepted is False
+    assert carried_consent == 0
+    assert account_conv.flow_state != FlowState.AWAITING_DEPOSIT
+    assert await _count(db, Message) == 0
 
 
 async def test_carried_consent_leaves_an_audit_record_for_the_account(db) -> None:
