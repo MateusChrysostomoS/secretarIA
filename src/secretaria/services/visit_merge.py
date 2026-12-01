@@ -127,20 +127,7 @@ async def discard_visit(
         carried = await _carry_into_account(
             session, tenant_id, patient, conversations, into_external_id
         )
-    message_count = 0
-    if conversation_ids:
-        message_count = (
-            await session.scalar(
-                select(func.count())
-                .select_from(Message)
-                .where(Message.conversation_id.in_(conversation_ids))
-            )
-            or 0
-        )
-        for child in (Message, ConversationPiiTokenMap, BookingHold):
-            await session.execute(delete(child).where(child.conversation_id.in_(conversation_ids)))
-        await session.execute(delete(Conversation).where(Conversation.id.in_(conversation_ids)))
-    await session.execute(delete(Patient).where(Patient.id == patient.id))
+    message_count = await delete_patient_trail(session, patient.id, conversation_ids)
     logger.info(
         "visit_discarded",
         tenant_id=str(tenant_id),
@@ -158,8 +145,34 @@ async def discard_visit(
     )
 
 
+async def delete_patient_trail(
+    session: AsyncSession, patient_id: UUID, conversation_ids: list[UUID]
+) -> int:
+    """Delete a Portal patient row and the conversation data under it; return the message count.
+
+    Children are deleted explicitly because SQLite (tests) does not enforce ON DELETE CASCADE.
+    Shared by the discard of a visit and by the adoption, which throws away the account's
+    EMPTY record (`visit_merge_queue.adopt_visit`).
+    """
+    message_count = 0
+    if conversation_ids:
+        message_count = (
+            await session.scalar(
+                select(func.count())
+                .select_from(Message)
+                .where(Message.conversation_id.in_(conversation_ids))
+            )
+            or 0
+        )
+        for child in (Message, ConversationPiiTokenMap, BookingHold):
+            await session.execute(delete(child).where(child.conversation_id.in_(conversation_ids)))
+        await session.execute(delete(Conversation).where(Conversation.id.in_(conversation_ids)))
+    await session.execute(delete(Patient).where(Patient.id == patient_id))
+    return message_count
+
+
 async def _lock_visit(
-    session: AsyncSession, tenant_id: UUID, external_id: str
+    session: AsyncSession, tenant_id: UUID, external_id: str, *, lock: bool = True
 ) -> tuple[Patient | None, list[Conversation]]:
     """The visit's patient and conversations, locked FOR UPDATE (Postgres; SQLite ignores it).
 
@@ -171,26 +184,28 @@ async def _lock_visit(
     the merge's reads and its delete lost its patient. The lock orders differently from the
     payment writers (deposit row first, then the patient's key): Postgres breaks such a
     deadlock by aborting one side, and both sides retry (the merge job, the payment sweep).
+
+    `lock=False` is the plain read the cheap pre-checks use (the merge-state route, the job's
+    first look): no lock, nothing held.
     """
-    patient = await session.scalar(
-        select(Patient)
-        .where(
-            Patient.tenant_id == tenant_id,
-            Patient.channel == CHANNEL_BRAIN_MESSAGE,
-            Patient.external_id == external_id,
-        )
-        .with_for_update()
+    patient_query = select(Patient).where(
+        Patient.tenant_id == tenant_id,
+        Patient.channel == CHANNEL_BRAIN_MESSAGE,
+        Patient.external_id == external_id,
     )
+    if lock:
+        patient_query = patient_query.with_for_update()
+    patient = await session.scalar(patient_query)
     if patient is None:
         return None, []
-    conversations = list(
-        await session.scalars(
-            select(Conversation)
-            .where(Conversation.patient_id == patient.id)
-            .order_by(Conversation.created_at)
-            .with_for_update()
-        )
+    conversation_query = (
+        select(Conversation)
+        .where(Conversation.patient_id == patient.id)
+        .order_by(Conversation.created_at)
     )
+    if lock:
+        conversation_query = conversation_query.with_for_update()
+    conversations = list(await session.scalars(conversation_query))
     return patient, conversations
 
 

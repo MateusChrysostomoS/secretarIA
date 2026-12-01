@@ -131,7 +131,7 @@ async def test_many_workers_promoting_one_paid_charge_create_one_consultation(ma
         await asyncio.sleep(0.02)
         notices.extend(m.body for m in messages)
 
-    async def enqueue_hooks(redis, tenant_id, appointment_id, source):
+    async def enqueue_hooks(redis, tenant_id, appointment_id, source, portal_ref=None):
         hooks.append(str(appointment_id))
 
     monkeypatch.setattr(booking_promotion, "calendar_for_booking", calendar_for_booking)

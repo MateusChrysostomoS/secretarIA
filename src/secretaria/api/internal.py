@@ -76,6 +76,8 @@ from secretaria.schemas.internal import (
     BrainMessageVisitDiscard,
     BrainMessageVisitDiscardOut,
     BrainMessageVisitMerge,
+    BrainMessageVisitMergeState,
+    BrainMessageVisitMergeStateOut,
     InternalAppointment,
     InternalAppointmentList,
     InternalPatient,
@@ -83,7 +85,13 @@ from secretaria.schemas.internal import (
     PatientInsuranceOverviewOut,
     TypingAck,
 )
-from secretaria.services import list_options, media_storage, message_status
+from secretaria.services import (
+    list_options,
+    media_storage,
+    message_status,
+    visit_activity,
+    visit_merge_queue,
+)
 from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.patient_insurance_overview import patient_insurance_overview
 from secretaria.services.typing_indicator import mark_typing, typing_by as typing_by_for
@@ -1177,18 +1185,21 @@ async def patient_typing(
     "/brain-message/visits/merge",
     response_model=BrainMessageAck,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="A Portal visit was merged into an existing account (internal)",
+    summary="Ask to join a Portal visit into an existing account (internal)",
     description=(
         "brain-api calls this after a visit's code proved an address that already had an "
-        "identity at the clinic. The visit's own conversation is discarded and the account's "
-        "conversation gets the menu (or, if the account never had one, the normal opening). "
-        "Idempotent; returns 202 immediately, the work runs in the worker. Requires the "
-        "X-Internal-Api-Key header."
+        "identity at the clinic - at the code check, and again at `/pending/complete` with "
+        "`browser_completed: true`. The request is recorded as a durable queue row (idempotent: "
+        "never demotes a merged one, `browser_completed` is stamped once) and the join job is "
+        "enqueued; returns 202 immediately, the work runs in the worker. The state of the join "
+        "is read with `/visits/merge-state`. Requires the X-Internal-Api-Key header."
     ),
     responses={**_INTERNAL_RESPONSES, 422: {"description": "Visit and account are the same."}},
 )
 async def merge_brain_message_visit_route(
-    payload: BrainMessageVisitMerge, request: Request
+    payload: BrainMessageVisitMerge,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
 ) -> BrainMessageAck:
     if payload.visit_external_id == payload.into_external_id:
         raise HTTPException(
@@ -1196,14 +1207,81 @@ async def merge_brain_message_visit_route(
             detail="A visit cannot be merged into itself.",
         )
     pool = _arq_pool_or_503(request)
+    await visit_merge_queue.ensure_request(
+        session,
+        payload.tenant_id,
+        payload.visit_external_id,
+        payload.into_external_id,
+        browser_completed=payload.browser_completed,
+    )
+    await session.commit()
+    # Always enqueued (no push lock): an explicit request is never swallowed, and a duplicate
+    # job is harmless - the row's lock serialises the runs.
     await pool.enqueue_job(
         "merge_brain_message_visit",
         str(payload.tenant_id),
         payload.visit_external_id,
         payload.into_external_id,
     )
-    logger.info("brain_message_visit_merge_queued", tenant_id=str(payload.tenant_id))
+    logger.info(
+        "brain_message_visit_merge_queued",
+        tenant_id=str(payload.tenant_id),
+        browser_completed=payload.browser_completed,
+    )
     return BrainMessageAck(status="queued")
+
+
+@router.post(
+    "/brain-message/visits/merge-state",
+    response_model=BrainMessageVisitMergeStateOut,
+    summary="Has this Portal visit been joined into the account yet? (internal)",
+    description=(
+        "brain-api polls this every ~4 s while the Portal waits. `none`: nothing to wait for "
+        "(the visit never accepted the terms) - switch now. `waiting`: the visit is not quiet "
+        "(a payment or a question in flight) or the join keeps failing - stay on the visit. "
+        "`merging`: quiet, the join was nudged - show the loading message. `merged`: "
+        "done - switch. Cheap: indexed reads and one Redis read, no lock; logs no identifier. "
+        "Requires the X-Internal-Api-Key header."
+    ),
+    responses={**_INTERNAL_RESPONSES, 422: {"description": "Visit and account are the same."}},
+)
+async def brain_message_visit_merge_state(
+    payload: BrainMessageVisitMergeState,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> BrainMessageVisitMergeStateOut:
+    if payload.visit_external_id == payload.into_external_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A visit cannot be merged into itself.",
+        )
+    pool = getattr(request.app.state, "arq_pool", None)
+    answer = await visit_merge_queue.answer_merge_state(
+        session,
+        pool,
+        payload.tenant_id,
+        payload.visit_external_id,
+        payload.into_external_id,
+    )
+    if answer.push and pool is not None:
+        # The visit is quiet: nudge the queue (no duplicate in a burst of polls). Best effort -
+        # the sweep (every 15 s) is the safety net.
+        if await visit_activity.claim_push(pool, payload.tenant_id, payload.visit_external_id):
+            try:
+                await pool.enqueue_job(
+                    "merge_brain_message_visit",
+                    str(payload.tenant_id),
+                    payload.visit_external_id,
+                    payload.into_external_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("brain_message_merge_push_failed", error=type(exc).__name__)
+    logger.info(
+        "brain_message_visit_merge_state",
+        tenant_id=str(payload.tenant_id),
+        state=answer.state,
+    )
+    return BrainMessageVisitMergeStateOut(state=answer.state)
 
 
 @router.post(

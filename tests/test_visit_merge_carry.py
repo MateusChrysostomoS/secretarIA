@@ -44,7 +44,9 @@ from tests.test_visit_merge import (  # noqa: F401 - fixtures
     ACCOUNT,
     VISIT,
     _count,
+    _ctx,
     _portal_patient,
+    _row,
     _tenant,
     _worker,
     db,
@@ -92,7 +94,7 @@ async def test_merge_carries_a_booked_visit_into_the_account(db, _worker) -> Non
     account, account_conv = await _portal_patient(db, tenant, ACCOUNT, messages=5)
     appointment = await _book(db, tenant, visit, visit_conv, created_at=_recent(30))
 
-    await tasks.merge_brain_message_visit({"redis": None}, str(tenant.id), VISIT, ACCOUNT)
+    await tasks.merge_brain_message_visit(_ctx(), str(tenant.id), VISIT, ACCOUNT)
 
     async with db() as session:
         assert await session.scalar(select(Patient).where(Patient.external_id == VISIT)) is None
@@ -503,8 +505,11 @@ async def test_job_never_stacks_the_menu_on_a_carried_booking(db, _worker) -> No
     async with db() as session:
         (await session.get(Conversation, visit_conv.id)).flow_state = FlowState.AWAITING_DEPOSIT
         await session.commit()
+    # TASK-107: a patient still in the Pix wait holds a merge back; this one is FORCED (the
+    # browser already switched), which is the case the carried Pix wait exists for.
+    await _row(db, tenant, browser_completed=True)
 
-    await tasks.merge_brain_message_visit({"redis": None}, str(tenant.id), VISIT, ACCOUNT)
+    await tasks.merge_brain_message_visit(_ctx(), str(tenant.id), VISIT, ACCOUNT)
 
     async with db() as session:
         conversation = await session.get(Conversation, account_conv.id)

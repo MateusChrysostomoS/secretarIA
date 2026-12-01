@@ -97,7 +97,7 @@ def env(monkeypatch) -> Env:
         for message in messages:
             e.notices.append((patient.channel, message.body))
 
-    async def enqueue_hooks(redis, tenant_id, appointment_id, source):
+    async def enqueue_hooks(redis, tenant_id, appointment_id, source, portal_ref=None):
         e.hooks.append((str(appointment_id), source))
 
     monkeypatch.setattr(booking_promotion, "calendar_for_booking", calendar_for_booking)

@@ -3,6 +3,7 @@
 from hashlib import sha256
 from uuid import UUID, uuid4
 
+from arq import Retry
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,7 +22,7 @@ from secretaria.models import (
     Tenant,
 )
 from secretaria.schemas.webhook import decode_action_id
-from secretaria.services import list_options, visit_activity
+from secretaria.services import list_options, visit_activity, visit_merge_queue
 from secretaria.services.channel_sender import (
     CHANNEL_BRAIN_MESSAGE,
 )
@@ -48,6 +49,23 @@ from secretaria.workers.turn_router import (
 )
 
 logger = get_logger(__name__)
+
+
+class VisitRecordGone(Exception):
+    """The visit's record vanished between the turn's read and its write: a merge committed
+    in that window (TASK-107). Not a duplicate - the job must try again, and the retry finds
+    the visit joined (the durable row) and answers in the account."""
+
+
+def _is_foreign_key_violation(exc: IntegrityError) -> bool:
+    orig = getattr(exc, "orig", None)
+    cause = getattr(orig, "__cause__", None)
+    for source in (orig, cause):
+        code = getattr(source, "sqlstate", None) or getattr(source, "pgcode", None)
+        if code == "23503":
+            return True
+    return "foreign key" in str(orig).lower()
+
 
 # Use Redis's clock and update each bucket atomically across worker processes.
 # The silence key preserves the count at the time the bucket was exceeded and
@@ -396,6 +414,26 @@ async def _persist_brain_message_inbound(
                         Patient.external_id == external_id,
                     )
                 )
+                if patient is None:
+                    # TASK-107: a visit that was already JOINED into an account is never
+                    # recreated under its old handle - the durable row decides (the Redis
+                    # mark is only a shortcut). The message is the account's.
+                    joined_into = await visit_merge_queue.merged_account_for(
+                        session, tenant.id, external_id
+                    )
+                    if joined_into is not None:
+                        logger.info(
+                            "brain_message_inbound_joined_visit_redirected",
+                            tenant_id=str(tenant.id),
+                        )
+                        external_id = joined_into
+                        patient = await session.scalar(
+                            select(Patient).where(
+                                Patient.tenant_id == tenant.id,
+                                Patient.channel == CHANNEL_BRAIN_MESSAGE,
+                                Patient.external_id == external_id,
+                            )
+                        )
                 is_returning_patient = patient is not None
                 if patient is None:
                     # `wa_id` stays NULL: this person has no WhatsApp number.
@@ -475,7 +513,12 @@ async def _persist_brain_message_inbound(
                     action_button=action_button,
                     attachment=attachment,
                 )
-        except IntegrityError:
+        except IntegrityError as exc:
+            if _is_foreign_key_violation(exc):
+                # The visit's record was joined into an account under this very write: the
+                # message is NOT a duplicate and must not be lost - retry (TASK-107).
+                logger.info("brain_message_visit_record_gone", tenant_id=str(tenant_id))
+                raise VisitRecordGone from exc
             # A concurrent call already claimed this dedupe id, or raced us to
             # the (tenant, channel, external_id) constraint.
             logger.info("brain_message_duplicate_race", dedupe_id=dedupe_id)
@@ -507,31 +550,39 @@ async def process_brain_message_inbound(
     """
     tenant = UUID(tenant_id)
     redis = ctx.get("redis")
-    # The attachment branch has its own pre-upload quota and ends in a fixed
-    # receipt (including captions), never reaching the LLM; skipping here avoids
-    # orphaning bytes the API already stored in R2.
-    if attachment is None and not await _admit_portal_message(redis, tenant, external_id):
-        return
-
     # TASK-104: the whole turn holds this handle "busy", so a merge of the visit waits for
     # the booking, the Pix and the confirmation this turn may still be writing. Marked
-    # BEFORE asking whether the visit was merged (see services/visit_activity.py): a merge
-    # that already started is seen here, and this message - still queued when the patient's
-    # screen switched - is answered in the account, never in a visit recreated under the
-    # old handle. Such a turn no longer touches the visit, so it lets go at once.
+    # BEFORE asking about the merge (see services/visit_activity.py).
     async with visit_activity.VisitWork(redis, tenant, external_id) as work:
+        # TASK-107: a merge of this visit is about to run (or running): step back BEFORE
+        # anything is written - the message is not lost (it is still in the queue), and it is
+        # never diverted to the account before the merge committed.
+        if work.merge_starting:
+            logger.info("brain_message_inbound_merge_starting_retry", tenant_id=tenant_id)
+            raise Retry(defer=visit_activity.VISIT_JOB_RETRY_SECONDS)
+        # The attachment branch has its own pre-upload quota and ends in a fixed
+        # receipt (including captions), never reaching the LLM; skipping here avoids
+        # orphaning bytes the API already stored in R2.
+        if attachment is None and not await _admit_portal_message(redis, tenant, external_id):
+            return
+        # A message still queued when the merge COMMITTED is answered in the account (where
+        # the screen already is), never in a visit recreated under the old handle. Such a
+        # turn no longer touches the visit, so it lets go at once.
         if work.merged_into is not None:
             logger.info("brain_message_inbound_merged_visit_redirected", tenant_id=tenant_id)
             external_id = work.merged_into
             await work.release()
-        reply = await _persist_brain_message_inbound(
-            tenant_id=tenant,
-            external_id=external_id,
-            text=text,
-            patient_name=patient_name,
-            dedupe_id=dedupe_id,
-            interactive_reply_id=interactive_reply_id,
-            attachment=attachment,
-        )
+        try:
+            reply = await _persist_brain_message_inbound(
+                tenant_id=tenant,
+                external_id=external_id,
+                text=text,
+                patient_name=patient_name,
+                dedupe_id=dedupe_id,
+                interactive_reply_id=interactive_reply_id,
+                attachment=attachment,
+            )
+        except VisitRecordGone as exc:
+            raise Retry(defer=visit_activity.VISIT_JOB_RETRY_SECONDS) from exc
         if reply is not None:
             await _send_bot_reply(reply, redis=redis)

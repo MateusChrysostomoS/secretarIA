@@ -1,5 +1,7 @@
 # Portal: visita descartada ao entrar na conta — TASK-034
 
+> **TASK-107 (2026-12-01):** a junção agora é uma fila durável (`portal_visit_merges`) com adoção da ficha quando a conta não tem ficha com conteúdo; o descarte/levada aqui descrito vale só para a Regra B e para a visita "simples" — ver [CHECKPOINT_juncao_visita_conta.md](CHECKPOINT_juncao_visita_conta.md).
+
 ## Estado
 
 Implementação local em worktrees `C:/TECH/BRAIN-worktrees/TASK-034/`, branch

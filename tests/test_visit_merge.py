@@ -66,7 +66,10 @@ async def _tenant(db) -> Tenant:
         return tenant
 
 
-async def _portal_patient(db, tenant, external_id, *, messages=2, channel="brain_message"):
+async def _portal_patient(
+    db, tenant, external_id, *, messages=2, channel="brain_message", lgpd=True
+):
+    """`lgpd=False` is a "simple" visit: the code came before the terms were accepted."""
     async with db() as session:
         patient = Patient(
             tenant_id=tenant.id,
@@ -74,7 +77,7 @@ async def _portal_patient(db, tenant, external_id, *, messages=2, channel="brain
             external_id=external_id,
             wa_id=None if channel == "brain_message" else "5511900000000",
             name="Maria",
-            lgpd_accepted_at=NOW,
+            lgpd_accepted_at=NOW if lgpd else None,
         )
         session.add(patient)
         await session.flush()
@@ -102,6 +105,20 @@ async def _portal_patient(db, tenant, external_id, *, messages=2, channel="brain
         )
         await session.commit()
         return patient, conversation
+
+
+async def _row(db, tenant, *, visit=VISIT, into=ACCOUNT, browser_completed=False, **fields):
+    """The queue row of a merge request (what brain-api's request creates), with `fields` set."""
+    from secretaria.services.visit_merge_queue import ensure_request
+
+    async with db() as session:
+        row = await ensure_request(
+            session, tenant.id, visit, into, browser_completed=browser_completed
+        )
+        for key, value in fields.items():
+            setattr(row, key, value)
+        await session.commit()
+        return row
 
 
 async def _count(db, model) -> int:
@@ -154,6 +171,8 @@ from types import SimpleNamespace  # noqa: E402
 
 import httpx  # noqa: E402
 import pytest  # noqa: E402
+from fakeredis import FakeServer  # noqa: E402
+from fakeredis.aioredis import FakeRedis as AsyncFakeRedis  # noqa: E402
 
 from secretaria.services.entitlements_client import EntitlementSummary  # noqa: E402
 from secretaria.workers import tasks  # noqa: E402
@@ -214,6 +233,23 @@ async def test_merge_route_refuses_merging_a_handle_into_itself(api) -> None:
     assert api.pool.jobs == []
 
 
+class _JoinRedis(AsyncFakeRedis):
+    """A Redis with Lua (the real atomic scripts run) that is also an arq pool."""
+
+    def __init__(self) -> None:
+        super().__init__(server=FakeServer(), decode_responses=True)
+        self.jobs: list[tuple[str, tuple, dict]] = []
+
+    async def enqueue_job(self, name, *args, **kwargs):
+        self.jobs.append((name, args, kwargs))
+
+
+def _ctx(redis=None, **extra) -> dict:
+    """A worker ctx whose Redis can be READ. TASK-107: an unreadable busy mark makes the merge
+    WAIT (`busy_unknown`), so the merge tests no longer pass `redis: None`."""
+    return {"redis": redis if redis is not None else _JoinRedis(), **extra}
+
+
 @pytest.fixture
 def _worker(monkeypatch, db):
     monkeypatch.setattr(workers_ns, "async_session_factory", db)
@@ -242,7 +278,7 @@ async def test_job_discards_the_visit_and_shows_the_menu_in_the_account(db, _wor
     await _portal_patient(db, tenant, VISIT, messages=3)
     _, account_conv = await _portal_patient(db, tenant, ACCOUNT, messages=5)
 
-    await tasks.merge_brain_message_visit({"redis": None}, str(tenant.id), VISIT, ACCOUNT)
+    await tasks.merge_brain_message_visit(_ctx(), str(tenant.id), VISIT, ACCOUNT)
 
     async with db() as session:
         visit = await session.scalar(select(Patient).where(Patient.external_id == VISIT))
@@ -264,7 +300,10 @@ async def test_job_opens_the_account_when_it_never_had_a_conversation(
     db, _worker, monkeypatch
 ) -> None:
     tenant = await _tenant(db)
-    await _portal_patient(db, tenant, VISIT, messages=3)
+    # A "simple" visit (never accepted the terms) is thrown away once the browser switched; an
+    # accepted one with no account record is ADOPTED instead (TASK-107 Rule A).
+    await _portal_patient(db, tenant, VISIT, messages=3, lgpd=False)
+    await _row(db, tenant, browser_completed=True)
     opened: list[tuple] = []
 
     async def _open(ctx, tenant_id, external_id, patient_name=None):
@@ -272,7 +311,7 @@ async def test_job_opens_the_account_when_it_never_had_a_conversation(
         await _portal_patient(db, tenant, external_id, messages=1)
 
     monkeypatch.setattr(workers_ns, "process_brain_message_open", _open)
-    await tasks.merge_brain_message_visit({"redis": None}, str(tenant.id), VISIT, ACCOUNT)
+    await tasks.merge_brain_message_visit(_ctx(), str(tenant.id), VISIT, ACCOUNT)
     assert opened == [(str(tenant.id), ACCOUNT)]
     async with db() as session:
         assert await session.scalar(select(Patient).where(Patient.external_id == VISIT)) is None
@@ -281,7 +320,7 @@ async def test_job_opens_the_account_when_it_never_had_a_conversation(
 async def test_job_refuses_self_merge_even_when_called_directly(db, _worker):
     tenant = await _tenant(db)
     await _portal_patient(db, tenant, ACCOUNT, messages=5)
-    await tasks.merge_brain_message_visit({}, str(tenant.id), ACCOUNT, ACCOUNT)
+    await tasks.merge_brain_message_visit(_ctx(), str(tenant.id), ACCOUNT, ACCOUNT)
     assert await _count(db, Patient) == 1
     assert await _count(db, Message) == 5
 
@@ -294,11 +333,12 @@ async def test_job_is_idempotent_with_the_real_ledger(db, _worker, monkeypatch):
     await _portal_patient(db, tenant, VISIT)
     await _portal_patient(db, tenant, ACCOUNT, messages=5)
     for _ in range(2):
-        await tasks.merge_brain_message_visit({}, str(tenant.id), VISIT, ACCOUNT)
+        await tasks.merge_brain_message_visit(_ctx(), str(tenant.id), VISIT, ACCOUNT)
     assert await _count(db, Message) == 6
-    # The merge's own key + the entry-opening key it shares with the entry trigger
-    # (TASK-035), so a concurrent entry cannot send the opening a second time.
-    assert await _count(db, ProcessedEvent) == 2
+    # TASK-107: the merge no longer claims a ledger key (the row's lock serialises it); what is
+    # left is the entry-opening key it shares with the entry trigger (TASK-035), so a
+    # concurrent entry cannot send the opening a second time.
+    assert await _count(db, ProcessedEvent) == 1
 
 
 async def test_job_discards_without_menu_when_entitlement_unknown(db, _worker, monkeypatch):
@@ -309,7 +349,7 @@ async def test_job_discards_without_menu_when_entitlement_unknown(db, _worker, m
     tenant = await _tenant(db)
     await _portal_patient(db, tenant, VISIT)
     await _portal_patient(db, tenant, ACCOUNT, messages=5)
-    await tasks.merge_brain_message_visit({}, str(tenant.id), VISIT, ACCOUNT)
+    await tasks.merge_brain_message_visit(_ctx(), str(tenant.id), VISIT, ACCOUNT)
     assert await _count(db, Patient) == 1
     assert await _count(db, Message) == 5
 
@@ -355,24 +395,62 @@ async def test_discard_transaction_belongs_to_the_caller(db):
     assert await _count(db, Message) == 2
 
 
-@pytest.mark.parametrize("stage", ["claim", "discard", "menu", "open"])
-async def test_failed_merge_releases_claim_and_retries(db, _worker, monkeypatch, stage):
+async def test_failed_join_backs_off_and_keeps_the_visit(db, _worker, monkeypatch):
+    """TASK-107: a real failure (an exception in the transaction) rolls back, counts
+    `failed_attempts`, schedules a back-off and leaves the row `waiting` - no Retry loop, the
+    visit keeps working. Once the cause is gone (and the back-off passed) the join happens."""
+    from secretaria.models import PortalVisitMerge, ProcessedEvent
+    from secretaria.services import visit_merge_queue as queue
+
+    tenant = await _tenant(db)
+    await _portal_patient(db, tenant, VISIT)
+    await _portal_patient(db, tenant, ACCOUNT, messages=5)
+    real = queue.discard_visit
+    calls = 0
+
+    async def fail_once(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("synthetic transient failure")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(queue, "discard_visit", fail_once)
+    await tasks.merge_brain_message_visit(_ctx(), str(tenant.id), VISIT, ACCOUNT)
+    assert await _count(db, ProcessedEvent) == 0
+    assert await _count(db, Patient) == 2
+    async with db() as session:
+        row = await session.scalar(select(PortalVisitMerge))
+        assert (row.state, row.failed_attempts) == ("waiting", 1)
+        assert row.next_attempt_at is not None
+        row.next_attempt_at = None  # the back-off passed
+        await session.commit()
+    await tasks.merge_brain_message_visit(_ctx(), str(tenant.id), VISIT, ACCOUNT)
+    assert await _count(db, Patient) == 1
+    assert await _count(db, Message) == 6
+    async with db() as session:
+        row = await session.scalar(select(PortalVisitMerge))
+        assert (row.state, row.outcome, row.failed_attempts) == ("merged", "discarded", 0)
+
+
+@pytest.mark.parametrize("stage", ["menu", "open"])
+async def test_failed_opening_after_the_join_retries_only_the_opening(
+    db, _worker, monkeypatch, stage
+):
+    """The join committed; the account's opening/menu failed: arq retries, the row carries
+    `after_pending` and the retry speaks - the visit is never merged twice."""
     from arq import Retry
 
-    from secretaria.models import ProcessedEvent
+    from secretaria.models import PortalVisitMerge, ProcessedEvent
     from secretaria.workers.portal import merge as merge_job
 
     monkeypatch.setattr(workers_ns, "_claim_event", _real_claim_event)
     tenant = await _tenant(db)
-    await _portal_patient(db, tenant, VISIT)
+    await _portal_patient(db, tenant, VISIT, lgpd=False)
+    await _row(db, tenant, browser_completed=True)
     if stage != "open":
         await _portal_patient(db, tenant, ACCOUNT, messages=5)
-    target = {
-        "claim": "_claim_event",
-        "discard": "discard_visit",
-        "menu": "_send_context_opening",
-        "open": "process_brain_message_open",
-    }[stage]
+    target = {"menu": "_send_context_opening", "open": "process_brain_message_open"}[stage]
     real = getattr(merge_job, target)
     calls = 0
 
@@ -388,16 +466,19 @@ async def test_failed_merge_releases_claim_and_retries(db, _worker, monkeypatch,
 
     monkeypatch.setattr(merge_job, target, fail_once)
     with pytest.raises(Retry):
-        await tasks.merge_brain_message_visit({}, str(tenant.id), VISIT, ACCOUNT)
+        await tasks.merge_brain_message_visit(_ctx(), str(tenant.id), VISIT, ACCOUNT)
     assert await _count(db, ProcessedEvent) == 0
-    assert await _count(db, Patient) == (
-        2 if stage in ("claim", "discard") else (1 if stage == "menu" else 0)
-    )
-    await tasks.merge_brain_message_visit({}, str(tenant.id), VISIT, ACCOUNT)
+    async with db() as session:
+        row = await session.scalar(select(PortalVisitMerge))
+        assert (row.state, row.wait_reason) == ("merged", "after_pending")
+    # the visit is already gone: the join is not redone
+    assert await _count(db, Patient) == (1 if stage == "menu" else 0)
+    await tasks.merge_brain_message_visit(_ctx(), str(tenant.id), VISIT, ACCOUNT)
     assert await _count(db, Patient) == 1
     assert await _count(db, Message) == (1 if stage == "open" else 6)
-    # + the shared entry-opening key whenever the account had history (TASK-035).
-    assert await _count(db, ProcessedEvent) == (1 if stage == "open" else 2)
+    async with db() as session:
+        row = await session.scalar(select(PortalVisitMerge))
+        assert row.wait_reason is None
 
 
 async def test_unsent_menu_is_retryable(db, _worker, monkeypatch):
@@ -416,7 +497,7 @@ async def test_unsent_menu_is_retryable(db, _worker, monkeypatch):
 
     monkeypatch.setattr(merge_job, "_send_context_opening", unsent)
     with pytest.raises(Retry):
-        await tasks.merge_brain_message_visit({}, str(tenant.id), VISIT, ACCOUNT)
+        await tasks.merge_brain_message_visit(_ctx(), str(tenant.id), VISIT, ACCOUNT)
     assert await _count(db, Patient) == 1
     assert await _count(db, Message) == 5
     assert await _count(db, ProcessedEvent) == 0
@@ -430,13 +511,14 @@ async def test_unsent_open_is_retryable(db, _worker, monkeypatch):
 
     monkeypatch.setattr(workers_ns, "_claim_event", _real_claim_event)
     tenant = await _tenant(db)
-    await _portal_patient(db, tenant, VISIT)
+    await _portal_patient(db, tenant, VISIT, lgpd=False)
+    await _row(db, tenant, browser_completed=True)
 
     async def unsent(*args, **kwargs):
         return None
 
     monkeypatch.setattr(merge_job, "process_brain_message_open", unsent)
     with pytest.raises(Retry):
-        await tasks.merge_brain_message_visit({}, str(tenant.id), VISIT, ACCOUNT)
+        await tasks.merge_brain_message_visit(_ctx(), str(tenant.id), VISIT, ACCOUNT)
     assert await _count(db, Patient) == 0
     assert await _count(db, ProcessedEvent) == 0

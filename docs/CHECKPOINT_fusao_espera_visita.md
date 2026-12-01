@@ -1,5 +1,7 @@
 # Portal: a fusão da visita espera a visita terminar — TASK-104
 
+> **SUBSTITUÍDO pela TASK-107 (2026-12-01):** a marca `visit_merged` só nasce DEPOIS do commit, a leitura ilegível da marca "ocupada" agora ESPERA, o claim em `processed_events` e o `Retry` de até 330 s saíram (fila durável + varredura) — ver [CHECKPOINT_juncao_visita_conta.md](CHECKPOINT_juncao_visita_conta.md). A marca "ocupada" (`VisitWork`) continua.
+
 ## Estado
 
 LOCAL, branch `task/TASK-104-fusao-serializada` (worktree `C:/TECH/BRAIN-worktrees/TASK-104/secretarIA`), parte da

@@ -389,6 +389,8 @@ def test_worker_registry_is_complete() -> None:
         "cron:process_confirmation_warnings",
         # TASK-101: the follow-up of an open slot another booking took.
         "cron:process_open_slot_takeovers",
+        # TASK-107: the Portal visit -> account merges that wait, every 15 s.
+        "cron:sweep_portal_visit_merges",
         "cron:run_onboarding_nudges",
         "cron:retry_whatsapp_connected_notices",
         "cron:run_patient_usage_metering",
@@ -416,7 +418,7 @@ async def test_worker_startup_logs_identity_and_registry(
         assert event == "worker_started"
         assert {"build_sha", "built_at", "alembic_head", "source_fingerprint"} <= set(fields)
         assert len(fields["functions"]) == 22
-        assert len(fields["cron_jobs"]) == 17
+        assert len(fields["cron_jobs"]) == 18
 
         rendered = json.dumps(fields, default=str)
         for secret in configured_secrets():

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+from arq import Retry
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
@@ -26,7 +27,7 @@ from secretaria.models import (
 )
 from secretaria.models.appointment_reminder import REMINDER_KIND_PRICE_CHANGE
 from secretaria.schemas.internal import ConversationEntryContext
-from secretaria.services import reminder_hooks, visit_activity
+from secretaria.services import reminder_hooks, visit_activity, visit_merge_queue
 from secretaria.services.channel_sender import (
     CHANNEL_BRAIN_MESSAGE,
 )
@@ -155,6 +156,14 @@ async def _open_brain_message_conversation(
                     )
                 )
                 if patient is None:
+                    # TASK-107: a visit already JOINED into an account is never recreated
+                    # under its old handle - the durable row decides.
+                    if (
+                        await visit_merge_queue.merged_account_for(session, tenant.id, external_id)
+                        is not None
+                    ):
+                        logger.info("brain_message_open_joined_visit", tenant_id=str(tenant_id))
+                        return None
                     patient = Patient(
                         tenant_id=tenant.id,
                         channel=CHANNEL_BRAIN_MESSAGE,
@@ -238,6 +247,10 @@ async def process_brain_message_open(
     must not be recreated under the old handle (services/visit_activity.py).
     """
     async with visit_activity.VisitWork(ctx.get("redis"), UUID(tenant_id), external_id) as work:
+        if work.merge_starting:
+            # TASK-107: the visit is being joined: nothing is written under its handle now.
+            logger.info("brain_message_open_merge_starting_retry", tenant_id=tenant_id)
+            raise Retry(defer=visit_activity.VISIT_JOB_RETRY_SECONDS)
         if work.merged_into is not None:
             logger.info("brain_message_open_merged_visit", tenant_id=tenant_id)
             return
@@ -699,6 +712,9 @@ async def process_brain_message_enter(
     a visit already being merged (the account's own entry speaks on the account's screen).
     """
     async with visit_activity.VisitWork(ctx.get("redis"), UUID(tenant_id), external_id) as work:
+        if work.merge_starting:
+            logger.info("brain_message_enter_merge_starting_retry", tenant_id=tenant_id)
+            raise Retry(defer=visit_activity.VISIT_JOB_RETRY_SECONDS)
         if work.merged_into is not None:
             logger.info("brain_message_enter_merged_visit", tenant_id=tenant_id)
             return

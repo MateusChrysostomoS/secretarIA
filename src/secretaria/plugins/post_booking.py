@@ -107,7 +107,20 @@ async def run_post_booking_hooks(
     """arq job: see `_run_post_booking_hooks`. Lets go of the visit it holds (TASK-104).
 
     `portal_ref`/`busy_member` are optional so a job enqueued by an older process still runs.
+
+    TASK-107 (H04): the mark taken at enqueue time is RENEWED when the job starts, so the time
+    it spent in the queue does not count against it: the visit stays held for as long as the job
+    can run (`BUSY_TTL_SECONDS` = arq's job timeout, counted from this moment). Before, a job
+    that waited in the queue past the mark's life ran with the visit already free.
     """
+    if portal_ref is not None and busy_member is not None:
+        await visit_activity.mark_busy(
+            ctx.get("redis"),
+            UUID(tenant_id),
+            portal_ref,
+            busy_member,
+            ttl=visit_activity.BUSY_TTL_SECONDS,
+        )
     try:
         await _run_post_booking_hooks(ctx, tenant_id, appointment_id, source)
     finally:

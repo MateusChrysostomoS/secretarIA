@@ -21,7 +21,7 @@ from secretaria.plugins.appointment_change_notifications import notify_appointme
 from secretaria.plugins.post_booking import run_post_booking_hooks
 from secretaria.plugins.professional_notification import retry_professional_notification
 from secretaria.plugins.reminders import send_appointment_reminders
-from secretaria.services.visit_activity import MERGE_MAX_TRIES
+from secretaria.services.visit_activity import MERGE_MAX_TRIES, VISIT_JOB_MAX_TRIES
 from secretaria.workers.agenda_cron import agenda_reconcile_minutes, run_agenda_reconcile
 from secretaria.workers.calendar_sync import sync_local_calendar_to_google
 from secretaria.workers.confirmation_warnings import process_confirmation_warnings
@@ -52,6 +52,7 @@ from secretaria.workers.payments_tasks import (
     process_asaas_event,
     process_payment_event,
 )
+from secretaria.workers.portal.merge import sweep_portal_visit_merges
 from secretaria.workers.price_change import JOB_TIMEOUT as PRICE_SWEEP_TIMEOUT, sweep_price_changes
 from secretaria.workers.reminder_engine import (
     process_appointment_reminders,
@@ -141,17 +142,20 @@ class WorkerSettings:
     functions = [
         process_webhook_event,
         # The second inbound channel; same worker, same job discipline.
-        process_brain_message_inbound,
+        # TASK-107: the three jobs of a Portal VISIT step back (arq Retry, a couple of seconds)
+        # while a merge of that visit is starting, so they need more tries than arq's default 5:
+        # enough to outlast the merge's short "starting" mark if its job died holding it.
+        func(process_brain_message_inbound, max_tries=VISIT_JOB_MAX_TRIES),
         # The one turn that is NOT a reply: the Portal link was opened and the
         # automation greets first, with no inbound message behind it. Enqueued
         # by POST /internal/brain-message/open. See workers/tasks.py.
-        process_brain_message_open,
+        func(process_brain_message_open, max_tries=VISIT_JOB_MAX_TRIES),
         # A known patient entered a conversation that already has history: the
         # context-aware opening, when it is due. Enqueued by the same route.
-        process_brain_message_enter,
-        # A Portal visit superseded by an existing account. TASK-104: it waits (arq Retry)
-        # while the visit is still busy, so it needs more tries than arq's default 5 - see
-        # services/visit_activity.py for the ceiling and the tries kept for real failures.
+        func(process_brain_message_enter, max_tries=VISIT_JOB_MAX_TRIES),
+        # The queue worker of a Portal visit -> account merge (TASK-107: runs the durable row;
+        # only the few-second wait for a turn that just ended uses arq Retry, so a handful of
+        # tries is plenty - the sweep below owns every longer wait).
         func(merge_brain_message_visit, max_tries=MERGE_MAX_TRIES),
         # The one deferred second look at WhatsApp delivery receipts that overtook
         # their message's row; enqueued only from process_webhook_event.
@@ -239,6 +243,10 @@ class WorkerSettings:
         # TASK-101: an open slot another booking took - remove its event, tell its patient
         # (workers/open_slot_followup.py). Every minute; idempotent, a bounded batch per tick.
         cron(process_open_slot_takeovers, minute=set(range(60))),
+        # TASK-107: the Portal visit -> account merges that wait (a back-off passed, a quiet
+        # moment came) and the follow-up step of merged rows that still owe it. Every 15 s; a
+        # small batch, a push is never repeated inside a few seconds.
+        cron(sweep_portal_visit_merges, second={0, 15, 30, 45}),
         cron(run_onboarding_nudges, minute={10}),
         # TASK-093 Plano 3: resend "WhatsApp connected" to brain-api when the notice right
         # after a connection failed (workers/onboarding_cron.py). No-op with the flag off.

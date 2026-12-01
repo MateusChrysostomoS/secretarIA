@@ -190,3 +190,32 @@ async def test_cleanup_routes_require_service_key(client, monkeypatch):
     assert (
         await client.post(path, json={"confirm": True, "clinic_name": "Clinic"})
     ).status_code == 401
+
+
+async def test_cleanup_also_removes_the_clinics_portal_merge_queue_rows(session):
+    """TASK-107: `portal_visit_merges` names Portal handles (a visit and its account), so a
+    clinic's patient cleanup removes ITS rows and only its rows."""
+    from secretaria.models import PortalVisitMerge
+    from secretaria.schemas.tenant_patient_cleanup import CleanupRequest
+    from secretaria.services.tenant_patient_cleanup import cleanup_patients
+
+    target, _, _, _, _ = await seed(session, "Target")
+    other, _, _, _, _ = await seed(session, "Other")
+    for tenant in (target, other):
+        session.add(
+            PortalVisitMerge(
+                tenant_id=tenant.id, visit_external_id="visit-1", into_external_id="account-1"
+            )
+        )
+    await session.commit()
+    target_id, other_id = target.id, other.id
+
+    preview = await cleanup_patients(session, target_id)
+    assert preview.counts["portal_visit_merges"] == 1
+    result = await cleanup_patients(
+        session, target_id, payload=CleanupRequest(confirm=True, clinic_name="Target")
+    )
+    assert result.status == "completed"
+    session.expire_all()
+    remaining = list(await session.scalars(select(PortalVisitMerge.tenant_id)))
+    assert remaining == [other_id]

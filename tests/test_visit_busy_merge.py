@@ -1,5 +1,5 @@
 # ruff: noqa: F811 - `db`/`_worker` are pytest fixtures imported from test_visit_merge
-"""TASK-104: the merge of a Portal visit waits for the visit to be quiet.
+"""TASK-104 (+ TASK-107): the merge of a Portal visit waits for the visit to be quiet.
 
 When the code is only proven at the END (the e-mail could not go out at the start), the
 very turn that verifies it is still booking, asking for the Pix and writing the
@@ -8,12 +8,12 @@ pin the protocol that keeps that work:
 
   * every piece of work on a visit (the inbound turn, its post-booking hooks job, the
     open/enter jobs) holds a "busy" mark in Redis while it runs;
-  * the merge first records "merging visit -> account", THEN reads "busy", and waits
-    (arq Retry) while it is held - up to a ceiling, after which it goes on as before;
-  * a job of the visit marks "busy" first, THEN reads "merging/merged": a message that
-    was still queued goes to the account, an open/enter of the visit does nothing.
-
-Everything fails OPEN: Redis missing or erroring is exactly today's behaviour.
+  * the merge writes a short "starting" mark, THEN reads "busy", and waits while it is held
+    (a few arq Retries for the turn that just ended; the sweep owns every longer wait). TASK-107:
+    an UNREADABLE mark also waits (`busy_unknown`) - up to a ceiling;
+  * a job of the visit marks "busy" first, THEN reads "starting"/"merged": a message that
+    arrives while the merge starts steps back; once the merge COMMITTED it goes to the account.
+    NOTHING is diverted before the commit - the "merged" cache is written after it.
 """
 
 from datetime import UTC, datetime, timedelta
@@ -33,6 +33,7 @@ from secretaria.models import (
     Patient,
     PixDeposit,
     PixDepositStatus,
+    PortalVisitMerge,
     ProcessedEvent,
 )
 from secretaria.models.appointment import Appointment
@@ -48,6 +49,7 @@ from tests.test_visit_merge import (  # noqa: F401 - fixtures
     VISIT,
     _count,
     _portal_patient,
+    _row,
     _tenant,
     _worker,
     db,
@@ -128,7 +130,7 @@ async def test_a_short_mark_never_shortens_a_longer_one() -> None:
 async def test_merged_marker_points_the_visit_at_its_account() -> None:
     redis = _Redis()
     tenant = uuid4()
-    await va.mark_merging(redis, tenant, VISIT, ACCOUNT)
+    await va.mark_merged(redis, tenant, VISIT, ACCOUNT)
     assert await va.merged_into(redis, tenant, VISIT) == ACCOUNT
     assert await va.merged_into(redis, tenant, ACCOUNT) is None
     assert await va.merged_into(redis, uuid4(), VISIT) is None
@@ -145,7 +147,7 @@ async def test_everything_fails_open_and_quiet(redis) -> None:
     tenant = uuid4()
     await va.mark_busy(redis, tenant, VISIT, "turn")
     await va.clear_busy(redis, tenant, VISIT, "turn")
-    await va.mark_merging(redis, tenant, VISIT, ACCOUNT)
+    await va.mark_merged(redis, tenant, VISIT, ACCOUNT)
     assert await va.is_busy(redis, tenant, VISIT) is False
     assert await va.merged_into(redis, tenant, VISIT) is None
 
@@ -154,7 +156,6 @@ async def test_everything_fails_open_and_quiet(redis) -> None:
 
 
 async def test_merge_waits_while_the_visit_is_busy(db, _worker, monkeypatch) -> None:
-    monkeypatch.setattr(workers_ns, "_claim_event", _real_claim_event)
     redis = _Redis()
     tenant = await _tenant(db)
     await _portal_patient(db, tenant, VISIT, messages=3)
@@ -165,64 +166,111 @@ async def test_merge_waits_while_the_visit_is_busy(db, _worker, monkeypatch) -> 
         await tasks.merge_brain_message_visit(_merge_ctx(redis), str(tenant.id), VISIT, ACCOUNT)
 
     assert await _count(db, Patient) == 2  # the visit is untouched
-    assert await _count(db, ProcessedEvent) == 0  # the merge's claim is still free
-    # ... and the visit's own jobs can already see where it is going.
-    assert await va.merged_into(redis, tenant.id, VISIT) == ACCOUNT
+    # TASK-107: nothing is diverted while it waits - the "merged" cache does not exist yet, the
+    # short "starting" mark was taken back, and the row says why it waits.
+    assert await va.merged_into(redis, tenant.id, VISIT) is None
+    assert not await va.merge_starting(redis, tenant.id, VISIT)
+    async with db() as session:
+        row = await session.scalar(select(PortalVisitMerge))
+        assert (row.state, row.wait_reason) == ("waiting", "busy")
 
     await va.clear_busy(redis, tenant.id, VISIT, "turn")
     await tasks.merge_brain_message_visit(_merge_ctx(redis), str(tenant.id), VISIT, ACCOUNT)
     async with db() as session:
         assert await session.scalar(select(Patient).where(Patient.external_id == VISIT)) is None
+    assert await va.merged_into(redis, tenant.id, VISIT) == ACCOUNT  # written AFTER the commit
+    assert not await va.merge_starting(redis, tenant.id, VISIT)
 
 
-async def test_merge_stops_waiting_at_the_ceiling(db, _worker) -> None:
-    """A turn stuck past the ceiling no longer holds the merge: it goes on as before."""
+async def test_a_forced_merge_stops_waiting_for_a_stuck_worker_at_the_ceiling(db, _worker) -> None:
+    """The browser already switched: patient blockers are ignored; a worker mark still holds
+    the merge - but only for `FORCED_WORKER_CEILING_SECONDS` from that instant."""
     redis = _Redis()
     tenant = await _tenant(db)
     await _portal_patient(db, tenant, VISIT)
     await _portal_patient(db, tenant, ACCOUNT, messages=5)
     await va.mark_busy(redis, tenant.id, VISIT, "stuck")
+    long_ago = datetime.now(UTC) - timedelta(seconds=va.MERGE_WAIT_CEILING_SECONDS + 1)
 
-    ctx = _merge_ctx(redis, enqueued_ago=va.MERGE_WAIT_CEILING_SECONDS + 1)
-    await tasks.merge_brain_message_visit(ctx, str(tenant.id), VISIT, ACCOUNT)
+    await _row(db, tenant, browser_completed=True, browser_completed_at=datetime.now(UTC))
+    with pytest.raises(Retry):  # just switched: the worker still holds it
+        await tasks.merge_brain_message_visit(_merge_ctx(redis), str(tenant.id), VISIT, ACCOUNT)
+    assert await _count(db, Patient) == 2
+
+    async with db() as session:
+        row = await session.scalar(select(PortalVisitMerge))
+        row.browser_completed_at = long_ago
+        await session.commit()
+    await tasks.merge_brain_message_visit(_merge_ctx(redis), str(tenant.id), VISIT, ACCOUNT)
     assert await _count(db, Patient) == 1
 
 
-async def test_merge_never_waits_into_arqs_last_try(db, _worker) -> None:
-    """The waits spend arq tries; the merge stops waiting before they run out, so a visit is
-    never left un-merged because arq gave up."""
+async def test_an_unforced_busy_visit_retries_only_a_few_times_then_the_sweep_owns_it(
+    db, _worker
+) -> None:
+    """No rapid-fire Retry loop: past `MERGE_BUSY_RETRIES` the job just records the wait."""
     redis = _Redis()
     tenant = await _tenant(db)
     await _portal_patient(db, tenant, VISIT)
     await _portal_patient(db, tenant, ACCOUNT, messages=5)
     await va.mark_busy(redis, tenant.id, VISIT, "turn")
 
-    ctx = _merge_ctx(redis, job_try=va.MERGE_MAX_TRIES - va.MERGE_TRIES_KEPT_FOR_FAILURES)
+    ctx = _merge_ctx(redis, job_try=va.MERGE_BUSY_RETRIES + 1)
+    await tasks.merge_brain_message_visit(ctx, str(tenant.id), VISIT, ACCOUNT)  # no Retry
+    assert await _count(db, Patient) == 2
+    async with db() as session:
+        assert (await session.scalar(select(PortalVisitMerge))).wait_reason == "busy"
+
+
+@pytest.mark.parametrize("redis", [None, _BrokenRedis()])
+async def test_an_unreadable_mark_waits_and_only_the_ceiling_lets_the_merge_go(
+    db, _worker, redis
+) -> None:
+    """TASK-107 (changed from TASK-104, where an unreadable mark read as "free"): no Redis, or
+    one that errors, holds the merge as `busy_unknown` - never longer than the ceiling counted
+    from `unreadable_since`."""
+    tenant = await _tenant(db)
+    await _portal_patient(db, tenant, VISIT)
+    await _portal_patient(db, tenant, ACCOUNT, messages=5)
+    ctx = _merge_ctx(redis, job_try=va.MERGE_BUSY_RETRIES + 1)
+
+    await tasks.merge_brain_message_visit(ctx, str(tenant.id), VISIT, ACCOUNT)
+    assert await _count(db, Patient) == 2
+    async with db() as session:
+        row = await session.scalar(select(PortalVisitMerge))
+        assert row.wait_reason == "busy_unknown" and row.unreadable_since is not None
+        row.unreadable_since = datetime.now(UTC) - timedelta(
+            seconds=va.UNREADABLE_CEILING_SECONDS + 5
+        )
+        await session.commit()
+
     await tasks.merge_brain_message_visit(ctx, str(tenant.id), VISIT, ACCOUNT)
     assert await _count(db, Patient) == 1
 
 
-async def test_merge_with_redis_down_behaves_as_today(db, _worker) -> None:
+async def test_a_readable_mark_clears_unreadable_since(db, _worker) -> None:
     tenant = await _tenant(db)
     await _portal_patient(db, tenant, VISIT)
     await _portal_patient(db, tenant, ACCOUNT, messages=5)
-    await tasks.merge_brain_message_visit(
-        _merge_ctx(_BrokenRedis()), str(tenant.id), VISIT, ACCOUNT
-    )
-    assert await _count(db, Patient) == 1
+    await _row(db, tenant, unreadable_since=datetime.now(UTC) - timedelta(seconds=100))
+    await tasks.merge_brain_message_visit(_merge_ctx(_Redis()), str(tenant.id), VISIT, ACCOUNT)
+    async with db() as session:
+        assert (await session.scalar(select(PortalVisitMerge))).unreadable_since is None
 
 
-def test_merge_job_has_tries_for_the_whole_wait() -> None:
+def test_merge_job_needs_few_tries_and_the_visit_jobs_enough_to_outlast_a_dead_mark() -> None:
     from secretaria.workers.arq_worker import WorkerSettings
 
-    (merge,) = [
-        f
-        for f in WorkerSettings.functions
-        if getattr(f, "name", None) == "merge_brain_message_visit"
-    ]
-    waits = va.MERGE_WAIT_CEILING_SECONDS / va.MERGE_WAIT_DEFER_SECONDS
-    assert merge.max_tries == va.MERGE_MAX_TRIES
-    assert va.MERGE_MAX_TRIES - va.MERGE_TRIES_KEPT_FOR_FAILURES > waits
+    by_name = {getattr(f, "name", None): f for f in WorkerSettings.functions}
+    assert by_name["merge_brain_message_visit"].max_tries == va.MERGE_MAX_TRIES <= 10
+    for name in (
+        "process_brain_message_inbound",
+        "process_brain_message_open",
+        "process_brain_message_enter",
+    ):
+        assert by_name[name].max_tries == va.VISIT_JOB_MAX_TRIES
+    # the short mark lives STARTING_TTL_SECONDS; the retries cover it with room to spare
+    assert va.VISIT_JOB_MAX_TRIES * va.VISIT_JOB_RETRY_SECONDS > va.STARTING_TTL_SECONDS
 
 
 # --- the acceptance case: the merge fires in the middle of the code turn ---------------
@@ -412,9 +460,9 @@ async def test_message_queued_after_the_merge_goes_to_the_account(db, _worker, m
     assert not await va.is_busy(redis, tenant.id, VISIT)
 
 
-async def test_message_during_a_waiting_merge_goes_to_the_account(db, _worker, monkeypatch) -> None:
-    """The merge is waiting for an earlier turn; a newer message of the visit does not join
-    the visit (the merge would then wait for it too) - it goes to the account at once."""
+async def test_message_during_a_waiting_merge_stays_in_the_visit(db, _worker, monkeypatch) -> None:
+    """TASK-107 (flipped from TASK-104): the merge is only WAITING for an earlier turn - nothing
+    committed - so a newer message of the visit is the visit's own. Never diverted early."""
     from secretaria.workers.portal import inbound
 
     redis = _Redis()
@@ -425,22 +473,19 @@ async def test_message_during_a_waiting_merge_goes_to_the_account(db, _worker, m
     with pytest.raises(Retry):
         await tasks.merge_brain_message_visit(_merge_ctx(redis), str(tenant.id), VISIT, ACCOUNT)
     routed: list[str] = []
-    busy_during_route: list[int] = []
 
     async def _admit(*a, **k):
         return True
 
     async def _route(session, *, patient_ref, **kwargs):
         routed.append(patient_ref)
-        busy_during_route.append(await redis.zcard(va.busy_key(tenant.id, VISIT)))
         return None
 
     monkeypatch.setattr(inbound, "_admit_portal_message", _admit)
     monkeypatch.setattr(inbound, "_route_inbound_turn", _route)
     await tasks.process_brain_message_inbound({"redis": redis}, str(tenant.id), VISIT, "oi")
 
-    assert routed == [ACCOUNT]
-    assert busy_during_route == [1]  # only the earlier turn still holds the visit
+    assert routed == [VISIT]
 
 
 async def test_open_of_a_merged_visit_does_nothing(db, _worker, monkeypatch) -> None:
@@ -448,7 +493,7 @@ async def test_open_of_a_merged_visit_does_nothing(db, _worker, monkeypatch) -> 
     monkeypatch.setattr(workers_ns, "_claim_event", _real_claim_event)
     redis = _Redis()
     tenant = await _tenant(db)
-    await va.mark_merging(redis, tenant.id, VISIT, ACCOUNT)
+    await va.mark_merged(redis, tenant.id, VISIT, ACCOUNT)
 
     await tasks.process_brain_message_open({"redis": redis}, str(tenant.id), VISIT)
 
@@ -464,7 +509,7 @@ async def test_enter_of_a_merged_visit_does_nothing(db, _worker, monkeypatch) ->
     redis = _Redis()
     tenant = await _tenant(db)
     await _portal_patient(db, tenant, VISIT, messages=3)
-    await va.mark_merging(redis, tenant.id, VISIT, ACCOUNT)
+    await va.mark_merged(redis, tenant.id, VISIT, ACCOUNT)
 
     async def _must_not_decide(*a, **k):
         raise AssertionError("a merged visit has no entry opening")

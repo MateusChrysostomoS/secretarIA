@@ -24,6 +24,7 @@ from secretaria.models import (
 from secretaria.models.booking_hold import BookingHold
 from secretaria.models.conversation_pii_token_map import ConversationPiiTokenMap
 from secretaria.models.pix_deposit import PixDeposit
+from secretaria.models.portal_visit_merge import PortalVisitMerge
 from secretaria.models.rebooking_decline import RebookingDecline
 from secretaria.schemas.tenant_patient_cleanup import CleanupRequest, CleanupResult
 from secretaria.services import media_storage
@@ -89,6 +90,8 @@ async def cleanup_patients(
         ConsentEvent: ConsentEvent.tenant_id == tenant_id,
         BookingHold: BookingHold.tenant_id == tenant_id,
         RebookingDecline: RebookingDecline.tenant_id == tenant_id,
+        # TASK-107: the queue of Portal visit -> account merges names Portal handles.
+        PortalVisitMerge: PortalVisitMerge.tenant_id == tenant_id,
     }
     counts = {
         model.__tablename__: int(
@@ -157,6 +160,7 @@ async def cleanup_patients(
         for model in (
             BookingHold,
             RebookingDecline,
+            PortalVisitMerge,
             ConversationPiiTokenMap,
             Message,
             ConsentEvent,

@@ -283,13 +283,36 @@ class TypingAck(BaseModel):
 
 
 class BrainMessageVisitMerge(BaseModel):
-    """brain-api merged a Portal visit into an existing account: drop the visit's chat."""
+    """brain-api asks to join a Portal visit into an existing account (TASK-107 queue row).
+
+    `browser_completed`: true when the request comes from `/pending/complete` - the Portal
+    already switched screens, so waiting for the patient to finish what they were doing is
+    pointless (the merge runs "forced"). Absent/false for the request made at the code check.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     tenant_id: UUID
     visit_external_id: str = Field(min_length=1, max_length=64)
     into_external_id: str = Field(min_length=1, max_length=64)
+    browser_completed: bool = False
+
+
+class BrainMessageVisitMergeState(BaseModel):
+    """brain-api polls (every 4 s per waiting visit): has this visit been joined yet?"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: UUID
+    visit_external_id: str = Field(min_length=1, max_length=64)
+    into_external_id: str = Field(min_length=1, max_length=64)
+
+
+class BrainMessageVisitMergeStateOut(BaseModel):
+    """`none` (nothing to wait for: switch now), `waiting` (stay on the visit), `merging` (show
+    "Carregando sua conta..."), `merged` (switch)."""
+
+    state: Literal["none", "waiting", "merging", "merged"]
 
 
 class BrainMessageVisitDiscard(BaseModel):

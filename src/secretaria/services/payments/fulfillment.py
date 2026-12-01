@@ -315,7 +315,7 @@ async def _finish(
     await session.commit()
     if first_time and appointment is not None:
         # Fired ONCE, by the call that created the appointment (a retry never re-fires them).
-        await _enqueue_hooks(redis, tenant, appointment)
+        await _enqueue_hooks(session, redis, tenant, appointment)
 
     patient = await session.get(Patient, deposit.patient_id) if deposit.patient_id else None
     unit = await unit_booking.tenant_unit(session, tenant.id, snapshot.unit_id)
@@ -346,14 +346,29 @@ async def _finish(
     return "promoted_late" if late else "promoted"
 
 
-async def _enqueue_hooks(redis, tenant: Tenant, appointment) -> None:
-    """The `post_booking` hooks (analytics, EHR, handoff, notifications), off the hot path."""
+async def _enqueue_hooks(session: AsyncSession, redis, tenant: Tenant, appointment) -> None:
+    """The `post_booking` hooks (analytics, EHR, handoff, notifications), off the hot path.
+
+    TASK-107: when the patient is a Portal one, the job is handed the Portal handle so it holds
+    the visit "busy" (the Pix "after" and the notices it writes) - a payment confirmed while the
+    patient was away used to leave the visit unmarked, and a join could start in its middle.
+    """
     if redis is None:
         logger.info("payment_promotion_hooks_skipped_no_pool", tenant_id=str(tenant.id))
         return
     try:
-        from secretaria.plugins.post_booking import enqueue_post_booking_hooks
+        from secretaria.plugins.post_booking import enqueue_post_booking_hooks, portal_ref_for
 
-        await enqueue_post_booking_hooks(redis, tenant.id, appointment.id, source="flow")
+        patient = (
+            await session.get(Patient, appointment.patient_id)
+            if appointment.patient_id is not None
+            else None
+        )
+        portal_ref = (
+            portal_ref_for(patient.channel, patient.external_id) if patient is not None else None
+        )
+        await enqueue_post_booking_hooks(
+            redis, tenant.id, appointment.id, source="flow", portal_ref=portal_ref
+        )
     except Exception as exc:  # noqa: BLE001 - the appointment exists; hooks are best-effort
         logger.warning("payment_promotion_hooks_failed", error_type=type(exc).__name__)

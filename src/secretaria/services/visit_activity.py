@@ -1,26 +1,34 @@
-"""Is a Portal visit busy right now, and has it been merged into an account? (TASK-104)
+"""Is a Portal visit busy right now, and has it been merged into an account? (TASK-104, TASK-107)
 
 When the e-mail code could only be proven at the END, the turn that verifies it is still
 booking, asking for the Pix and writing the confirmation when the Portal notices "verified"
-and brain-api enqueues the merge. Two Redis marks keep that work from being thrown away:
+and brain-api asks for the merge. Redis marks keep that work from being thrown away - they are
+COORDINATION, never the source of truth: the durable fact "V was joined into A" is the
+`portal_visit_merges` row (TASK-107):
 
   * BUSY - a sorted set per (clinic, visit) with one member per piece of work (an inbound
     turn, a post-booking hooks job, an open/enter job) and a deadline by Redis's own clock,
-    the same discipline as the "digitando…" automation flag (`services/typing_indicator.py`):
+    the same discipline as the "digitando..." automation flag (`services/typing_indicator.py`):
     a dead worker's member simply lapses, it never holds a visit forever.
-  * MERGED - "this visit is being / has been merged into that account" (a plain string,
-    kept for days: a message still queued when the merge ran must find it).
+  * STARTING - a short mark ("the merge transaction is about to run", ~60 s) the merge job
+    writes BEFORE it re-reads BUSY. A visit job that sees it steps back and retries in a
+    couple of seconds, so no message is written into a visit while it is being joined.
+  * MERGED - "this visit WAS merged into that account" (a plain string, kept for days). It is
+    written only AFTER the merge committed - a cache that saves a visit job a database read,
+    never an authority (the row decides).
 
 The handshake has no gap because each side WRITES its own mark before it READS the other's:
-the merge records MERGED and only then reads BUSY; a visit job adds itself to BUSY and only
-then reads MERGED. Redis orders those operations, so either the work started first and the
-merge sees it and waits, or the merge started first and the work sees it and goes to the
-account (an inbound message) or does nothing (an open/enter of the visit).
+the merge records STARTING and only then reads BUSY; a visit job adds itself to BUSY and only
+then reads STARTING. Redis orders those operations, so either the work started first and the
+merge sees it and gives way, or the merge started first and the work sees it and steps back.
 
-EVERYTHING here fails OPEN and quiet: no Redis, an error or a slow answer reads as "not
-busy" / "not merged", which is exactly the behaviour before this module (TASK-103's lock
-then makes a racing writer fail explicitly). Only the exception TYPE is logged. Keys carry
-a hash of the Portal handle, never the handle itself (as the Portal rate limiter does).
+Reading BUSY is three-valued (TASK-107): busy, free, or UNREADABLE (no Redis, an error, a slow
+answer). The merge treats UNREADABLE as "wait" (`busy_unknown`) - the opposite of TASK-104,
+which read it as "free" - with a ceiling so a broken Redis cannot hold a visit forever
+(`UNREADABLE_CEILING_SECONDS`, counted from the row's `unreadable_since`). The visit side still
+fails OPEN and quiet: an unreadable STARTING/MERGED mark reads as "no". Only the exception TYPE
+is logged. Keys carry a hash of the Portal handle, never the handle itself (as the Portal rate
+limiter does).
 """
 
 from __future__ import annotations
@@ -42,14 +50,28 @@ BUSY_TTL_SECONDS = 300
 # Long enough for any message that was still queued when the merge ran.
 MERGED_TTL_SECONDS = 3 * 24 * 3600
 
-# The merge job: re-checks every few seconds; past the ceiling (counted from when brain-api
-# enqueued it) a visit still busy is merged anyway, as before this module, and logged. The
-# waits spend arq tries, so the job is registered with enough of them; the last few are kept
-# for real failures and the merge never waits into them.
+# The merge job (TASK-107): a busy visit is re-checked a few times in a few seconds (the turn
+# that just ended); anything longer is the sweep's and the state route's job, not an arq Retry
+# loop - so the job needs only a handful of tries.
 MERGE_WAIT_DEFER_SECONDS = 3
+MERGE_MAX_TRIES = 6
+MERGE_BUSY_RETRIES = 4
+# How long a busy visit may hold a merge that is FORCED (the browser already switched, or the
+# 24 h cap passed): the mark's own life plus a margin, as before.
 MERGE_WAIT_CEILING_SECONDS = BUSY_TTL_SECONDS + 30
-MERGE_MAX_TRIES = 150
-MERGE_TRIES_KEPT_FOR_FAILURES = 10
+# A busy mark that cannot be READ holds the merge at most this long (from `unreadable_since`).
+UNREADABLE_CEILING_SECONDS = MERGE_WAIT_CEILING_SECONDS
+# The "merge starting" mark: far longer than the transaction it covers, short enough that a job
+# that died holding it blocks nobody for long.
+STARTING_TTL_SECONDS = 60
+# A visit job that finds the STARTING mark retries this soon (its message is not written yet).
+VISIT_JOB_RETRY_SECONDS = 2
+# The three visit jobs may meet a STARTING mark left by a dead merge for its whole life: enough
+# tries to outlast it (60 s / 2 s) so a message is never lost to arq's default of 5.
+VISIT_JOB_MAX_TRIES = 40
+# A push (merge-state route, sweep) is not repeated inside this window: duplicates are harmless
+# (the row's lock serialises the job) but wasteful at one poll every 4 s per waiting visit.
+PUSH_LOCK_SECONDS = 5
 
 # Prune lapsed members, add this one with its deadline, and never SHORTEN the key's life
 # below a longer member already in it. Lua keeps prune/add/expire atomic.
@@ -84,6 +106,14 @@ def merged_key(tenant_id, external_id: str) -> str:
     return f"brain_message:visit_merged:{_subject(tenant_id, external_id)}"
 
 
+def starting_key(tenant_id, external_id: str) -> str:
+    return f"brain_message:visit_merge_starting:{_subject(tenant_id, external_id)}"
+
+
+def push_key(tenant_id, external_id: str) -> str:
+    return f"brain_message:visit_merge_push:{_subject(tenant_id, external_id)}"
+
+
 def _failed(op: str, exc: Exception) -> None:
     logger.warning("visit_activity_redis_failed", op=op, error_type=type(exc).__name__)
 
@@ -110,18 +140,80 @@ async def clear_busy(redis, tenant_id, external_id: str, member: str) -> None:
         _failed("clear", exc)
 
 
-async def is_busy(redis, tenant_id, external_id: str) -> bool:
+async def read_busy(redis, tenant_id, external_id: str) -> bool | None:
+    """True = held, False = free, None = could not be read (no Redis, an error, too slow)."""
     if redis is None:
-        return False
+        return None
     try:
         async with asyncio.timeout(REDIS_BUDGET_SECONDS):
             return bool(await redis.eval(_READ, 1, busy_key(tenant_id, external_id)))
     except Exception as exc:
         _failed("read", exc)
+        return None
+
+
+async def is_busy(redis, tenant_id, external_id: str) -> bool:
+    """Held right now? An unreadable mark reads as "no" (fail open) - the visit side's view;
+    the merge asks `read_busy` and waits on None."""
+    return await read_busy(redis, tenant_id, external_id) is True
+
+
+async def mark_merge_starting(redis, tenant_id, external_id: str) -> bool:
+    """Write the short "the merge is about to run" mark. False when it could not be written."""
+    if redis is None:
+        return False
+    try:
+        async with asyncio.timeout(REDIS_BUDGET_SECONDS):
+            await redis.set(starting_key(tenant_id, external_id), "1", ex=STARTING_TTL_SECONDS)
+        return True
+    except Exception as exc:
+        _failed("mark_starting", exc)
         return False
 
 
-async def mark_merging(redis, tenant_id, visit_external_id: str, into_external_id: str) -> None:
+async def clear_merge_starting(redis, tenant_id, external_id: str) -> None:
+    if redis is None:
+        return
+    try:
+        async with asyncio.timeout(REDIS_BUDGET_SECONDS):
+            await redis.delete(starting_key(tenant_id, external_id))
+    except Exception as exc:
+        _failed("clear_starting", exc)
+
+
+async def merge_starting(redis, tenant_id, external_id: str) -> bool:
+    """Is a merge of this visit about to run / running? Unreadable reads as "no"."""
+    if redis is None:
+        return False
+    try:
+        async with asyncio.timeout(REDIS_BUDGET_SECONDS):
+            return bool(await redis.exists(starting_key(tenant_id, external_id)))
+    except Exception as exc:
+        _failed("read_starting", exc)
+        return False
+
+
+async def claim_push(redis, tenant_id, external_id: str) -> bool:
+    """May a push (enqueue of the merge job) go out now? One per `PUSH_LOCK_SECONDS`.
+
+    True when the lock was taken - AND when it cannot be read or written: a duplicated job is
+    harmless (the row's lock serialises them), a swallowed push is not.
+    """
+    if redis is None:
+        return True
+    try:
+        async with asyncio.timeout(REDIS_BUDGET_SECONDS):
+            taken = await redis.set(
+                push_key(tenant_id, external_id), "1", ex=PUSH_LOCK_SECONDS, nx=True
+            )
+        return bool(taken)
+    except Exception as exc:
+        _failed("push_lock", exc)
+        return True
+
+
+async def mark_merged(redis, tenant_id, visit_external_id: str, into_external_id: str) -> None:
+    """Cache "V was merged into A". Call ONLY after the merge committed (TASK-107)."""
     if redis is None:
         return
     try:
@@ -132,11 +224,11 @@ async def mark_merging(redis, tenant_id, visit_external_id: str, into_external_i
                 ex=MERGED_TTL_SECONDS,
             )
     except Exception as exc:
-        _failed("mark_merging", exc)
+        _failed("mark_merged", exc)
 
 
 async def merged_into(redis, tenant_id, external_id: str) -> str | None:
-    """The account this visit is being / was merged into, or None (also when unknown)."""
+    """The account this visit was merged into (cache), or None (also when unknown)."""
     if redis is None:
         return None
     try:
@@ -154,7 +246,8 @@ class VisitWork:
     """Hold a Portal handle busy for a block of work; tell the block if it was merged.
 
         async with VisitWork(redis, tenant_id, external_id) as work:
-            if work.merged_into is not None: ...   # read AFTER the mark - see the module doc
+            if work.merge_starting: raise Retry(...)  # a merge is about to run - step back
+            if work.merged_into is not None: ...      # read AFTER the mark - see the module doc
             ...
             await work.release()                   # optional: let a waiting merge go early
 
@@ -168,10 +261,13 @@ class VisitWork:
         self._member = uuid4().hex
         self._held = False
         self.merged_into: str | None = None
+        self.merge_starting = False
 
     async def __aenter__(self) -> VisitWork:
         await mark_busy(self._redis, self._tenant_id, self._external_id, self._member)
         self._held = True
+        # Both reads come AFTER the mark above - the handshake of the module doc.
+        self.merge_starting = await merge_starting(self._redis, self._tenant_id, self._external_id)
         self.merged_into = await merged_into(self._redis, self._tenant_id, self._external_id)
         return self
 
