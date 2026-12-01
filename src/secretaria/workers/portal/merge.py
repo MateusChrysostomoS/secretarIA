@@ -10,6 +10,7 @@ from secretaria.config import get_settings
 from secretaria.core.database import async_session_factory
 from secretaria.core.logging import get_logger
 from secretaria.models import Conversation, Message, MessageDirection, Patient, Tenant
+from secretaria.services import visit_activity
 from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.entitlements_client import get_entitlements
 from secretaria.services.visit_merge import discard_visit
@@ -56,6 +57,7 @@ async def merge_brain_message_visit(
         logger.warning("brain_message_merge_self_refused", tenant_id=tenant_id)
         return
     tenant_uuid = UUID(tenant_id)
+    await _wait_until_the_visit_is_quiet(ctx, tenant_uuid, visit_external_id, into_external_id)
     key = f"brain_message_merge:{tenant_id}:{visit_external_id}"
     try:
         claimed = await _claim_event(key)
@@ -74,6 +76,51 @@ async def merge_brain_message_visit(
         await _release_event(key, event="brain_message_merge_release_failed")
         logger.warning("brain_message_merge_retry", tenant_id=tenant_id, error=type(exc).__name__)
         raise Retry(defer=5) from exc
+
+
+async def _wait_until_the_visit_is_quiet(
+    ctx: dict, tenant_id: UUID, visit_external_id: str, into_external_id: str
+) -> None:
+    """TASK-104: never throw away a visit that is still being written to.
+
+    The turn that proved the code at the end is what makes the Portal switch screens and
+    brain-api enqueue this job - so the merge usually starts while that same turn is still
+    booking, asking for the Pix and writing the confirmation, or while its post-booking hooks
+    job runs. This records "merging" FIRST (so any newer work on the visit goes to the
+    account), THEN asks whether the visit is busy and, while it is, comes back in a few
+    seconds (arq Retry, before the ledger claim - nothing to give back).
+
+    It stops waiting, and the merge goes on exactly as before, when the visit stayed busy
+    past the ceiling (a stuck turn; logged) or arq's tries are nearly spent. Redis down
+    reads as "not busy": today's behaviour.
+    """
+    redis = ctx.get("redis")
+    await visit_activity.mark_merging(redis, tenant_id, visit_external_id, into_external_id)
+    if not await visit_activity.is_busy(redis, tenant_id, visit_external_id):
+        return
+    enqueued = ctx.get("enqueue_time")
+    waited = (
+        (datetime.now(UTC) - _as_utc(enqueued)).total_seconds()
+        if isinstance(enqueued, datetime)
+        else 0.0
+    )
+    job_try = ctx.get("job_try") or 1
+    last_wait = visit_activity.MERGE_MAX_TRIES - visit_activity.MERGE_TRIES_KEPT_FOR_FAILURES
+    if waited >= visit_activity.MERGE_WAIT_CEILING_SECONDS or job_try >= last_wait:
+        logger.warning(
+            "brain_message_merge_forced_busy",
+            tenant_id=str(tenant_id),
+            waited_seconds=round(waited),
+            job_try=job_try,
+        )
+        return
+    logger.info(
+        "brain_message_merge_waiting_busy_visit",
+        tenant_id=str(tenant_id),
+        waited_seconds=round(waited),
+        job_try=job_try,
+    )
+    raise Retry(defer=visit_activity.MERGE_WAIT_DEFER_SECONDS)
 
 
 async def _finish_merge(

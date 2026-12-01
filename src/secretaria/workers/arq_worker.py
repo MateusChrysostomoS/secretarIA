@@ -21,6 +21,7 @@ from secretaria.plugins.appointment_change_notifications import notify_appointme
 from secretaria.plugins.post_booking import run_post_booking_hooks
 from secretaria.plugins.professional_notification import retry_professional_notification
 from secretaria.plugins.reminders import send_appointment_reminders
+from secretaria.services.visit_activity import MERGE_MAX_TRIES
 from secretaria.workers.agenda_cron import agenda_reconcile_minutes, run_agenda_reconcile
 from secretaria.workers.calendar_sync import sync_local_calendar_to_google
 from secretaria.workers.confirmation_warnings import process_confirmation_warnings
@@ -148,8 +149,10 @@ class WorkerSettings:
         # A known patient entered a conversation that already has history: the
         # context-aware opening, when it is due. Enqueued by the same route.
         process_brain_message_enter,
-        # A Portal visit superseded by an existing account.
-        merge_brain_message_visit,
+        # A Portal visit superseded by an existing account. TASK-104: it waits (arq Retry)
+        # while the visit is still busy, so it needs more tries than arq's default 5 - see
+        # services/visit_activity.py for the ceiling and the tries kept for real failures.
+        func(merge_brain_message_visit, max_tries=MERGE_MAX_TRIES),
         # The one deferred second look at WhatsApp delivery receipts that overtook
         # their message's row; enqueued only from process_webhook_event.
         process_message_statuses,

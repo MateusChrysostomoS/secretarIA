@@ -135,6 +135,7 @@ class _Calls:
         self.verified: list[str] = []
         self.events: list[tuple[datetime, datetime, str]] = []
         self.hooks: list[tuple[str, str]] = []
+        self.hook_portal_refs: list[str | None] = []
 
 
 @pytest.fixture
@@ -185,8 +186,9 @@ def _wire(monkeypatch: pytest.MonkeyPatch, db, calls):
     monkeypatch.setattr(workers_ns, "request_code", _request)
     monkeypatch.setattr(workers_ns, "verify_code", _verify)
 
-    async def _enqueue(redis, tenant_id, appointment_id, source):
+    async def _enqueue(redis, tenant_id, appointment_id, source, *, portal_ref=None):
         calls.hooks.append((str(appointment_id), source))
+        calls.hook_portal_refs.append(portal_ref)
 
     monkeypatch.setattr(workers_ns, "enqueue_post_booking_hooks", _enqueue)
     yield
@@ -725,6 +727,8 @@ async def test_the_verified_code_is_what_creates_the_appointment(db, calls, monk
     # The post_booking hooks - the PreCheck handoff among them - fire from
     # HERE, which is the first moment the appointment they need exists.
     assert calls.hooks == [(str(rows[0].id), "flow")]
+    # TASK-104: and they hold the Portal visit, so a merge of it waits for them.
+    assert calls.hook_portal_refs == [EXTERNAL_ID]
     assert "Pronto! Seu agendamento está confirmado." in extra
     # Rendered in the clinic's timezone, not raw UTC (10:00 local, not 13:00).
     assert "05/01/2099 às 10:00" in extra

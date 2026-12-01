@@ -30,7 +30,7 @@ from secretaria.models import (
     Tenant,
 )
 from secretaria.models.deposit_release_offer import CARRY_CHECK_REFUNDED, CARRY_CHECK_UNKNOWN
-from secretaria.plugins.post_booking import enqueue_post_booking_hooks
+from secretaria.plugins.post_booking import enqueue_post_booking_hooks, portal_ref_for
 from secretaria.services import open_slot, release_carry_check, release_offer, reminder_hooks
 from secretaria.services.appointment_replacement import (
     ReplacedAppointment,
@@ -509,7 +509,14 @@ async def _promote_booking_hold(
     # committed appointment it has always needed; `plugins/pending_identity.py`
     # runs too and skips on its own, because brain-api answers NOT_PENDING for
     # a visitor who just verified - no second card, no parallel mechanism.
-    await enqueue_post_booking_hooks(redis, tenant.id, appointment.id, source="flow")
+    # TASK-104: the hooks job holds the visit (the code at the end: the merge may be waiting).
+    await enqueue_post_booking_hooks(
+        redis,
+        tenant.id,
+        appointment.id,
+        source="flow",
+        portal_ref=portal_ref_for(reply.channel, reply.patient_ref),
+    )
     # TASK-032 R2: the Portal booking is born here, so its reminders are planned here.
     if reminder_hooks.enabled_for(tenant):
         await reminder_hooks.after_appointment_booked(appointment.id)

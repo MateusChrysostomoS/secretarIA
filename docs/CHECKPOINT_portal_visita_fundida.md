@@ -77,7 +77,7 @@ confirmação. Decisão do dono (2026-11-30): levar para a conta.
   - trabalhos ainda rodando na conversa da visita quando ela some (ganchos pós-agendamento, mensagem na fila) podem
     perder um aviso ou recriar a visita — corrida anterior a esta tarefa; não há trava por conversa no processamento
     das mensagens para a fusão esperar. Resolver pede serializar a fusão com o turno em andamento da visita (melhoria
-    separada);
+    separada) → TASK-104: a fusão espera a visita ficar quieta ([checkpoint](CHECKPOINT_fusao_espera_visita.md));
   - a trava pode entrar em impasse com o webhook de pagamento (ordens de trava opostas); o Postgres aborta um lado e
     os dois repetem (Retry do job, varredura de pagamentos);
   - um Pix expirado que o provedor confirma DEPOIS da fusão fica com o vínculo antigo e vira atenção para a clínica —
