@@ -2,8 +2,8 @@
 
 The Brain-Message context panel lists EVERY appointment of the conversation's patient (any
 status, past or upcoming), split into the patient's own and the ones they booked for someone
-else. Scoped like the agenda: a viewer restricted to his own agenda only gets his own rows,
-and is told so.
+else. NOT narrowed by role (owner's decision, 2026-12-02, "Ver todas"): a viewer restricted to
+his own agenda sees the patient's whole history too, colleagues' appointments included.
 """
 
 import os
@@ -450,7 +450,7 @@ async def test_another_clinics_rows_never_leak_even_with_this_patients_id(
     assert "alheia" not in str(body)
 
 
-async def test_a_restricted_viewer_gets_only_his_own_agenda_and_is_told(
+async def test_a_viewer_restricted_to_his_own_agenda_still_sees_the_whole_history(
     client: AsyncClient, db, tenant
 ) -> None:
     conv = await _conversation(db, tenant)
@@ -460,32 +460,40 @@ async def test_a_restricted_viewer_gets_only_his_own_agenda_and_is_told(
     hers_for_other = await _appointment(
         db, tenant.id, conv, days=2, professional_id=ana, attendee_name="Maria"
     )
-    await _appointment(db, tenant.id, conv, days=3, professional_id=beto)
-    await _appointment(db, tenant.id, conv, days=4, professional_id=beto, attendee_name="Maria")
-    await _appointment(db, tenant.id, conv, days=5, professional_id=None)
+    colleagues = await _appointment(db, tenant.id, conv, days=3, professional_id=beto)
+    colleagues_for_other = await _appointment(
+        db, tenant.id, conv, days=4, professional_id=beto, attendee_name="Maria"
+    )
+    nobodys = await _appointment(db, tenant.id, conv, days=5, professional_id=None)
     view_as(AgendaViewer("own", ana))
 
     body = (await client.get(_url(conv))).json()
 
-    assert [row["id"] for row in body["own"]] == [str(hers)]
-    assert [row["id"] for row in body["for_others"]] == [str(hers_for_other)]
-    assert body["restricted"] is True
+    # Owner's decision (2026-12-02, "Ver todas"): the agenda's scope does not narrow the history.
+    assert [row["id"] for row in body["own"]] == [str(nobodys), str(colleagues), str(hers)]
+    assert [row["id"] for row in body["for_others"]] == [
+        str(colleagues_for_other),
+        str(hers_for_other),
+    ]
+    assert {row["professional_name"] for row in body["own"]} == {"Dra. Ana", "Dr. Beto", None}
+    assert body["restricted"] is False
 
 
-async def test_a_restricted_viewer_with_no_professional_of_his_own_sees_nothing_and_is_told(
+async def test_a_restricted_viewer_with_no_professional_of_his_own_sees_the_history_too(
     client: AsyncClient, db, tenant
 ) -> None:
     conv = await _conversation(db, tenant)
     ana = await _professional(db, tenant.id, "Dra. Ana")
-    await _appointment(db, tenant.id, conv, professional_id=ana)
-    # A booking nobody owns: "professional_id IS NULL" must never match a viewer who has no
-    # professional here (this is the row that leaks if the early return is lost).
-    await _appointment(db, tenant.id, conv, days=2, professional_id=None)
+    mine = await _appointment(db, tenant.id, conv, professional_id=ana)
+    nobodys = await _appointment(db, tenant.id, conv, days=2, professional_id=None)
     view_as(AgendaViewer("own", None))
 
     body = (await client.get(_url(conv))).json()
 
-    assert body == {"own": [], "for_others": [], "restricted": True, "truncated": False}
+    assert [row["id"] for row in body["own"]] == [str(nobodys), str(mine)]
+    assert body["for_others"] == []
+    assert body["restricted"] is False
+    assert body["truncated"] is False
 
 
 async def test_a_clinic_wide_viewer_sees_everything_including_rows_without_a_professional(
@@ -534,26 +542,23 @@ async def test_exactly_the_cap_is_not_truncated(
     assert body["truncated"] is False
 
 
-@pytest.mark.parametrize(("cap", "truncated"), [(2, False), (1, True)])
-async def test_older_rows_are_counted_only_among_the_ones_a_restricted_viewer_may_see(
-    client: AsyncClient, db, tenant, monkeypatch, cap, truncated
+async def test_the_cap_counts_the_whole_history_whoever_looks(
+    client: AsyncClient, db, tenant, monkeypatch
 ) -> None:
-    monkeypatch.setattr(patient_appointment_history, "HISTORY_LIMIT", cap)
+    monkeypatch.setattr(patient_appointment_history, "HISTORY_LIMIT", 2)
     conv = await _conversation(db, tenant)
     ana = await _professional(db, tenant.id, "Dra. Ana")
     beto = await _professional(db, tenant.id, "Dr. Beto")
-    hers = [await _appointment(db, tenant.id, conv, days=-d, professional_id=ana) for d in (1, 2)]
-    # Older rows of a colleague: the cut is decided after the viewer's scope, so they never make
-    # "there are older ones" true for him.
+    hers = await _appointment(db, tenant.id, conv, days=-1, professional_id=ana)
+    colleagues = await _appointment(db, tenant.id, conv, days=-2, professional_id=beto)
     await _appointment(db, tenant.id, conv, days=-3, professional_id=beto)
-    await _appointment(db, tenant.id, conv, days=-4, professional_id=beto)
     view_as(AgendaViewer("own", ana))
 
     body = (await client.get(_url(conv))).json()
 
-    assert [row["id"] for row in body["own"]] == [str(i) for i in hers[:cap]]
-    assert body["truncated"] is truncated
-    assert body["restricted"] is True
+    # A colleague's older row makes "there are older ones" true for him too: no per-viewer cut.
+    assert [row["id"] for row in body["own"]] == [str(hers), str(colleagues)]
+    assert body["truncated"] is True
 
 
 async def test_a_booking_with_no_recorded_end_comes_with_a_null_end(

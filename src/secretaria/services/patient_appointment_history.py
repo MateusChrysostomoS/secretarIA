@@ -9,11 +9,12 @@ The appointment's own column says who is attended (`Appointment.attendee_name`, 
 services/attendee.py): NULL means the patient themself, a name means a booking the patient made
 for someone else. The route splits on it; this module only carries the name through.
 
-Scope - the same rule as the agenda (services/agenda_visibility.py): a viewer restricted to his
-own agenda only gets the appointments of his own professional, never a colleague's, and a
-restricted viewer who is no professional of this clinic gets none. `PatientHistory.restricted`
-carries that fact so the console can say the list is partial instead of presenting it as the
-whole history.
+Scope - NONE by role. Every viewer of the conversation sees the patient's whole history in this
+clinic, a colleague's appointments included: a doctor restricted to his own agenda
+(services/agenda_visibility.py) is not narrowed here. That is the owner's decision (2026-12-02,
+"Ver todas"); the first version of this route cut him to his own professional's rows. The
+conversation itself is open to everyone at the clinic, so the history is no wider than the
+transcript beside it. The clinic boundary stays: see below.
 
 Tenant isolation: every read is filtered by `tenant_id` - the appointments, the professional and
 unit names and the plan names - so an id that points at another clinic (a corrupted or forged
@@ -41,7 +42,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from secretaria.models.appointment import Appointment, AppointmentStatus
 from secretaria.models.professional import Professional
 from secretaria.models.unit import Unit
-from secretaria.services.agenda_visibility import AgendaViewer
 from secretaria.services.insurance_catalog import load_appointment_plans
 from secretaria.services.open_slot_state import open_until_of
 from secretaria.services.patient_context import as_utc
@@ -77,7 +77,6 @@ class HistoryEntry:
 @dataclass(frozen=True)
 class PatientHistory:
     entries: list[HistoryEntry]  # newest start first
-    restricted: bool  # the viewer only sees his own agenda: the list may be partial
     truncated: bool  # older rows exist beyond the cap
 
 
@@ -106,14 +105,11 @@ async def load_patient_history(
     session: AsyncSession,
     tenant_id: UUID,
     patient_id: UUID,
-    viewer: AgendaViewer,
     *,
     limit: int | None = None,
 ) -> PatientHistory:
-    """Every appointment of `patient_id` in this clinic that `viewer` may see, newest first."""
+    """Every appointment of `patient_id` in this clinic, newest first (no scope by viewer)."""
     cap = HISTORY_LIMIT if limit is None else limit
-    if viewer.restricted and viewer.professional_id is None:
-        return PatientHistory(entries=[], restricted=True, truncated=False)
 
     stmt = (
         select(Appointment)
@@ -126,13 +122,11 @@ async def load_patient_history(
         .order_by(Appointment.start_at.desc(), Appointment.id)
         .limit(cap + 1)
     )
-    if viewer.restricted:
-        stmt = stmt.where(Appointment.professional_id == viewer.professional_id)
     found = list((await session.scalars(stmt)).all())
     truncated = len(found) > cap
     rows = found[:cap]
     if not rows:
-        return PatientHistory(entries=[], restricted=viewer.restricted, truncated=False)
+        return PatientHistory(entries=[], truncated=False)
 
     professionals = await _names(
         session, Professional, tenant_id, {row.professional_id for row in rows}
@@ -162,4 +156,4 @@ async def load_patient_history(
                 open_until=open_until_of(row),
             )
         )
-    return PatientHistory(entries=entries, restricted=viewer.restricted, truncated=truncated)
+    return PatientHistory(entries=entries, truncated=truncated)

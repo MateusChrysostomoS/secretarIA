@@ -511,7 +511,6 @@ async def list_messages(
 async def list_conversation_appointments(
     conversation_id: str,
     tenant: Tenant = Depends(get_current_tenant),
-    viewer: AgendaViewer = Depends(get_agenda_viewer),
     session: AsyncSession = Depends(get_session),
 ) -> ConversationAppointmentsRead:
     """Every appointment of this conversation's patient, for the console's context panel.
@@ -519,13 +518,14 @@ async def list_conversation_appointments(
     All statuses, past and upcoming, newest first, split into the patient's own (`own`) and the
     ones they booked for someone else (`for_others`, each naming that person). Read-only.
 
-    Scoped like the agenda (TASK-044): a viewer restricted to his own agenda only gets his own
-    professional's appointments and `restricted` says so; a clinic-wide viewer gets them all.
-    The conversation itself stays open to everyone at the clinic, as in the rest of this router.
-    Same tenant-scoped 404 as every other lookup here.
+    NOT narrowed by who is looking (owner's decision, 2026-12-02, "Ver todas"): a doctor
+    restricted to his own agenda sees the patient's whole history too, colleagues' appointments
+    included. The conversation itself is open to everyone at the clinic, as in the rest of this
+    router, so the history is no wider than the transcript beside it. Same tenant-scoped 404 as
+    every other lookup here.
     """
     conversation = await _get_conversation(session, tenant, conversation_id)
-    history = await load_patient_history(session, tenant.id, conversation.patient_id, viewer)
+    history = await load_patient_history(session, tenant.id, conversation.patient_id)
     rows = [
         ConversationAppointmentRead(
             id=str(entry.id),
@@ -550,13 +550,13 @@ async def list_conversation_appointments(
         conversation_id=str(conversation.id),
         own=len(own),
         for_others=len(for_others),
-        restricted=history.restricted,
         truncated=history.truncated,
     )
     return ConversationAppointmentsRead(
         own=own,
         for_others=for_others,
-        restricted=history.restricted,
+        # Never partial by role (owner's decision, 2026-12-02); the console still reads the flag.
+        restricted=False,
         truncated=history.truncated,
     )
 

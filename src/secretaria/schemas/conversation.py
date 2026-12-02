@@ -86,8 +86,10 @@ class ConversationAppointmentsRead(BaseModel):
 
     * `own` - booked for the patient themself.
     * `for_others` - booked by the patient for someone else; each row names that person.
-    * `restricted` - the viewer only sees his own agenda (services/agenda_visibility.py), so
-      the lists hold only that professional's appointments: the console says it is partial.
+    * `restricted` - the lists are partial because of WHO is looking. Always false today: since
+      2026-12-02 (owner's decision, TASK-110) every viewer sees the patient's whole history. The
+      field stays on the wire because the console reads it and announces a partial list when it
+      is true.
     * `truncated` - older appointments exist beyond the cap.
     """
 
