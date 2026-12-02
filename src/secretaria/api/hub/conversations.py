@@ -15,6 +15,12 @@ POST /tenants/me/conversations/{id}/handover        - flip a conversation
 GET  /tenants/me/conversations/{id}/messages        - full thread for one
                                                        conversation, oldest
                                                        first.
+GET  /tenants/me/conversations/{id}/appointments    - the conversation's patient's
+                                                      whole appointment history
+                                                      (TASK-110): every status, split
+                                                      into their own and the ones
+                                                      booked for someone else; scoped
+                                                      like the agenda.
 POST /tenants/me/conversations/{id}/messages        - staff sends a message
                                                        from the console: JSON
                                                        text, or multipart with
@@ -79,6 +85,8 @@ from secretaria.models.conversation import Conversation, HandoverState
 from secretaria.models.message import Message, MessageDirection, MessageSender, status_of
 from secretaria.models.patient import Patient
 from secretaria.schemas.conversation import (
+    ConversationAppointmentRead,
+    ConversationAppointmentsRead,
     ConversationRead,
     HandoverUpdate,
     InteractiveRead,
@@ -105,6 +113,7 @@ from secretaria.services.channel_sender import (
 from secretaria.services.doctor_patients import is_patient_of
 from secretaria.services.handoff_notification import activate_human_handoff
 from secretaria.services.handover import HandoverManager
+from secretaria.services.patient_appointment_history import load_patient_history
 from secretaria.services.tenant_config import get_waba_token
 from secretaria.services.typing_indicator import clear_typing, mark_typing, typing_by
 from secretaria.services.whatsapp import TenantWhatsAppCredentialMissing, WhatsAppClient
@@ -496,6 +505,60 @@ async def list_messages(
         )
     ).all()
     return [_message_read_model(message) for message in rows]
+
+
+@router.get("/{conversation_id}/appointments", response_model=ConversationAppointmentsRead)
+async def list_conversation_appointments(
+    conversation_id: str,
+    tenant: Tenant = Depends(get_current_tenant),
+    viewer: AgendaViewer = Depends(get_agenda_viewer),
+    session: AsyncSession = Depends(get_session),
+) -> ConversationAppointmentsRead:
+    """Every appointment of this conversation's patient, for the console's context panel.
+
+    All statuses, past and upcoming, newest first, split into the patient's own (`own`) and the
+    ones they booked for someone else (`for_others`, each naming that person). Read-only.
+
+    Scoped like the agenda (TASK-044): a viewer restricted to his own agenda only gets his own
+    professional's appointments and `restricted` says so; a clinic-wide viewer gets them all.
+    The conversation itself stays open to everyone at the clinic, as in the rest of this router.
+    Same tenant-scoped 404 as every other lookup here.
+    """
+    conversation = await _get_conversation(session, tenant, conversation_id)
+    history = await load_patient_history(session, tenant.id, conversation.patient_id, viewer)
+    rows = [
+        ConversationAppointmentRead(
+            id=str(entry.id),
+            status=entry.status,
+            service=entry.service,
+            start=entry.start,
+            end=entry.end,
+            professional_name=entry.professional_name,
+            unit_name=entry.unit_name,
+            insurance=entry.insurance,
+            attendee_name=entry.attendee_name,
+            open_until=entry.open_until,
+        )
+        for entry in history.entries
+    ]
+    own = [row for row in rows if row.attendee_name is None]
+    for_others = [row for row in rows if row.attendee_name is not None]
+    # Counts only: an appointment is health context and an attendee name is a third party's.
+    logger.info(
+        "hub_conversation_appointments_listed",
+        tenant_id=str(tenant.id),
+        conversation_id=str(conversation.id),
+        own=len(own),
+        for_others=len(for_others),
+        restricted=history.restricted,
+        truncated=history.truncated,
+    )
+    return ConversationAppointmentsRead(
+        own=own,
+        for_others=for_others,
+        restricted=history.restricted,
+        truncated=history.truncated,
+    )
 
 
 @router.get("/{conversation_id}/typing", response_model=TypingRead)

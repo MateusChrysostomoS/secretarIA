@@ -17,6 +17,7 @@ from pydantic import (
 
 from secretaria.core.attachments import stored_attachment_or_none
 from secretaria.core.logging import get_logger
+from secretaria.models.appointment import AppointmentStatus
 from secretaria.models.conversation import HandoverState
 from secretaria.models.message import MessageStatus
 
@@ -50,6 +51,50 @@ class ConversationRead(BaseModel):
     unread_count: int = 0
     last_message_preview: str | None = None
     last_message_sender: str | None = None
+
+
+class ConversationAppointmentRead(BaseModel):
+    """One appointment of the conversation's patient - GET .../conversations/{id}/appointments.
+
+    Facts for the console's context panel (TASK-110): what, when, with whom, where and under
+    which convênio. No payment, reminder or contact data rides along.
+    """
+
+    id: str
+    # models/appointment.py::AppointmentStatus value: scheduled | confirmed | rescheduled |
+    # cancelled | attended | no_show. The console words it; this wire never does.
+    status: AppointmentStatus
+    service: str | None = None
+    start: AwareDatetime
+    end: AwareDatetime | None = None
+    professional_name: str | None = None
+    unit_name: str | None = None
+    # The clinic's plan name when the booking resolved to one, else what the patient typed.
+    insurance: str | None = None
+    # Set only on a booking the patient made FOR someone else (the attended person's name);
+    # None on the patient's own.
+    attendee_name: str | None = None
+    # TASK-101 "em aberto": set (to the consultation's start) ONLY while the clinic has released
+    # this slot without cancelling it. The status above is still scheduled/confirmed/rescheduled,
+    # but the slot is on offer to other patients and the booking is cancelled if one takes it.
+    # None = an ordinary consultation. Same meaning as CalendarEventRead.open_until.
+    open_until: AwareDatetime | None = None
+
+
+class ConversationAppointmentsRead(BaseModel):
+    """The patient's whole appointment history, split by who is attended (newest start first).
+
+    * `own` - booked for the patient themself.
+    * `for_others` - booked by the patient for someone else; each row names that person.
+    * `restricted` - the viewer only sees his own agenda (services/agenda_visibility.py), so
+      the lists hold only that professional's appointments: the console says it is partial.
+    * `truncated` - older appointments exist beyond the cap.
+    """
+
+    own: list[ConversationAppointmentRead]
+    for_others: list[ConversationAppointmentRead]
+    restricted: bool = False
+    truncated: bool = False
 
 
 class HandoverUpdate(BaseModel):
