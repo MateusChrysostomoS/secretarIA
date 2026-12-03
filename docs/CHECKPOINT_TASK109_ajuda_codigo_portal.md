@@ -34,3 +34,11 @@ O worker e a API precisam da mesma chave Fernet que o serviço já usa. Se a có
 ## Rollout
 
 Sem migração na secretarIA. Subir o worker primeiro, pois ele aceita os argumentos antigos e o novo envelope cifrado. Em seguida, subir a API que produz o envelope. O brain-api e o Portal passam a usar o novo contrato depois da disponibilidade da API. No rollback do worker, retirar o produtor novo e drenar as mensagens cifradas que ainda estiverem na fila.
+
+## TASK-111: resposta à pergunta do e-mail nunca fica em claro
+
+No Portal, tudo o que é DIGITADO enquanto a conversa está em `FlowState.AWAITING_EMAIL` (também depois de "Mudar e-mail", no turno em que a espera vence e na resposta à oferta "quer continuar?"), aceito ou recusado, é gravado como `EMAIL_ANSWER_MASK` (`services/answer_masks.py`). A decisão é pelo estado, nunca pelo formato: o filtro de endereço não reconhece e-mail mal digitado. O texto real vive só na memória do turno (`parse_email`). Dessa resposta (e da resposta do pagador do sinal) não se extrai nome. Toques e o Sim/Não da oferta continuam legíveis. Código em `workers/turn_router.py`, testes em `tests/test_brain_message_email_capture_privacy.py`.
+
+Publicação: o Portal precisa conhecer o marcador novo. Publique o Portal antes ou junto da secretarIA.
+
+Limites conhecidos: e-mail mal digitado na etapa do código ou solto em outra conversa continua gravado; legenda de arquivo enviado durante a pergunta não é mascarada; texto sem "@" passa pela fila do arq sem cifra (os argumentos não vão para o log); linhas gravadas antes desta mudança não são reescritas.
