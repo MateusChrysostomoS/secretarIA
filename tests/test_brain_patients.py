@@ -117,3 +117,56 @@ async def test_result_distinguishes_authority_from_unavailable(
     result = await brain_patients.fetch_patient_email_result(uuid4(), str(uuid4()))
     assert result.available is available
     assert result.email == email
+
+
+# --- TASK-112: is this handle a patient registered at the clinic? -------------------------------
+
+
+@pytest.mark.parametrize(
+    "status,body,available,known",
+    [
+        (200, {"name": " Joana ", "email": "j@example.test"}, True, ("Joana", "j@example.test")),
+        (200, {"name": None, "email": ""}, True, (None, None)),
+        (404, {"detail": "patient_not_found"}, True, None),
+        # A brain-api older than the route answers the router's own 404: "cannot tell", never "no".
+        (404, {"detail": "Not Found"}, False, None),
+        (404, None, False, None),
+        (500, {"detail": "boom"}, False, None),
+        (200, {}, False, None),
+        (200, ["x"], False, None),
+    ],
+)
+async def test_registered_patient_tells_no_from_cannot_tell(
+    configured, monkeypatch, status, body, available, known
+):
+    tenant_id, external_id = uuid4(), uuid4()
+
+    def _response(request):
+        assert request.url.path == "/internal/brain-message/registered-patient"
+        assert request.headers["X-Internal-Api-Key"] == "test-internal-key"
+        assert json.loads(request.content) == {
+            "tenant_id": str(tenant_id),
+            "external_id": str(external_id),
+        }
+        return httpx.Response(status, json=body)
+
+    _mock(monkeypatch, _response)
+    result = await brain_patients.fetch_registered_patient(tenant_id, external_id)
+    assert result.available is available
+    if known is None:
+        assert result.patient is None
+    else:
+        assert (result.patient.name, result.patient.email) == known
+        assert result.patient.external_id == external_id
+
+
+async def test_registered_patient_is_unavailable_without_network_or_configuration(
+    configured, monkeypatch
+):
+    def _down(request):
+        raise httpx.ConnectError("down", request=request)
+
+    _mock(monkeypatch, _down)
+    assert (await brain_patients.fetch_registered_patient(uuid4(), uuid4())).available is False
+    configured.INTERNAL_API_KEY = ""
+    assert (await brain_patients.fetch_registered_patient(uuid4(), uuid4())).available is False

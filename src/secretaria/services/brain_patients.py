@@ -68,3 +68,65 @@ async def fetch_patient_email_result(tenant_id: UUID, external_id: str) -> Patie
     if isinstance(email, str):
         return PatientEmailResult(available=True, email=email.strip() or None)
     return PatientEmailResult()
+
+
+@dataclass(frozen=True)
+class RegisteredPatient:
+    """A patient registered at the clinic, as the identity authority knows them."""
+
+    external_id: UUID
+    name: str | None
+    email: str | None
+
+
+@dataclass(frozen=True)
+class RegisteredPatientResult:
+    """`available` = brain-api answered; `patient` None then means "not registered here"."""
+
+    available: bool = False
+    patient: RegisteredPatient | None = None
+
+
+def _text(value: object) -> str | None:
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
+async def fetch_registered_patient(tenant_id: UUID, external_id: UUID) -> RegisteredPatientResult:
+    """Is this handle a patient REGISTERED at this clinic, and who is it? (TASK-112)
+
+    The handle reaches secretarIA from a browser, so a staff booking asks the authority before
+    linking anyone. Only brain-api's own `patient_not_found` means "no": any other 404 (a
+    brain-api older than the route) or failure is "cannot tell now", never "not registered".
+    """
+    settings = get_settings()
+    if not settings.BRAIN_API_BASE_URL or not settings.INTERNAL_API_KEY:
+        logger.info("registered_patient_fetch_unconfigured")
+        return RegisteredPatientResult()
+    try:
+        async with httpx.AsyncClient(
+            base_url=settings.BRAIN_API_BASE_URL,
+            headers={"X-Internal-Api-Key": settings.INTERNAL_API_KEY},
+            timeout=settings.BRAIN_API_TIMEOUT_SECONDS,
+        ) as client:
+            response = await client.post(
+                "/internal/brain-message/registered-patient",
+                json={"tenant_id": str(tenant_id), "external_id": str(external_id)},
+            )
+        body = response.json()
+    except httpx.HTTPError as exc:
+        logger.warning("registered_patient_fetch_failed", error_type=type(exc).__name__)
+        return RegisteredPatientResult()
+    except ValueError:
+        body = None
+    if response.status_code == 404 and isinstance(body, dict):
+        if body.get("detail") == "patient_not_found":
+            return RegisteredPatientResult(available=True)
+    if response.status_code != 200 or not isinstance(body, dict) or "name" not in body:
+        logger.warning("registered_patient_fetch_unavailable", status=response.status_code)
+        return RegisteredPatientResult()
+    return RegisteredPatientResult(
+        available=True,
+        patient=RegisteredPatient(
+            external_id=external_id, name=_text(body["name"]), email=_text(body.get("email"))
+        ),
+    )

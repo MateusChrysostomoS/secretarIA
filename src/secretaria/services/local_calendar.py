@@ -102,6 +102,7 @@ from secretaria.services.calendar import (
     CalendarService,
     CalendarSlotTakenError,
 )
+from secretaria.services.event_notes import notes_item, notes_of, with_notes
 from secretaria.services.open_slot_state import event_hidden_clause, without_hidden_events
 
 if TYPE_CHECKING:
@@ -464,7 +465,7 @@ async def list_unpushed_events(
         )
         .order_by(CalendarEvent.start_at)
     )
-    return [_read_item(row, tz) for row in rows]
+    return [{**_read_item(row, tz), **notes_item(row.description)} for row in rows]
 
 
 # --------------------------------------------------------------------------
@@ -624,7 +625,10 @@ class LocalCalendarService(CalendarService):
         self, start: datetime, end: datetime, max_events: int = HUB_LIST_MAX_EVENTS
     ) -> list[dict]:
         """The hub agenda's read: same items, capped at `max_events` like Google's paging."""
-        items = [_read_item(row, self._tz) for row in await self._busy_rows(start, end)]
+        items = [
+            {**_read_item(row, self._tz), **notes_item(row.description)}
+            for row in await self._busy_rows(start, end)
+        ]
         if len(items) > max_events:
             logger.warning(
                 "local_calendar_events_list_truncated", events=len(items), max_events=max_events
@@ -766,7 +770,9 @@ class LocalCalendarService(CalendarService):
                 raise CalendarSlotTakenError("The slot is already taken on this agenda.")
             row.start_at, row.end_at = start_utc, end_utc
             if details is not None:
-                row.summary, row.description = details
+                # TASK-112: the clinic's note survives a rebuilt description.
+                kept = notes_of(row.description)
+                row.summary, row.description = details[0], with_notes(details[1], kept)
             row.updated_at = _now()
             event = self._resource(row)
         logger.info("local_calendar_event_updated", event_id=event_id, **self._log_ids())

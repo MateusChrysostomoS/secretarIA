@@ -119,3 +119,21 @@ async def test_a_busy_event_blocks_unless_it_is_the_one_being_edited():
     assert await _free(service, busy, start, ignore="evt-mine") is True
     other = [{**busy[0], "id": "evt-other"}]
     assert await _free(service, other, start, ignore="evt-mine") is False
+
+
+async def test_update_event_details_keeps_the_clinics_note():
+    """TASK-112: the rebuilt description must not drop "Observações" written by the clinic."""
+    client = _Client()
+    service = _service(client)
+    start = _tomorrow_at(service, 10)
+
+    async def _event(_event_id):
+        return {"description": "Serviço: Consulta\nObservações: Trazer exames\nlinha 2"}
+
+    service.get_event = _event  # type: ignore[method-assign]
+    await service.update_event_details(
+        "evt-1", start, start + timedelta(minutes=40), "Retorno - Maria", "Serviço: Retorno"
+    )
+
+    [(_c, _e, body)] = client.calls
+    assert body["description"] == "Serviço: Retorno\nObservações: Trazer exames\nlinha 2"

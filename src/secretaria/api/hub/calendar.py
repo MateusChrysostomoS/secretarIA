@@ -1121,6 +1121,7 @@ async def list_events(
                 else None,
                 pending_change_summary=summaries.get(row.id) if row is not None else None,
                 open_until=open_slot_state.open_until_of(row) if row is not None else None,
+                notes=e.get("notes"),
             )
         )
     return reads
@@ -1343,16 +1344,17 @@ async def create_appointment(
     if body.patient_id:
         try:
             patient_uuid = UUID(body.patient_id)
-            # Resolve phone from Patient row if not explicitly provided.
-            if not phone:
-                patient = await session.scalar(
-                    select(Patient).where(
-                        Patient.id == patient_uuid,
-                        Patient.tenant_id == tenant.id,
-                    )
+            patient = await session.scalar(
+                select(Patient).where(
+                    Patient.id == patient_uuid,
+                    Patient.tenant_id == tenant.id,
                 )
-                if patient:
-                    phone = patient.wa_id
+            )
+            # TASK-112: another clinic's patient (or nobody) is never linked to this booking.
+            if patient is None:
+                patient_uuid = None
+            elif not phone:
+                phone = patient.wa_id
         except ValueError:
             pass
 

@@ -137,3 +137,13 @@ async def test_check_availability_is_still_one_page_of_its_own_size():
     assert len(google.calls) == 1
     assert google.calls[0]["maxResults"] == DEFAULT_MAX_EVENTS
     assert "pageToken" not in google.calls[0]
+
+
+async def test_only_the_clinics_agenda_read_carries_the_note():
+    """TASK-112: `check_availability` feeds the AI's tools; the note never goes there."""
+    events = [_event(0, description="Serviço: X\nObservações: alergia"), _event(1)]
+    google = _PagedGoogle(events)
+    first, second = await _service(google).list_events(*WINDOW)
+    assert first["notes"] == "alergia" and "notes" not in second
+    busy = await _service(google).check_availability(*WINDOW)
+    assert all("notes" not in item for item in busy)

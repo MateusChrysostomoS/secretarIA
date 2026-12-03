@@ -234,6 +234,10 @@ class CalendarEventRead(BaseModel):
     # start is in the future, the instant the open state ends (= the start, ISO); None otherwise.
     # The consultation keeps its status; the Portal draws it dashed orange with "Em aberto".
     open_until: datetime | None = None
+    # TASK-112: the clinic's own note on the consultation ("Observação" of "Nova consulta"), read
+    # back from the event's description. Staff screen only: no patient surface and no AI read
+    # carries it. None without one. Additive.
+    notes: str | None = None
 
 
 class AppointmentCreate(BaseModel):

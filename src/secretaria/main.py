@@ -28,6 +28,7 @@ from secretaria.api.hub import (
     analytics,
     calendar,
     config,
+    consultations,
     context_completeness,
     context_sources,
     conversations,
@@ -138,6 +139,7 @@ def create_app() -> FastAPI:
     app.include_router(context_sources.router)
     app.include_router(oauth.router)
     app.include_router(calendar.router)
+    app.include_router(consultations.router)
     # The clinic's canonical service catalog — the ONE place a service's name
     # and copy are edited; professionals reference its ids. Core wiring, never
     # entitlement-gated (see api/hub/services.py).

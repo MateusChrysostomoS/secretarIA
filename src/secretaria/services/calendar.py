@@ -39,6 +39,7 @@ from httplib2 import ServerNotFoundError
 
 from secretaria.config import Settings, get_settings
 from secretaria.core.logging import get_logger
+from secretaria.services.event_notes import carried_notes, notes_item, with_notes
 from secretaria.services.open_slot_state import without_hidden_events
 
 logger = get_logger(__name__)
@@ -995,7 +996,9 @@ class CalendarService:
             token: str | None = None
             for _ in range(_HUB_LIST_MAX_PAGES):
                 page_size = min(HUB_LIST_PAGE_SIZE, max_events - len(out))
-                items, token = self._events_page(start_iso, end_iso, page_size, token)
+                items, token = self._events_page(
+                    start_iso, end_iso, page_size, token, with_notes=True
+                )
                 out.extend(items)
                 if not token or len(out) >= max_events:
                     break
@@ -1008,9 +1011,19 @@ class CalendarService:
         return await asyncio.to_thread(_list_all)
 
     def _events_page(
-        self, start_iso: str, end_iso: str, max_results: int, page_token: str | None = None
+        self,
+        start_iso: str,
+        end_iso: str,
+        max_results: int,
+        page_token: str | None = None,
+        *,
+        with_notes: bool = False,
     ) -> tuple[list[dict], str | None]:
-        """One events.list page (blocking): the timed, busy events and the next page's token."""
+        """One events.list page (blocking): the timed, busy events and the next page's token.
+
+        `with_notes`: the clinic's own agenda screen only (TASK-112). The availability read
+        never carries what the clinic wrote about a patient.
+        """
         calendar_id = self._calendar_id
         params: dict[str, Any] = {
             "calendarId": calendar_id,
@@ -1050,6 +1063,7 @@ class CalendarService:
                     "summary": ev.get("summary"),
                     "start": ev_start,
                     "end": ev_end,
+                    **(notes_item(ev.get("description")) if with_notes else {}),
                 }
             )
         return out, resp.get("nextPageToken") or None
@@ -1394,6 +1408,8 @@ class CalendarService:
                         event_id, start, end, summary, description, exclusive=True
                     )
                 return await local.update_event_details(event_id, start, end, summary, description)
+        # TASK-112: the rebuilt description knows nothing of the clinic's note; carry it over.
+        description = with_notes(description, await carried_notes(self, event_id))
         body = self._window_body(start, end)
         body["summary"] = summary
         body["description"] = description

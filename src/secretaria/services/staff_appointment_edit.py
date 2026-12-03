@@ -96,6 +96,7 @@ from secretaria.services.calendar import (
     overlaps_other_agenda,
     own_agenda_view,
 )
+from secretaria.services.event_notes import carried_notes, with_notes
 from secretaria.services.insurance_acceptance import booking_refused, log_refusal
 from secretaria.services.patient_context import as_utc
 from secretaria.services.payments import (
@@ -681,6 +682,9 @@ async def _move_event(
     )
     try:
         if calendar_changed:
+            description = with_notes(
+                description, await carried_notes(old_calendar, before.event_id)
+            )
             created = await new_calendar.create_event(
                 target.start_at, target.end_at, summary, description
             )
