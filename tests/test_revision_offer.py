@@ -220,13 +220,17 @@ async def test_the_portal_entry_sends_the_card_with_its_own_buttons(db):
         {"doctor_services": (ro.FIRST_VISIT_SERVICE,)},
         {"status": AppointmentStatus.CANCELLED},
         {"status": AppointmentStatus.NO_SHOW},
-        {"start_at": datetime.now(UTC) - timedelta(minutes=10)},  # still being attended
     ],
-    ids=["other-clinic", "other-spelling", "other-service", "no-revisao", "cancelled", "missed",
-         "in-progress"],
+    ids=["other-clinic", "other-spelling", "other-service", "no-revisao", "cancelled", "missed"],
 )
 async def test_no_question_when_the_rule_does_not_apply(db, world_kw):
     world = await _world(db, portal=True, **world_kw)
+    assert (await _opening(world)).kind is not opening.OpeningKind.REVISION
+
+
+async def test_no_question_while_the_visit_is_still_in_progress(db):
+    # The clock is read here, not at collection: the full suite takes longer than the visit.
+    world = await _world(db, portal=True, start_at=datetime.now(UTC) - timedelta(minutes=10))
     assert (await _opening(world)).kind is not opening.OpeningKind.REVISION
 
 
