@@ -366,6 +366,26 @@ async def test_any_answer_ends_the_question(db, action):
     assert (await _opening(world)).kind is not opening.OpeningKind.REVISION
 
 
+async def test_an_answer_also_settles_the_older_visits_of_the_same_person(db):
+    world = await _world(db, portal=True)
+    older = VISIT - timedelta(days=90)
+    await _add(db, world, ro.FIRST_VISIT_SERVICE, older)
+    await _tap(db, world, ro.ACTION_REVISION_NO)
+    assert (await _opening(world)).kind is not opening.OpeningKind.REVISION
+    await _add(db, world, ro.FIRST_VISIT_SERVICE, older, attendee_name="João")
+    assert (await _opening(world)).kind is opening.OpeningKind.REVISION  # João's was never asked
+
+
+async def test_a_revisao_waiting_for_a_pix_counts_as_booked(db, monkeypatch):
+    world = await _world(db, portal=True)
+    booked = await _add(db, world, ro.REVISION_SERVICE, datetime.now(UTC) + timedelta(days=5))
+    monkeypatch.setattr(
+        ro.adjustment_suspension, "visible_to_patient_clause", lambda: Appointment.id != booked.id
+    )
+    async with db() as session:
+        assert await ro.find_revision_offer(session, world.tenant, world.patient.id) is None
+
+
 async def test_ignored_it_is_asked_at_every_entry(db):
     world = await _world(db, portal=True)
     for expected in (1, 2, 3, 4):

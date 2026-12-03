@@ -176,46 +176,51 @@ async def find_revision_offer(
     """The most recent first visit still owed the question, or None. Read-only.
 
     Owed = its end has passed, it was not cancelled or missed, the same attendee has no live or
-    done "Revisão" after it, the doctor still offers one, and the patient has not answered.
+    done "Revisão" after it, the doctor still offers one, and the patient has not answered about
+    this visit or a later one of the same attendee.
     `appointment_id` asks about that visit only and ignores the answer: the tap being handled IS
     the answer (workers/shared/revision_offer.py checks the rest again before booking).
     """
     if not revision_offer_enabled(tenant):
         return None
     now = now or datetime.now(UTC)
-    rows = list(
-        await session.scalars(
-            select(Appointment)
+    found = (
+        await session.execute(
+            select(Appointment, adjustment_suspension.visible_to_patient_clause())
             .where(
                 Appointment.tenant_id == tenant.id,
                 Appointment.patient_id == patient_id,
                 Appointment.status.not_in(_DID_NOT_HAPPEN),
                 Appointment.start_at.is_not(None),
-                adjustment_suspension.visible_to_patient_clause(),
             )
             .order_by(Appointment.start_at.desc())
         )
-    )
+    ).all()
     visits = [
         row
-        for row in rows
-        if _is_service(row.appointment_type, FIRST_VISIT_SERVICE)
+        for row, visible in found
+        if visible
+        and _is_service(row.appointment_type, FIRST_VISIT_SERVICE)
         and as_utc(row.end_at or row.start_at) <= now
         and row.professional_id is not None
         and (appointment_id is None or row.id == appointment_id)
     ]
     if not visits:
         return None
-    revisions = [row for row in rows if _is_service(row.appointment_type, REVISION_SERVICE)]
+    # A revisão whose change waits for a Pix is hidden from the patient, but it is booked.
+    revisions = [row for row, _ in found if _is_service(row.appointment_type, REVISION_SERVICE)]
     answered = (
         set() if appointment_id is not None else await _answered(session, tenant.id, patient_id)
     )
     doctors = await _doctors_with_revision(session, tenant)
+    settled: set[str] = set()  # who already answered about a later visit: not asked of older ones
     for visit in visits:
+        if visit.id in answered:
+            settled.add(_attendee_key(visit))
         doctor = doctors.get(visit.professional_id)
         if (
             doctor is None
-            or visit.id in answered
+            or _attendee_key(visit) in settled
             or any(
                 as_utc(row.start_at) > as_utc(visit.start_at)
                 and _attendee_key(row) == _attendee_key(visit)

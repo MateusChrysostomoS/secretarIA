@@ -251,11 +251,14 @@ class FakeCalendar:
     async def create_event(self, *, start, end, summary, description="", **kw):
         if self.down:
             raise RuntimeError("down")
-        self.created.append((start, end, summary))
+        self.created.append((start, end, summary, description))
         return {"id": f"{self.name}-new", "htmlLink": f"https://cal/{self.name}"}
 
     async def cancel_event(self, event_id):
         self.cancelled.append(event_id)
+
+    async def get_event(self, event_id):
+        return {"id": event_id, "description": f"Observações: nota de {self.name}"}
 
     async def update_event_details(self, event_id, start, end, summary, description=""):
         self.updates.append(event_id)
@@ -292,7 +295,8 @@ async def test_a_paid_doctor_change_moves_the_event_to_the_new_doctors_agenda(
     db, provider, sent, replans, monkeypatch
 ):
     seeded, ana_cal, bruno_cal, bruno = await _paid_doctor_change(db, provider, monkeypatch)
-    assert len(bruno_cal.created) == 1
+    [created] = bruno_cal.created
+    assert created[3].endswith("Observações: nota de ana")  # TASK-112: the clinic's note goes along
     assert ana_cal.cancelled == ["evt-1"]
     row = await _row(db, seeded[2].id)
     assert (row.professional_id, row.google_event_id) == (bruno, "bruno-new")

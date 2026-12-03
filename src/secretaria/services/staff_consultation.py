@@ -143,7 +143,9 @@ async def accepted_insurances(
 
     Same sources the patient's flow uses: the plans of the clinic's mode, the professional's own
     choice (`accepted_by`) and the acceptance matrix. A professional who never chose accepts every
-    clinic plan, except where each professional keeps their own list ("independent").
+    clinic plan, except where each professional keeps their own list ("independent"). That holds
+    for a clinic that chose no mode too: there the chat only leaves the doctor unmarked, it still
+    books the plan with them.
     """
     lists = await load_tenant_insurance(session, tenant.id)
     own = lists.accepted_by.get(str(professional_id)) if professional_id is not None else None
@@ -419,6 +421,12 @@ async def book_consultation(
     event_id = str(event.get("id") or "")
     try:
         patient = await _linked_patient(session, tenant, registered)
+        # Two clicks at once both passed the check above; here the second waits for the first.
+        # key_share: rows that only point at the patient (a message arriving) are never held up.
+        await session.execute(
+            select(Patient.id).where(Patient.id == patient.id).with_for_update(key_share=True)
+        )
+        await _refuse_if_already_booked(session, tenant, patient, professional_id, start)
         conversation = await _get_or_create_conversation(session, tenant, patient)
         plan_id, professional_plan_id = await resolve_booking_plan_ids(
             session, tenant.id, plan_name, professional_id

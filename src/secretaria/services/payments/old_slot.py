@@ -80,6 +80,7 @@ from secretaria.services.calendar import (
     CalendarUnavailableError,
     build_event_description,
 )
+from secretaria.services.event_notes import carried_notes, with_notes
 from secretaria.services.local_calendar import LocalCalendarService, create_event_exclusive
 from secretaria.services.payments import attention
 from secretaria.services.payments.adjustment_suspension import occupies_slot_clause
@@ -919,6 +920,9 @@ async def _restore_once(
         logger.info("old_slot_restore_taken", **log)
         return "slot_taken"
     await _end_read(session)
+    # A released event still answers with the clinic's note; `own` when an earlier attempt of
+    # this same restore already re-pointed the row.
+    description = with_notes(description, await carried_notes(calendar, old_event))
     try:
         created = await create_event_exclusive(
             calendar, start=start, end=end, summary=summary, description=description, event_id=own
@@ -1245,8 +1249,8 @@ async def place_new_event_after_payment(
     summary, description = await _event_texts(session, tenant, appointment, patient_name)
     old_event = (appointment.google_event_id or "").strip()
 
+    old_calendar = await _calendar_of(session, tenant, old_owner, None) if old_event else None
     if state == OLD_SLOT_RELEASING and old_event and old_event != own:
-        old_calendar = await _calendar_of(session, tenant, old_owner, None)
         if old_calendar is None:
             raise LookupError("no_old_calendar")
         await _end_read(session)
@@ -1266,6 +1270,7 @@ async def place_new_event_after_payment(
     events = await new_calendar.check_availability(start, end)
     if any(str(event.get("id")) != own for event in events):
         raise CalendarSlotTakenError("old_slot_paid_window_taken")
+    description = with_notes(description, await carried_notes(old_calendar, old_event))
     created = await create_event_exclusive(
         new_calendar, start=start, end=end, summary=summary, description=description, event_id=own
     )

@@ -16,6 +16,7 @@ import os
 os.environ.setdefault("APP_ENV", "test")
 
 from datetime import timedelta  # noqa: E402
+from unittest.mock import AsyncMock  # noqa: E402
 from uuid import UUID  # noqa: E402
 
 import pytest  # noqa: E402
@@ -257,11 +258,14 @@ async def test_without_a_paid_sinal_a_doctor_change_still_creates_the_event_here
     """Characterization: an unpaid (or no) sinal keeps today's write at Confirmar; the worker
     re-quotes an unpaid sinal (D-R6, S3b) - the router does not change for it."""
     old, new, cals = _two_agendas()
+    old.get_event = AsyncMock(return_value={"description": "Observações: Trazer exames"})
     draft = draft_for().with_changes(professional_id=str(DOCTOR_B), end_at="2030-10-15T15:50")
     result = await _confirm(draft, ctx=context(calendars=cals))
     edit = result.appointment_edit
     assert edit["calendar_deferred"] is False
     assert len(new.created) == 1 and edit["google_event_id"] != "evt-old"
+    old.get_event.assert_awaited_once_with("evt-old")
+    assert "Observações: Trazer exames" in new.descriptions[0]  # TASK-112
 
 
 async def test_a_paid_unit_change_is_deferred_even_at_the_same_doctor():

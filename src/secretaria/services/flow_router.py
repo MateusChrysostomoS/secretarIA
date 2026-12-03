@@ -109,6 +109,7 @@ from secretaria.services.calendar import (
     build_patient_calendar_link,
     build_patient_link_details,
 )
+from secretaria.services.event_notes import carried_notes, with_notes
 from secretaria.services.insurance_acceptance import (
     has_exceptions,
     is_accepted,
@@ -8653,6 +8654,9 @@ async def _manage_rebook(
     ):
         return await _reoffer()
     summary, description = _rebook_event_texts(appt, professionals, patient_name)
+    description = with_notes(
+        description, await carried_notes(calendar, appt.get("google_event_id"))
+    )
     event = None
     for salt in range(REBOOK_ID_TRIES):
         # UA3 review I1: the id belongs to THIS window (a double tap is idempotent; another window

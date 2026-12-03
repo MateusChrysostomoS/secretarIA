@@ -56,6 +56,7 @@ from secretaria.services.appointment_edit_write import (
 )
 from secretaria.services.appointment_status import SOURCE_FLOW
 from secretaria.services.calendar import CalendarUnavailableError, build_event_description
+from secretaria.services.event_notes import carried_notes, with_notes
 from secretaria.services.insurance_acceptance import booking_refused, log_refusal
 from secretaria.services.local_calendar import create_event_exclusive
 from secretaria.services.patient_context import as_utc
@@ -176,6 +177,15 @@ async def _sync_agenda(session, tenant, appointment, edit: dict, window_before) 
     )
 
 
+async def _old_calendar(session, tenant, professional_id, source):
+    """The agenda the consultation was on before the edit, or None."""
+    rows = await list_active_professionals(session, tenant.id)
+    target = _appointment_calendar_target(
+        {"professional_id": professional_id, "google_calendar_source": source}, rows
+    )
+    return await _appointment_calendar(session, tenant, target)
+
+
 async def _create_on_new_agenda(session, tenant, appointment, edit: dict) -> None:
     """A deferred change of agenda (another doctor) that stands now: the event is created on the
     new agenda (exclusively on the secretarIA one; the router checked it free at Confirmar) and
@@ -192,12 +202,16 @@ async def _create_on_new_agenda(session, tenant, appointment, edit: dict) -> Non
             session, tenant.id, getattr(appointment, "unit_id", None), appointment.professional_id
         ),
     )
+    old_calendar = await _old_calendar(
+        session, tenant, edit.get("old_professional_id"), edit.get("old_google_calendar_source")
+    )
+    notes = await carried_notes(old_calendar, edit.get("old_google_event_id"))
     created = await create_event_exclusive(
         calendar,
         start=as_utc(appointment.start_at),
         end=as_utc(appointment.end_at or appointment.start_at),
         summary=service_change.agenda_summary(appointment, edit.get("patient_name")),
-        description=description,
+        description=with_notes(description, notes),
     )
     new_event_id = str(created.get("id") or "").strip()
     if not new_event_id:
@@ -695,12 +709,9 @@ async def _finish_edit(tenant, applied: AppliedEdit) -> None:
         return
     try:
         async with async_session_factory() as session:
-            rows = await list_active_professionals(session, tenant.id)
-            target = _appointment_calendar_target(
-                {"professional_id": applied.old_professional_id,
-                 "google_calendar_source": applied.old_google_calendar_source}, rows
+            calendar = await _old_calendar(
+                session, tenant, applied.old_professional_id, applied.old_google_calendar_source
             )
-            calendar = await _appointment_calendar(session, tenant, target)
         if calendar is None:
             logger.warning(
                 "appointment_edit_calendar_missing",

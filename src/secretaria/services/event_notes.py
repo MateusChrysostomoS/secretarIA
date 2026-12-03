@@ -5,8 +5,9 @@ reads it, the last labelled part of the event's description ("Observações: ...
 the only place that writes and reads that part, so:
 
 * the console's agenda shows it back (`notes_item`, in the clinic-only `list_events` reads);
-* a change that rebuilds the description (edit, reschedule, service change) keeps it
-  (`with_notes` + `carried_notes` / `notes_of`).
+* a change that rebuilds the description, or puts the consultation on a new event (another
+  doctor's agenda, a slot released and booked again), keeps it (`with_notes` + `carried_notes` /
+  `notes_of`). A cancelled event still answers with its description.
 
 It may hold clinical or personal text: staff only. No patient message, no AI read and no log
 carries it.
@@ -49,12 +50,15 @@ def notes_item(description: Any) -> dict[str, str]:
     return {"notes": notes} if notes else {}
 
 
-async def carried_notes(calendar: Any, event_id: str) -> str | None:
-    """The note the event has now, for a description about to be rebuilt.
+async def carried_notes(calendar: Any | None, event_id: str | None) -> str | None:
+    """The note the event has now, for a description about to be rebuilt. `calendar` is the
+    agenda that holds (or held) the event.
 
     Best effort: the change the person asked for matters more than the note, so a failed read is
     logged (type only) and answers None. An agenda that is down fails the write itself next.
     """
+    if calendar is None or not event_id:
+        return None
     try:
         event = await calendar.get_event(event_id)
     except Exception as exc:  # noqa: BLE001 - see the docstring

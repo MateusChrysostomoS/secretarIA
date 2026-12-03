@@ -58,6 +58,7 @@ from secretaria.services.calendar import (
     CalendarUnavailableError,
     build_event_description,
 )
+from secretaria.services.event_notes import carried_notes, with_notes
 from secretaria.services.insurance_acceptance import (
     has_exceptions,
     is_accepted,
@@ -1926,8 +1927,13 @@ async def _apply_confirm(
         if deferred:
             new_event_id, link = event_id, None
         elif calendar_changed:
+            old_cal = ctx.calendar_for(draft.original_calendar_professional_id)
             created = await create_event_exclusive(
-                new_cal, start=start, end=end, summary=summary, description=description
+                new_cal,
+                start=start,
+                end=end,
+                summary=summary,
+                description=with_notes(description, await carried_notes(old_cal, event_id)),
             )
             new_event_id, link = str(created.get("id")), created.get("htmlLink")
         elif window_changed:

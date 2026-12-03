@@ -461,6 +461,11 @@ async def test_the_clinic_books_a_visit_whose_old_slot_was_taken_on_a_new_slot(
     adjustment = await _adjustment(db)
     agenda.clear()
     body = _reschedule_body(world)
+    old = await reload_appointment(db, world.appointment.id)
+    FakeCalendar.get("tenant").__dict__.setdefault("events", {})[old.google_event_id] = {
+        "id": old.google_event_id, "status": "cancelled",
+        "description": "Serviço: Consulta\nObservações: Trazer exames",
+    }
 
     response = await _reschedule(client, world, body)
 
@@ -470,6 +475,7 @@ async def test_the_clinic_books_a_visit_whose_old_slot_was_taken_on_a_new_slot(
     assert agenda == [("tenant", "create", expected_id)]  # nothing to move: created anew
     [created] = FakeCalendar.get("tenant").created
     assert created[2] == "Consulta - Maria"
+    assert created[3].endswith("Observações: Trazer exames")  # TASK-112
     row = await reload_appointment(db, world.appointment.id)
     assert row.status == AppointmentStatus.RESCHEDULED
     assert _naive(row.start_at) == _naive(datetime.fromisoformat(body["new_start"]))

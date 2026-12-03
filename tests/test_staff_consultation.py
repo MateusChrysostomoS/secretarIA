@@ -258,6 +258,15 @@ async def test_the_agenda_shows_the_note_and_an_edit_keeps_it(client, db, acting
     assert await _note() == "Linha 1\nLinha 2"
 
 
+async def test_a_doctor_who_never_chose_takes_the_clinics_plans_even_without_a_mode(
+    client, db, acting
+):
+    """The chat books such a plan with them too: the clinic is never stricter than the patient."""
+    world = await _world(db, acting)
+    await _plans(db, world, "Unimed", mode=None)
+    assert (await _terms(client, world)).json()["insurances"] == ["Unimed"]
+
+
 async def test_the_availability_read_never_carries_the_note(client, db, acting, brain):
     """That read feeds the AI's tools: what the clinic wrote about a patient stays out."""
     world = await _world(db, acting)
@@ -320,6 +329,26 @@ async def test_the_same_consultation_twice_is_refused_even_as_an_encaixe(client,
     again = await _post(client, world, ref, allow_overlap=True)
     assert (again.status_code, again.json()["detail"]["code"]) == (409, "already_booked")
     assert await _count(db, Appointment) == 1
+
+
+async def test_two_clicks_at_once_book_one_consultation(client, db, acting, brain, monkeypatch):
+    """Both passed the first check before either wrote: the one under the patient's lock decides."""
+    world = await _world(db, acting)
+    ref = _person(brain)
+    real, calls = staff_consultation._refuse_if_already_booked, []
+
+    async def _blind_at_first(session, *args):
+        calls.append(session.in_transaction())
+        if len(calls) != 3:  # 1-2: the first click; 3: the second one's early check sees nothing
+            await real(session, *args)
+
+    monkeypatch.setattr(staff_consultation, "_refuse_if_already_booked", _blind_at_first)
+    assert (await _post(client, world, ref)).status_code == 201
+    again = await _post(client, world, ref, allow_overlap=True)
+    assert (again.status_code, again.json()["detail"]["code"]) == (409, "already_booked")
+    assert len(calls) == 4
+    assert await _count(db, Appointment) == 1
+    assert sorted(e.status for e in await _events(db, world.tenant)) == ["cancelled", "confirmed"]
 
 
 async def test_the_old_route_never_links_another_clinics_patient(client, db, acting):

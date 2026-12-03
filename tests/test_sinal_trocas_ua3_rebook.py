@@ -761,6 +761,10 @@ async def test_router_rebook_creates_the_new_event_under_its_own_id(monkeypatch)
         return True
 
     monkeypatch.setattr(fr, "_ensure_rebook_old_event_gone", _ensure)
+    cal.events["evt-old"] = {
+        "id": "evt-old", "status": "cancelled", "description": "Observações: Trazer exames",
+        "start": datetime(2030, 1, 1, tzinfo=UTC), "end": datetime(2030, 1, 1, tzinfo=UTC),
+    }
     result = await fr._manage_reschedule(
         _confirm_conversation(appt["id"]),
         _router_tenant(),
@@ -777,7 +781,7 @@ async def test_router_rebook_creates_the_new_event_under_its_own_id(monkeypatch)
     [created] = cal.created
     assert created["id"] == event_id and cal.updated == []
     assert created["summary"] == "Consulta - Maria"
-    assert "Consulta" in created["description"]
+    assert created["description"].endswith("Observações: Trazer exames")  # TASK-112
     resched = result.appointment_reschedule
     assert resched["google_event_id"] == "evt-old"  # the row is found by the event it had
     assert resched["rebook"] == {

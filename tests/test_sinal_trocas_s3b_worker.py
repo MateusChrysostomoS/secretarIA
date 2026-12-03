@@ -8,6 +8,7 @@ UNPAID one (D-R6) and answers with what really happened.
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -266,9 +267,16 @@ async def test_a_paid_doctor_change_stands_now_on_the_new_agenda(db, provider, m
     new_agenda = EditCalendar()
     edit = _edit(world, "Consulta", 30, new_agenda)
     edit.update(professional_id=doctor, doctor_changed=True, calendar_changed=True)
+    old_agenda = EditCalendar()
+    old_agenda.get_event = AsyncMock(return_value={"description": "Observações: Trazer exames"})
+    monkeypatch.setattr(
+        apply_module, "_appointment_calendar", AsyncMock(return_value=old_agenda)
+    )
 
     await _confirm(world, edit)
 
+    old_agenda.get_event.assert_awaited_once_with("evt-old")
+    assert "Observações: Trazer exames" in new_agenda.descriptions[0]  # TASK-112
     assert spy == [doctor]
     row = await reload_appointment(db, world.appointment.id)
     assert row.professional_id == doctor

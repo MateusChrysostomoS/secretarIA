@@ -26,6 +26,7 @@ class EditCalendar(_FakeCalendar):
         self.fail_update = fail_update
         self.checked: list[tuple] = []
         self.detail_updates: list[tuple] = []
+        self.descriptions: list[str] = []  # of the events created, in order
 
     async def is_slot_free(self, start, end, *, ignore_event_id=None):
         if self._unavailable:
@@ -42,6 +43,7 @@ class EditCalendar(_FakeCalendar):
     async def create_event(self, start, end, summary, description=""):
         if self.fail_update:
             raise CalendarUnavailableError("down")
+        self.descriptions.append(description)
         return await super().create_event(start, end, summary, description)
 
 

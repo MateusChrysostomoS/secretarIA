@@ -66,6 +66,7 @@ from secretaria.models.payment_attention_item import (
 from secretaria.models.pix_deposit import FULFILLMENT_NEEDS_ATTENTION
 from secretaria.services import booking_hold
 from secretaria.services.calendar import CalendarSlotTakenError, CalendarUnavailableError
+from secretaria.services.event_notes import notes_of
 from secretaria.services.payments import old_slot, service_change
 from tests import test_service_change as base
 from tests._local_agenda import agenda as local_agenda, wire_local_agenda
@@ -1059,7 +1060,9 @@ async def _on_local_agenda(db, monkeypatch, world):
     """The seeded clinic on the secretarIA's own agenda: the old event is a local one."""
     wire_local_agenda(monkeypatch, db)
     local = local_agenda(world.tenant_id)
-    event = await local.create_event(OLD_START, OLD_END, "Consulta - Maria")
+    event = await local.create_event(
+        OLD_START, OLD_END, "Consulta - Maria", "Serviço: Consulta\nObservações: Trazer exames"
+    )
     async with db() as session:
         (await session.get(Appointment, world.appointment_id)).google_event_id = event["id"]
         await session.commit()
@@ -1099,6 +1102,7 @@ async def test_own_agenda_vacate_frees_the_slot_and_restore_brings_it_back(
     assert own.startswith("loc_difkeep")
     restored = await _local_event(db, own)
     assert restored.status == "confirmed" and _utc(restored.start_at) == OLD_START
+    assert notes_of(restored.description) == "Trazer exames"  # TASK-112: the clinic's note
     assert (await _row(db, world)).google_event_id == own
 
 
@@ -1130,7 +1134,9 @@ async def test_own_agenda_paid_change_creates_the_local_event(db, provider, monk
 
     own = old_slot.paid_event_id(world.adjustment_id, calendar=local)
     assert own.startswith("loc_difpaid")
-    assert _utc((await _local_event(db, own)).start_at) == world.new_start
+    placed = await _local_event(db, own)
+    assert _utc(placed.start_at) == world.new_start
+    assert notes_of(placed.description) == "Trazer exames"
     assert (await _row(db, world)).google_event_id == own
 
 

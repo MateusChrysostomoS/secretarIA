@@ -126,6 +126,7 @@ from secretaria.services.calendar import (
     is_event_not_found,
     overlaps_other_agenda,
 )
+from secretaria.services.event_notes import carried_notes, with_notes
 from secretaria.services.insurance_catalog import AppointmentPlan, load_appointment_plans
 from secretaria.services.local_calendar import LocalCalendarService, list_unpushed_events
 from secretaria.services.patient_context import as_utc
@@ -2214,7 +2215,9 @@ async def _rebook_lost_slot(
             attendee_name=appt.attendee_name,
             **await booking_unit_fields(session, tenant_id, appt.unit_id, appt.professional_id),
         )
+        old_event_id = appt.google_event_id
         await session.commit()  # end the reads: nothing open while the agenda answers
+        description = with_notes(description, await carried_notes(calendar, old_event_id))
         wanted = _hub_rebook_event_id(
             adjustment_id, calendar=calendar, start=new_start, end=new_end
         )

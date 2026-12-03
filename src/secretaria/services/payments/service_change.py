@@ -120,6 +120,7 @@ from secretaria.services.appointment_calendar_origin import (
 from secretaria.services.appointment_edit_write import write_appointment_edit
 from secretaria.services.appointment_status import SOURCE_FLOW, SOURCE_HUB, SOURCE_SYSTEM
 from secretaria.services.calendar import CalendarSlotTakenError, build_event_description
+from secretaria.services.event_notes import carried_notes, with_notes
 from secretaria.services.local_calendar import (
     create_event_exclusive,
     update_event_details_exclusive,
@@ -3424,6 +3425,20 @@ async def _open_agenda_item(
     await session.commit()
 
 
+async def _old_event_notes(
+    session: AsyncSession, tenant: Tenant, old_owner: SimpleNamespace, old_event_id: str
+) -> str | None:
+    """The clinic's note on the event about to be replaced. Never raises: the move matters more."""
+    if not old_event_id:
+        return None
+    try:
+        old_calendar = await calendar_for_appointment(session, tenant, old_owner)
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        logger.warning("service_change_old_notes_unread", error_type=type(exc).__name__)
+        return None
+    return await carried_notes(old_calendar, old_event_id)
+
+
 async def _move_event_to_new_agenda(
     session: AsyncSession,
     tenant: Tenant,
@@ -3483,7 +3498,9 @@ async def _move_event_to_new_agenda(
         start=start,
         end=end,
         summary=agenda_summary(appointment, patient_name),
-        description=description,
+        description=with_notes(
+            description, await _old_event_notes(session, tenant, old_owner, old_event_id)
+        ),
     )
     new_event_id = str(created.get("id") or "").strip()
     if not new_event_id:

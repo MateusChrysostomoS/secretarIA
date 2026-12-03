@@ -321,7 +321,7 @@ async def register_confirmation(
       start (the booking moved since) is a stale tap: ignored, count unchanged.
       The same row counts once; a different row counts again until the cap of 2.
       A patient's counted tap on a row also adds 1 to `card_confirmation_count`
-      (no cap: the entry card stops at 3 - services/reminder_opening.py). The `chat`
+      (no cap: the entry card stops at 1 - services/reminder_opening.py). The `chat`
       row shown AGAIN after its confirmation (`sent_at` later than `answered_at`)
       takes one more tap per showing, which adds to `card_confirmation_count` ONLY:
       the entry card raises `confirmation_count` at most once per date.
