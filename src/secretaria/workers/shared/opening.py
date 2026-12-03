@@ -5,16 +5,19 @@ and what it says depends on who they are. The first contact of an unknown
 visitor (frame → e-mail question) already had its own door
 (`workers/portal/open.py` + `_first_contact_reply`). This module is the other
 half: a patient the clinic already KNOWS — a logged-in account, a verified
-code, an account returning to its history — gets ONE of three messages:
+code, an account returning to its history — gets ONE of these messages:
 
   1. a live upcoming appointment → the canonical appointment reminder with
      [Confirmar, Cancelar, Alterar Dados], whether or not the clinic switched
      the scheduled reminders on (owner 2026-10-27). Its chat reminder row and
      ids use the existing reminder action handlers; once the patient confirmed
-     on a card 3 times (`entry_card_retired`) the previous greeting is used;
-  2. the first appearance after a consult → "Como foi a sua consulta do dia
+     on a card (`entry_card_retired`) the previous greeting is used;
+  2. Instituto Gicovate only (TASK-112): a "Primeira Consulta" whose time has passed and
+     whose "Revisão" question was not answered -> that question with [Sim, Não]
+     (services/revision_offer.py), before the greeting of 1 and instead of 3;
+  3. the first appearance after a consult → "Como foi a sua consulta do dia
      DD/MM/AAAA?" plus the clinic's own post-consult text when configured;
-  3. everyone else → the clinic's menu question (or "Como posso te ajudar?")
+  4. everyone else → the clinic's menu question (or "Como posso te ajudar?")
      with [🗓️ Agendar, Outro], which opens the usual booking flow.
 
 Channel-neutral on purpose (it lives in `shared/`): the callers today are all
@@ -63,6 +66,7 @@ from secretaria.services.reminder_text import (
     build_reminder_body,
     load_reminder_content,
 )
+from secretaria.services.revision_offer import LABEL_NO, LABEL_YES, find_revision_offer
 from secretaria.workers.shared.context import (
     _ReplyContext,
 )
@@ -76,6 +80,7 @@ from secretaria.workers.shared.greeting import (
     _load_upcoming_greeting_data,
 )
 from secretaria.workers.shared.reminder_opening import _send_reminder_opening
+from secretaria.workers.shared.revision_offer import send_revision_card
 from secretaria.workers.shared.text import (
     _as_utc,
 )
@@ -92,6 +97,7 @@ class OpeningKind(enum.StrEnum):
     """Which first message the patient's context calls for (first match wins)."""
 
     UPCOMING = "upcoming"
+    REVISION = "revision"
     POST_CONSULT = "post_consult"
     MENU = "menu"
 
@@ -152,14 +158,15 @@ async def resolve_opening_message(conversation_id: UUID, tenant: Tenant) -> Open
         if patient is None or patient.tenant_id != tenant.id:
             return None
         context = await resolve_patient_opening_state(session, tenant.id, patient.id)
-        if (
+        has_upcoming = (
             context is not None
             and context.state
             in (PatientOpeningState.HAS_UPCOMING_SOON, PatientOpeningState.HAS_UPCOMING)
-            and context.future_appointments
-        ):
+            and bool(context.future_appointments)
+        )
+        if has_upcoming:
             # Owner 2026-10-27: the reminder card whatever the clinic's reminder switch,
-            # until the patient confirmed it 3 times; then the greeting below.
+            # until the patient confirmed it; then the greeting below.
             appointment = await session.scalar(
                 select(Appointment).where(
                     Appointment.id == UUID(context.future_appointments[0]["id"]),
@@ -177,6 +184,15 @@ async def resolve_opening_message(conversation_id: UUID, tenant: Tenant) -> Open
                     labels=[LABEL_CONFIRM, LABEL_CANCEL, LABEL_EDIT],
                     appointment_id=appointment.id,
                 )
+        revision = await find_revision_offer(session, tenant, patient.id)
+        if revision is not None:
+            return OpeningMessage(
+                kind=OpeningKind.REVISION,
+                body=revision.body,
+                labels=[LABEL_YES, LABEL_NO],
+                appointment_id=revision.appointment_id,
+            )
+        if has_upcoming:
             data = await _load_upcoming_greeting_data(session, tenant, context.future_appointments)
             body = _adapt_greeting_has_upcoming(
                 _hello(patient.name), context.future_appointments, tenant, data
@@ -270,13 +286,7 @@ async def _send_context_opening(
     )
     if still_current is not None and not await still_current():
         return None
-    if opening.kind == OpeningKind.UPCOMING and opening.appointment_id is not None:
-        # Same body, row ids, transport and action handlers as the cron reminder.
-        card_reply = replace(
-            reply,
-            reminder_opening_appointment_id=opening.appointment_id,
-            reminder_opening_first_contact=True,
-        )
+    if opening.appointment_id is not None:
         # Persist before delivery, like every flow result. A patient can tap the
         # card as soon as it lands; never clear that action with a later MENU write.
         async with async_session_factory() as session:
@@ -291,6 +301,22 @@ async def _send_context_opening(
                 tenant=tenant,
                 waba_token=waba_token,
             )
+        if opening.kind == OpeningKind.REVISION:
+            if still_current is not None and not await still_current():
+                return None
+            return await send_revision_card(
+                reply,
+                tenant=tenant,
+                waba_token=waba_token,
+                body=opening.body,
+                appointment_id=opening.appointment_id,
+            )
+        # Same body, row ids, transport and action handlers as the cron reminder.
+        card_reply = replace(
+            reply,
+            reminder_opening_appointment_id=opening.appointment_id,
+            reminder_opening_first_contact=True,
+        )
         return await _send_reminder_opening(
             card_reply,
             tenant=tenant,

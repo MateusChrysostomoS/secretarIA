@@ -247,7 +247,7 @@ async def _run_flow(
         # Pra-quem answered with an AI draft parked: the resolver lands it instead of the
         # list `result` would show (falls back to `result` on any failure).
         result = await _resume_booking_draft(reply, tenant, result, gate=gate)
-    if reply.reminder_opening_appointment_id is not None and is_generic_menu_result(result):
+    if reply.opened_with_card and is_generic_menu_result(result):
         # TASK-032 R3: the reminder card that opened this turn replaces the plain
         # menu (its "Outro" covers it). Nothing is persisted: the conversation
         # stays where it was.

@@ -268,7 +268,7 @@ async def test_an_upcoming_appointment_is_detected(db) -> None:
     assert message.appointment_id is not None
 
 
-async def test_after_three_card_confirmations_the_greeting_comes_back(db) -> None:
+async def test_after_a_card_confirmation_the_greeting_comes_back(db) -> None:
     tenant, patient, conversation = await _seed(db)
     await _appointment(
         db,
@@ -276,7 +276,7 @@ async def test_after_three_card_confirmations_the_greeting_comes_back(db) -> Non
         patient,
         start=NOW + timedelta(days=5),
         professional_name="Dra. Ana",
-        card_confirmations=3,
+        card_confirmations=1,
     )
     message = await _resolve(conversation, tenant)
     assert message.kind is opening.OpeningKind.UPCOMING

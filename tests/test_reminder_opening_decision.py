@@ -89,13 +89,13 @@ async def test_confirmed_twice_on_the_agenda_still_opens(db):  # noqa: F811
     assert (await _decide(db, world)).reason == ro.OPEN
 
 
-async def test_three_card_confirmations_never_ask_again(db):  # noqa: F811
+async def test_one_card_confirmation_never_asks_again(db):  # noqa: F811
     world = await seed_world(db, confirmation_count=2)
     async with db() as session:
         await session.execute(
             update(Appointment)
             .where(Appointment.id == world.appointment.id)
-            .values(card_confirmation_count=3)
+            .values(card_confirmation_count=1)
         )
         await session.commit()
     assert (await _decide(db, world)).reason == ro.SKIP_CONFIRMED_ENOUGH

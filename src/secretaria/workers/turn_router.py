@@ -18,6 +18,7 @@ from secretaria.models import (
     Tenant,
 )
 from secretaria.schemas.webhook import (
+    decode_action_id,
     inbound_routing_text,
 )
 from secretaria.services import deposit_wait
@@ -57,6 +58,7 @@ from secretaria.services.reminder_opening import (
     decide_reminder_opening,
     entry_card_retired,
 )
+from secretaria.services.revision_offer import opening_visit_id, typed_answer_id
 from secretaria.workers.portal.identity_gate import NO_DECISION, run_identity_gate
 from secretaria.workers.shared.channel_policy import policy_for
 from secretaria.workers.shared.context import (
@@ -235,6 +237,22 @@ async def _route_inbound_turn(
     last_activity_at = await session.scalar(
         select(func.max(Message.created_at)).where(Message.conversation_id == conversation.id)
     )
+
+    # TASK-112: "sim" / "não" TYPED right after the revisão question is the same answer as its
+    # button: recorded with the button's id (that row is what stops the question) and handled as
+    # the action. Never while a person is answering, nor for a tap the Portal refused.
+    if (
+        interactive_reply_id is None
+        and action_button is None
+        and attachment is None
+        and not attachment_lost
+        and not tap_rejected
+        and HandoverManager(session).is_bot_active(conversation)
+    ):
+        typed_id = await typed_answer_id(session, tenant, conversation.id, stored_body)
+        if typed_id is not None:
+            interactive_reply_id = typed_id
+            action_button = decode_action_id(typed_id)
 
     # An OTP is an authentication secret, not conversation content. Keep the
     # real value only in this turn's in-memory routing variable; the staff
@@ -1005,7 +1023,7 @@ async def _route_inbound_turn(
     # appointment's reminder card first (spec §4.3). The patient's message is
     # still answered right after it (`_send_bot_reply_inner`). Owner 2026-10-27:
     # whatever the clinic's reminder switch, until the patient confirmed on a
-    # card 3 times (`entry_card_retired`; then the greeting below).
+    # card (`entry_card_retired`; then the greeting below).
     entry_appointment = None
     if (
         greeting_override is not None
@@ -1066,6 +1084,32 @@ async def _route_inbound_turn(
                 conversation_id=str(conversation.id),
                 tenant_id=str(tenant.id),
             )
+
+    # --- TASK-112: the revisão question as the chat's first message -----------
+    # Same two moments as the reminder card above, which comes first: the known patient's first
+    # greeting, or a message after the silence gap. The message itself is still answered.
+    revision_visit_id = await opening_visit_id(
+        session,
+        tenant,
+        conversation,
+        last_activity_at=last_activity_at,
+        first_greeting=greeting_override is not None,
+    )
+    if revision_visit_id is not None:
+        logger.info(
+            "revision_opening_chosen",
+            conversation_id=str(conversation.id),
+            tenant_id=str(tenant.id),
+            appointment_id=str(revision_visit_id),
+        )
+        return _ReplyContext(
+            channel=channel,
+            conversation_id=conversation.id,
+            tenant_id=tenant.id,
+            patient_ref=patient_ref,
+            inbound_body=body or "",
+            revision_opening_appointment_id=revision_visit_id,
+        )
 
     # Returning after a silence gap (and not already greeting on
     # first contact): offer to resume the prior workflow, or

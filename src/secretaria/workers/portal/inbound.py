@@ -43,6 +43,7 @@ from secretaria.services.payments.service_change import CHOICE_ACTIONS, REFUND_A
 from secretaria.services.pending_identity import IdentityState, probe_identity
 from secretaria.services.release_offer import RELEASE_OFFER_ACTIONS
 from secretaria.services.reminder_text import REMINDER_ROW_ACTIONS
+from secretaria.services.revision_offer import REVISION_ACTIONS
 from secretaria.workers.orchestrator import (
     _send_bot_reply,
 )
@@ -583,6 +584,7 @@ async def _persist_brain_message_inbound(
                     or decoded[0] in RELEASE_OFFER_ACTIONS
                     or decoded[0] in REFUND_ACTIONS
                     or decoded[0] in CHOICE_ACTIONS
+                    or decoded[0] in REVISION_ACTIONS  # TASK-112
                 ):
                     # TASK-052: the choices on a released PAID slot are ACTIONS on this channel
                     # too (the card was recorded with its options, so the id was validated above).

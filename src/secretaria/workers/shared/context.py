@@ -191,10 +191,21 @@ class _ReplyContext:
     # the card's "Outro" already covers (`_run_flow`, `show_main_menu`).
     reminder_opening_appointment_id: UUID | None = None
     # An explicit first/context opening keeps management available even after
-    # two confirmations; register_confirmation still enforces its counter cap.
+    # the card was answered; register_confirmation still enforces its counter cap.
     reminder_opening_first_contact: bool = False
+    # TASK-112: the first visit whose revisão question opens this turn, the same way as the
+    # reminder card above (workers/shared/revision_offer.py).
+    revision_opening_appointment_id: UUID | None = None
     # `/menu3` (workers/shared/debug_reset.py, test clinics only): the conversation
     # was wiped inside the inbound transaction. The whole turn is the greeting frame
     # (`greeting_override`) and then the LGPD notice, with NO identity probe, so even
     # a verified Portal account is shown the consent again.
     debug_reset: bool = False
+
+    @property
+    def opened_with_card(self) -> bool:
+        """A card opened this turn, so the generic menu would only repeat the next step."""
+        return (
+            self.reminder_opening_appointment_id is not None
+            or self.revision_opening_appointment_id is not None
+        )

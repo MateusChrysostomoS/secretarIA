@@ -62,8 +62,9 @@ SKIP_CONFIRMED_ENOUGH = "confirmed_enough"
 SKIP_DUPLICATE_OPENING = "duplicate_opening"
 SKIP_REMINDER_WAITING = "reminder_waiting"
 
-# Owner, 2026-10-27: the entry card stops after the patient's 3rd confirmation on a card.
-MAX_ENTRY_CARD_CONFIRMATIONS = 3
+# Owner, 2026-12-03 (TASK-112): the card is repeated only until the patient ANSWERS it. It was 3
+# confirmations from 2026-10-27 on. A reschedule starts again (`reminder_schedule`).
+MAX_ENTRY_CARD_CONFIRMATIONS = 1
 
 # A reminder sent this close to the conversation's last activity IS that
 # activity (send and record happen a moment apart).

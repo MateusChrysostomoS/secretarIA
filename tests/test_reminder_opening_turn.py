@@ -145,14 +145,14 @@ async def test_two_appointments_open_with_the_nearest_and_the_answer_names_the_o
     )
 
 
-async def test_three_card_confirmations_get_the_normal_menu(db):  # noqa: F811
-    # Owner 2026-10-27: the entry card stops at the patient's 3rd confirmation on a card.
-    world = await _quiet_world(db, confirmation_count=2)
+async def test_a_card_confirmation_gets_the_normal_menu(db):  # noqa: F811
+    # Owner 2026-12-03 (TASK-112): the entry card stops once the patient answered it.
+    world = await _quiet_world(db, confirmation_count=1)
     async with db() as session:
         await session.execute(
             update(Appointment)
             .where(Appointment.id == world.appointment.id)
-            .values(card_confirmation_count=3)
+            .values(card_confirmation_count=1)
         )
         await session.commit()
 
@@ -191,28 +191,16 @@ async def test_a_second_message_right_after_the_card_gets_no_second_card(db):  #
     assert [item[2] for item in sent()] == [_card_body(world), menu_label(world.tenant)]
 
 
-async def test_chat_and_cron_confirmations_share_the_counter(db):  # noqa: F811
+async def test_confirming_a_scheduled_reminder_also_ends_the_entry_card(db):  # noqa: F811
     world = await _quiet_world(db)
     day = await add_reminder(db, world, kind="day")
     await _tap(world, "remconfirm", day)
 
     await turn(db, world, "oi")
-    [chat] = await chat_rows(db, world.appointment.id)
-    await _tap(world, "remconfirm", chat.id)
-    await _tap(world, "remconfirm", chat.id)
 
     appointment = await reload_appointment(db, world.appointment.id)
-    assert (appointment.confirmation_count, appointment.card_confirmation_count) == (2, 2)
-    # Two confirmations no longer stop the entry card (owner 2026-10-27): the third does.
-    await age_conversation(db, world, hours=7)
-    await turn(db, world, "oi")
-    assert sent()[-1][2] == _card_body(world)
-    await _tap(world, "remconfirm", chat.id)
-    appointment = await reload_appointment(db, world.appointment.id)
-    assert (appointment.confirmation_count, appointment.card_confirmation_count) == (2, 3)
-    await age_conversation(db, world, hours=7)
-    await turn(db, world, "oi")
-    assert len(await chat_rows(db, world.appointment.id)) == 1
+    assert (appointment.confirmation_count, appointment.card_confirmation_count) == (1, 1)
+    assert await chat_rows(db, world.appointment.id) == []
     assert sent()[-1][2] == menu_label(world.tenant)
 
 

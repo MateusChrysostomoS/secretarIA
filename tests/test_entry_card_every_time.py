@@ -1,10 +1,11 @@
-"""The reminder card on EVERY entry, reminders on or off, until 3 confirmations (2026-10-27).
+"""The reminder card on EVERY entry, reminders on or off, until the patient ANSWERS it.
 
 Owner, 2026-10-27: a patient with a booked appointment who enters the conversation with the
 clinic (Portal AND WhatsApp) gets exactly the reminder message - same text, same buttons,
 "Alterar Dados" leading to "Mudar serviço" - whether or not the clinic switched the
-scheduled reminders on. The card stops being sent on entry once the patient confirmed the
-appointment 3 times; the 1-day and 1-hour reminders stay exactly as they are.
+scheduled reminders on. Owner, 2026-12-03 (TASK-112): the card stops being sent on entry once
+the patient confirmed (it was 3 confirmations until then); the 1-day and 1-hour reminders stay
+exactly as they are.
 
 "Entering" reuses the existing definitions: the first message of a conversation, the first
 message after the clinic's reactivation gap (turn router, both channels) and the Portal's
@@ -190,39 +191,34 @@ async def test_with_reminders_off_confirmar_counts(db):  # noqa: F811
     assert sent()[-2][2].startswith("Presença confirmada!")
 
 
-# --- every entry until the 3rd confirmation --------------------------------------------------
+# --- every entry until the patient answers ---------------------------------------------------
 
 
 @pytest.mark.parametrize("portal", [False, True])
-async def test_every_entry_shows_the_card_until_three_confirmations(db, portal):  # noqa: F811
+async def test_every_entry_shows_the_card_until_it_is_answered(db, portal):  # noqa: F811
     world = await _world(db, portal=portal)
 
-    await turn(db, world, "oi")  # first message of the conversation
-    await _confirm(db, world)
-    for expected in (2, 3):
-        await age_conversation(db, world, hours=7)
-        await turn(db, world, "oi")  # a new entry after the reactivation gap
+    for expected in (1, 2, 3, 4):  # ignored: no cap
+        await turn(db, world, "oi")
         assert len(await _cards(db, world)) == expected
-        await _confirm(db, world)
-        assert await _card_confirmations(db, world) == expected
-
+        await age_conversation(db, world, hours=7)  # a new entry after the reactivation gap
+    await _confirm(db, world)
     await age_conversation(db, world, hours=7)
+
     await turn(db, world, "oi")
 
-    assert len(await _cards(db, world)) == 3
+    assert len(await _cards(db, world)) == 4
     appointment = await reload_appointment(db, world.appointment.id)
-    # Review I1: the entry card raises the agenda's counter once per date; repeats only
-    # count towards the 3 that retire the card.
-    assert (appointment.confirmation_count, appointment.card_confirmation_count) == (1, 3)
+    assert (appointment.confirmation_count, appointment.card_confirmation_count) == (1, 1)
 
 
-async def test_the_portal_entry_stops_after_three_confirmations(db):  # noqa: F811
+async def test_the_portal_entry_stops_after_a_confirmation(db):  # noqa: F811
     world = await _world(db, portal=True, last_inbound_at=datetime.now(UTC) - timedelta(hours=7))
     async with db() as session:
         await session.execute(
             update(Appointment)
             .where(Appointment.id == world.appointment.id)
-            .values(card_confirmation_count=3, confirmation_count=2)
+            .values(card_confirmation_count=1, confirmation_count=1)
         )
         await session.commit()
 
@@ -234,22 +230,7 @@ async def test_the_portal_entry_stops_after_three_confirmations(db):  # noqa: F8
     assert await outbound_messages(db, world.conversation.id)
 
 
-async def test_two_confirmations_still_show_the_card_on_entry(db):  # noqa: F811
-    world = await _world(db, last_inbound_at=datetime.now(UTC) - timedelta(hours=7))
-    async with db() as session:
-        await session.execute(
-            update(Appointment)
-            .where(Appointment.id == world.appointment.id)
-            .values(card_confirmation_count=2, confirmation_count=2)
-        )
-        await session.commit()
-
-    await turn(db, world, "oi")
-
-    await _last_card_row(db, world)
-
-
-async def test_day_and_hour_reminders_stay_scheduled_after_three_confirmations(db):  # noqa: F811
+async def test_day_and_hour_reminders_stay_scheduled_after_the_confirmation(db):  # noqa: F811
     world = await _world(db, v2=True)
     assert await reminder_hooks.after_appointment_booked(world.appointment.id) >= 2
     planned = {
@@ -259,11 +240,7 @@ async def test_day_and_hour_reminders_stay_scheduled_after_three_confirmations(d
 
     await turn(db, world, "oi")
     await _confirm(db, world)
-    for _ in range(2):
-        await age_conversation(db, world, hours=7)
-        await turn(db, world, "oi")
-        await _confirm(db, world)
-    assert await _card_confirmations(db, world) == 3
+    assert await _card_confirmations(db, world) == 1
 
     after = {row.kind: row for row in await reminder_rows(db, world.appointment.id)}
     for kind in ("day", "hour"):
@@ -303,21 +280,17 @@ async def test_no_upcoming_appointment_no_card(db, portal, status, start_at):  #
     assert await chat_rows(db, world.appointment.id) == []
 
 
-async def test_three_entry_confirmations_keep_the_day_reminder_buttons(db):  # noqa: F811
-    # Review I1: repeated entry confirmations must not reach the agenda's cap of 2, which
+async def test_the_entry_confirmation_keeps_the_day_reminder_buttons(db):  # noqa: F811
+    # Review I1: the entry confirmation must not reach the agenda's cap of 2, which
     # would send the 1 d / 1 h reminders without Confirmar/Cancelar and hide the clinic's
     # confirm card.
     world = await _world(db, v2=True)
     await reminder_hooks.after_appointment_booked(world.appointment.id)
     await turn(db, world, "oi")
     await _confirm(db, world)
-    for _ in range(2):
-        await age_conversation(db, world, hours=7)
-        await turn(db, world, "oi")
-        await _confirm(db, world)
 
     appointment = await reload_appointment(db, world.appointment.id)
-    assert (appointment.confirmation_count, appointment.card_confirmation_count) == (1, 3)
+    assert (appointment.confirmation_count, appointment.card_confirmation_count) == (1, 1)
     assert reminder_schedule.display_state(appointment, []) == reminder_schedule.DISPLAY_CONFIRMED
     [day] = [row for row in await reminder_rows(db, world.appointment.id) if row.kind == "day"]
     job = await reminder_engine._prepare(day.id, 1, START - timedelta(hours=23))
@@ -333,25 +306,19 @@ async def test_a_scheduled_reminder_still_brings_the_second_agenda_confirmation(
     await reminder_hooks.after_appointment_booked(world.appointment.id)
     await turn(db, world, "oi")
     await _confirm(db, world)
-    await age_conversation(db, world, hours=7)
-    await turn(db, world, "oi")
-    await _confirm(db, world)
     [day] = [row for row in await reminder_rows(db, world.appointment.id) if row.kind == "day"]
 
     await tasks._handle_action_button(_reply(world), "remconfirm", str(day.id))
 
     appointment = await reload_appointment(db, world.appointment.id)
-    assert (appointment.confirmation_count, appointment.card_confirmation_count) == (2, 3)
+    assert (appointment.confirmation_count, appointment.card_confirmation_count) == (2, 2)
 
 
 async def test_a_double_tap_on_the_same_showing_counts_once(db):  # noqa: F811
     world = await _world(db)
     await turn(db, world, "oi")
     await _confirm(db, world)
-    await age_conversation(db, world, hours=7)
-    await turn(db, world, "oi")
-    await _confirm(db, world)
     await _confirm(db, world)
 
     appointment = await reload_appointment(db, world.appointment.id)
-    assert (appointment.confirmation_count, appointment.card_confirmation_count) == (1, 2)
+    assert (appointment.confirmation_count, appointment.card_confirmation_count) == (1, 1)

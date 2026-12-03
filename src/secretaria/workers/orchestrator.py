@@ -209,6 +209,7 @@ from secretaria.workers.shared.payment_notice import send_payment_notice_once
 from secretaria.workers.shared.reminder_opening import (
     _send_reminder_opening,
 )
+from secretaria.workers.shared.revision_offer import send_revision_opening
 from secretaria.workers.shared.sentinels import (
     _handle_manage_appointment,
     _handle_offer_human_handoff,
@@ -1248,6 +1249,13 @@ async def _send_bot_reply_inner(reply: _ReplyContext, redis=None) -> None:
     # generic menu (`_run_flow`, and the `show_main_menu` hand-back further down).
     if reply.reminder_opening_appointment_id is not None and tenant is not None:
         await _send_reminder_opening(reply, tenant=tenant, waba_token=waba_token)
+    # TASK-112: or the revisão question does, the same way. Not sent (answered meanwhile, a send
+    # error) = this turn did not open with a card, so the patient still gets the usual menu.
+    if reply.revision_opening_appointment_id is not None and (
+        tenant is None
+        or not await send_revision_opening(reply, tenant=tenant, waba_token=waba_token)
+    ):
+        reply = dataclass_replace(reply, revision_opening_appointment_id=None)
 
     # Optional-addon inbound interception (e.g. human_backup_24_7's
     # outside-business-hours handover). Runs once entitlement is confirmed,
@@ -1692,8 +1700,8 @@ async def _send_bot_reply_inner(reply: _ReplyContext, redis=None) -> None:
     # non-destructive menu return, or re-entry at a confirmed doctor's
     # greeting + services. Mirrors the calendar sentinel short-circuit above.
     if reply_text == SHOW_MAIN_MENU_SENTINEL:
-        if reply.reminder_opening_appointment_id is not None:
-            # The reminder card that opened this turn already offers "Outro".
+        if reply.opened_with_card:
+            # The card that opened this turn is already the patient's next step.
             logger.info(
                 "reminder_opening_menu_suppressed",
                 source="agent",

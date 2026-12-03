@@ -6,7 +6,7 @@ The decision was taken inside the inbound transaction
 creates no row and sends nothing. Everything is re-checked here because time
 passed since the decision: the appointment must still be this conversation's
 patient's, live and in the future. Automatic quiet returns stop once the patient
-confirmed on a card 3 times (owner 2026-10-27, `entry_card_retired`); an explicit
+confirmed on a card (owner 2026-12-03, `entry_card_retired`); an explicit
 context/first-contact card (its callers apply that rule before choosing it, a
 reminder link does not) keeps management actions available while the shared
 confirmation writer still enforces the agenda's cap.

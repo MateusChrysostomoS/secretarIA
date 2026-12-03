@@ -88,10 +88,10 @@ async def test_the_patient_confirming_the_card_reaches_two_and_stops_the_prompts
             last_activity_at=datetime.now(UTC) - timedelta(hours=7),
             now=datetime.now(UTC),
         )
-    # Owner 2026-10-27: the entry card stops only at 3 patient confirmations on a card; the
-    # staff's own confirmation does not count.
+    # Owner 2026-12-03 (TASK-112): the patient's own confirmation ends the entry card; the staff's
+    # did not count towards it.
     assert appointment.card_confirmation_count == 1
-    assert decision.reason == reminder_opening.OPEN
+    assert decision.reason == reminder_opening.SKIP_CONFIRMED_ENOUGH
 
 
 async def test_cancelar_and_alterar_dados_follow_the_reminder_paths(

@@ -745,6 +745,10 @@ _ACTION_BUTTON_PREFIXES: tuple[str, ...] = (
     # it was out of the agenda; the patient picks a new slot for it (same service, doctor, unit).
     # Same DepositAdjustment id and the same patient/clinic scoping as the three above.
     "svcdiffother|",
+    # TASK-112: Sim / Não of the revisão question. The trailing id is the first visit's;
+    # workers/shared/revision_offer.py looks it up again for the answering patient.
+    "revyes|",
+    "revno|",
 )
 
 

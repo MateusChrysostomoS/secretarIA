@@ -49,6 +49,7 @@ from secretaria.services.payments import adjustment_suspension, deposit_lifecycl
 from secretaria.services.payments.service_change import CHOICE_ACTIONS, REFUND_ACTIONS
 from secretaria.services.release_offer import RELEASE_OFFER_ACTIONS
 from secretaria.services.reminder_text import REMINDER_ROW_ACTIONS
+from secretaria.services.revision_offer import REVISION_ACTIONS
 from secretaria.services.service_catalog import (
     load_service_catalog,
 )
@@ -86,6 +87,7 @@ from secretaria.workers.shared.reminder_actions import (
     CONTINUE_EDIT,
     handle_reminder_button,
 )
+from secretaria.workers.shared.revision_offer import handle_revision_answer
 from secretaria.workers.shared.sender import (
     _reply_sender,
     _send_simple_text,
@@ -280,6 +282,11 @@ async def _handle_action_button(
     # a DepositAdjustment's too, checked against the conversation's patient by the handler.
     if action in CHOICE_ACTIONS:
         await handle_service_diff_choice(reply, action, appt_uuid, redis=redis)
+        return
+
+    # TASK-112: Sim / Não to "quer marcar agora a revisão?" - answered there, nothing follows.
+    if action in REVISION_ACTIONS:
+        await handle_revision_answer(reply, action, appt_uuid, redis=redis)
         return
 
     # TASK-032 R2/R3: the reminder buttons carry a REMINDER row id, not an
