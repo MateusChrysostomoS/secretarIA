@@ -107,6 +107,9 @@ atualizados juntos. Este ajuste acrescenta somente código e testes, sem migrati
 
 ## Seguimento 2026-10-27 A — cartão em toda entrada, até 3 confirmações
 
+> **Superado em parte (TASK-112, 2026-12-03):** o cartão agora para na **1ª** confirmação do paciente
+> (`MAX_ENTRY_CARD_CONFIRMATIONS` = 1), em todas as clínicas. O resto desta seção continua valendo.
+
 Pedido do dono: o paciente com consulta marcada recebe **o mesmo lembrete** (texto e botões,
 "Alterar Dados" → "Mudar serviço") toda vez que entra na conversa, no Portal e no WhatsApp,
 com os lembretes da clínica ligados **ou desligados**; o cartão de entrada para depois que o

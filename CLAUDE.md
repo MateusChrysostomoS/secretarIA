@@ -599,3 +599,5 @@ TASK-034: Portal visit discard on account promotion; local validation and deploy
 TASK-042: descarte de visita vazia (`POST /internal/brain-message/visits/discard`) e espera de código de conta conhecida que não cai mais no LGPD: `docs/CHECKPOINT_retencao_visitas_portal.md`. Local, não deployado.
 
 TASK-082: listas longas — Portal com rolagem + busca (ponteiro do cartão, rota de opções, toque em linha carregada depois), WhatsApp com páginas de 8 + "Ver mais", limites no cadastro; mesclado no `main` local, sem deploy (API + worker primeiro): `docs/CHECKPOINT_listas_paginadas.md`.
+
+TASK-112: "Nova consulta" da clínica (paciente cadastrado, serviço do profissional, unidade, convênio), pergunta da revisão no Instituto Gicovate, cartão de confirmação para na 1ª resposta em TODAS as clínicas e `is_slot_free` no fuso da clínica: `docs/CHECKPOINT_nova_consulta_e_revisao.md`. Local, não deployado; sem migração; API + worker juntos, depois da brain-api.
