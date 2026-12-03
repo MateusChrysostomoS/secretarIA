@@ -636,7 +636,8 @@ async def _route_inbound_turn(
         # only re-presented the menu instead of reaching the LLM (live,
         # 2026-10-05). A conversation that was doing something else is still
         # left untouched, per the paragraph above.
-        if conversation.flow_state in (None, FlowState.IDLE):
+        idle = conversation.flow_state in (None, FlowState.IDLE)
+        if idle:
             conversation.flow_state = FlowState.MENU
         # The FIRST message of the conversation to carry buttons.
         return _ReplyContext(
@@ -647,6 +648,8 @@ async def _route_inbound_turn(
             inbound_body=body or "",
             greeting_override=CONSENT_ACCEPTED_MESSAGE,
             greeting_buttons=_greeting_buttons_for(tenant, CONSENT_ACCEPTED_MESSAGE),
+            consent_accepted=True,
+            consent_opens_context=idle,
         )
 
     if not patient.lgpd_accepted:

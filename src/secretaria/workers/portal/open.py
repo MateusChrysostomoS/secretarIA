@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from arq import Retry
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from secretaria.config import get_settings
@@ -44,7 +44,6 @@ from secretaria.workers.shared.context import (
     _ReplyContext,
 )
 from secretaria.workers.shared.db import (
-    _conversation_message_count,
     _get_or_create_conversation,
 )
 from secretaria.workers.shared.greeting import (
@@ -84,23 +83,24 @@ def _open_ledger_key(tenant_id: UUID, external_id: str) -> str:
     return f"brain_message_open:{tenant_id}:{external_id}"
 
 
-async def _portal_conversation_has(
-    tenant_id: UUID, external_id: str, *, direction: MessageDirection | None = None
-) -> bool:
-    """Does this Portal conversation already carry a message (of `direction`)?
+# A conversation BEGAN when a person wrote in it, the patient or the clinic's staff. What goes out
+# on its own about a consultation the clinic booked (TASK-112: the reminder, "a clínica alterou...")
+# may arrive before the patient's first visit and must not cost them the greeting and the terms.
+# The agenda's notices are signed HUMAN too, so staff only count once somebody took the chat
+# (`HandoverManager.set_human_active`). Needs `Conversation` in the query.
+_BEGUN = or_(
+    Message.direction == MessageDirection.INBOUND,
+    and_(
+        Message.sender == MessageSender.HUMAN, Conversation.last_human_message_at.is_not(None)
+    ),
+)
 
-    One indexed read on the same three-link scope every Brain-Message query
-    uses. Two questions, one query, because they differ only in the predicate:
 
-      * `direction=OUTBOUND` — did the greeting actually LAND? On this channel
-        the row IS the delivery (`services/channel_sender.py`), so an outbound
-        row is the only honest evidence: `_send_bot_reply` swallows its own
-        send failures by design and cannot report one back.
-      * `direction=None` — has this thread begun AT ALL? Which is what decides
-        whether an unsolicited greeting is still appropriate.
-    """
-    stmt = (
-        select(Message.id)
+def _portal_messages(tenant_id: UUID, external_id: str, *columns):
+    """`columns` of this Portal conversation's messages, on the three-link scope every
+    Brain-Message query uses."""
+    return (
+        select(*columns)
         .join(Conversation, Conversation.id == Message.conversation_id)
         .join(Patient, Patient.id == Conversation.patient_id)
         .where(
@@ -110,6 +110,32 @@ async def _portal_conversation_has(
             Patient.external_id == external_id,
         )
     )
+
+
+async def _portal_conversation_begun(tenant_id: UUID, external_id: str) -> bool:
+    async with async_session_factory() as session:
+        found = await session.scalar(
+            _portal_messages(tenant_id, external_id, Message.id).where(_BEGUN).limit(1)
+        )
+    return found is not None
+
+
+async def _portal_outbound_count(tenant_id: UUID, external_id: str) -> int:
+    """How many messages the patient was sent. On this channel the row IS the delivery
+    (`services/channel_sender.py`), so a new one is the only honest evidence that the greeting
+    landed: `_send_bot_reply` swallows its own send failures by design."""
+    stmt = _portal_messages(tenant_id, external_id, func.count(Message.id)).where(
+        Message.direction == MessageDirection.OUTBOUND
+    )
+    async with async_session_factory() as session:
+        return await session.scalar(stmt) or 0
+
+
+async def _portal_conversation_has(
+    tenant_id: UUID, external_id: str, *, direction: MessageDirection | None = None
+) -> bool:
+    """Does this Portal conversation already carry a message (of `direction`)?"""
+    stmt = _portal_messages(tenant_id, external_id, Message.id)
     if direction is not None:
         stmt = stmt.where(Message.direction == direction)
     async with async_session_factory() as session:
@@ -131,8 +157,9 @@ async def _open_brain_message_conversation(
     rows for the same visitor.
 
     Returns None — and the caller sends nothing — when there is nobody to greet
-    (unknown tenant) or nothing to open (the conversation already has history).
-    That second case is the contract's `exists`: a conversation that has already
+    (unknown tenant), nothing to open (the conversation already began, `_BEGUN`) or a person
+    of the clinic is attending (the greeting is put off: the caller gives the key back).
+    The second case is the contract's `exists`: a conversation that has already
     started must never receive an unsolicited greeting on top of it.
     """
     async with async_session_factory() as session:
@@ -187,13 +214,18 @@ async def _open_brain_message_conversation(
                     patient.name = patient_name
 
                 conversation = await _get_or_create_conversation(session, tenant, patient)
+                if conversation.handover_state == HandoverState.HUMAN_ACTIVE:
+                    # The Chat lists a registered patient before any message, so staff can take
+                    # it first. Terms sent now would carry a dead "Concordo" (the bot is paused).
+                    logger.info("brain_message_open_human_active", tenant_id=str(tenant_id))
+                    return None
                 # THE RACE THIS READ DOES NOT CLOSE, stated where it lives: the
                 # ledger claim serialises two `open` jobs against each other,
                 # and the unique constraints on `patients` and `conversations`
                 # serialise two jobs that both try to CREATE them. What neither
                 # covers is an `open` overlapping a genuinely concurrent FIRST
-                # inbound on a conversation row that already exists with no
-                # messages: under READ COMMITTED both can read zero before
+                # inbound on a conversation row that already exists and has not
+                # begun: under READ COMMITTED both can read zero before
                 # either commits, and the patient sees the greeting twice.
                 # `process_brain_message_open` re-reads this immediately before
                 # sending, which closes everything except a sub-commit overlap
@@ -202,8 +234,13 @@ async def _open_brain_message_conversation(
                 # it commits). Closing the remainder needs a lock both paths
                 # take — see the CHECKPOINT; it is not worth putting one in the
                 # hot path of every WhatsApp turn for a duplicated greeting.
-                prior_messages = await _conversation_message_count(session, conversation.id)
-                if prior_messages:
+                begun = await session.scalar(
+                    select(Message.id)
+                    .join(Conversation, Conversation.id == Message.conversation_id)
+                    .where(Message.conversation_id == conversation.id, _BEGUN)
+                    .limit(1)
+                )
+                if begun is not None:
                     logger.info(
                         "brain_message_open_already_started",
                         tenant_id=str(tenant_id),
@@ -212,7 +249,7 @@ async def _open_brain_message_conversation(
                     return None
 
                 # `patient.lgpd_accepted_at` is not branched on, unlike in
-                # `_route_inbound_turn`: a conversation with zero messages and a
+                # `_route_inbound_turn`: a conversation nobody wrote in and a
                 # consented patient is a state no path produces (consent is only
                 # ever written alongside messages), and treating it as a first
                 # contact is harmless if it ever appears — the consent notice is
@@ -286,6 +323,7 @@ async def _greet_visitor(
         )
         return
 
+    sent_before = await _portal_outbound_count(tenant_uuid, external_id)
     reply = await _open_brain_message_conversation(
         tenant_id=tenant_uuid,
         external_id=external_id,
@@ -302,7 +340,7 @@ async def _greet_visitor(
         # greeting to an overlap shorter than one commit. See the comment at
         # `_open_brain_message_conversation`'s count for what it still does
         # not close.
-        if await _portal_conversation_has(tenant_uuid, external_id):
+        if await _portal_conversation_begun(tenant_uuid, external_id):
             logger.info(
                 "brain_message_open_superseded",
                 tenant_id=tenant_id,
@@ -322,9 +360,7 @@ async def _greet_visitor(
         else:
             await _send_bot_reply(reply, redis=ctx.get("redis"))
 
-    if await _portal_conversation_has(
-        tenant_uuid, external_id, direction=MessageDirection.OUTBOUND
-    ):
+    if await _portal_outbound_count(tenant_uuid, external_id) > sent_before:
         logger.info(
             "brain_message_open_greeted",
             tenant_id=tenant_id,
@@ -696,6 +732,30 @@ async def _brain_message_entry_decision(
         )
 
 
+async def _first_contact_due(tenant_id: UUID, external_id: str) -> bool:
+    """A patient the clinic already has rows for, entering for the first time (TASK-112).
+
+    Registered or booked by the clinic: no greeting yet, the terms not accepted, and at most the
+    automation's own reminder in the chat. `_open_ledger_key` (never pruned) is what makes the
+    greeting happen once, so a later entry here ends at that claim.
+    """
+    async with async_session_factory() as session:
+        waiting = await session.scalar(
+            select(Conversation.id)
+            .join(Patient, Patient.id == Conversation.patient_id)
+            .where(
+                Conversation.tenant_id == tenant_id,
+                Conversation.handover_state == HandoverState.BOT_ACTIVE,
+                Conversation.flow_state == FlowState.IDLE,
+                Patient.tenant_id == tenant_id,
+                Patient.channel == CHANNEL_BRAIN_MESSAGE,
+                Patient.external_id == external_id,
+                Patient.lgpd_accepted.is_(False),
+            )
+        )
+    return waiting is not None and not await _portal_conversation_begun(tenant_id, external_id)
+
+
 async def process_brain_message_enter(
     ctx: dict,
     tenant_id: str,
@@ -747,7 +807,7 @@ async def _enter_conversation(
             context is not None
             and context.source == "clinic_link"
             and not await _portal_conversation_has(tenant_uuid, external_id)
-        ):
+        ) or await _first_contact_due(tenant_uuid, external_id):
             await process_brain_message_open(ctx, tenant_id, external_id)
         return
     summary = await get_entitlements(tenant_uuid, ctx.get("redis"))

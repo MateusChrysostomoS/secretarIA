@@ -202,7 +202,7 @@ async def _admit_portal_message(redis, tenant_id: UUID, external_id: str) -> boo
 
         # Consent and existing local patient rows do not prove Portal identity.
         # Only brain-api's explicit verification exempts a visit from the clinic cap.
-        if state is IdentityState.VERIFIED:
+        if state.is_verified:
             await redis.set(verified_key, "1", ex=_PORTAL_VERIFIED_CACHE_TTL_SECONDS)
             return True
 

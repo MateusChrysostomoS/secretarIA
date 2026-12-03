@@ -52,6 +52,7 @@ from secretaria.services.flow_router import (
     main_menu_buttons,
     menu_label,
 )
+from secretaria.services.greeting_template import CONSENT_RECORDED_MESSAGE
 from secretaria.services.patient_context import (
     PatientOpeningState,
     find_post_consult_followup,
@@ -227,8 +228,13 @@ async def _send_context_opening(
     source: str = "portal_entry",
     still_current: Callable[[], Awaitable[bool]] | None = None,
     appointment_id: UUID | None = None,
+    after_consent: bool = False,
 ) -> bool | None:
     """Send the context-aware first message; True when it was rendered.
+
+    `after_consent`: the patient just tapped "✅ Concordo". The thank-you goes first; with
+    nothing but the menu to offer, NOTHING is sent (False): the caller's own acknowledgement
+    already is the menu.
 
     `still_current`, when given, is asked right before the write; False means
     the conversation moved on meanwhile and NOTHING is sent (returns None, so
@@ -279,6 +285,16 @@ async def _send_context_opening(
             source=source,
         )
         return False
+    if after_consent:
+        if opening.kind == OpeningKind.MENU:
+            return False
+        await _send_plain_reply(
+            reply,
+            tenant=tenant,
+            waba_token=waba_token,
+            body=CONSENT_RECORDED_MESSAGE,
+            event="consent_recorded_before_context",
+        )
     result = FlowRouterResult(
         action="reply",
         bubbles=[MenuBubble(body=opening.body, labels=opening.labels)],

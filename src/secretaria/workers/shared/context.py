@@ -66,6 +66,12 @@ class _ReplyContext:
     # No greeting, no routing, no LLM - see the consent gate in
     # `_persist_inbound_message`.
     send_consent_reminder: bool = False
+    # This turn is a "✅ Concordo" tap (`greeting_override` acknowledges it): on the Portal the
+    # account's acceptance is handed to brain-api.
+    consent_accepted: bool = False
+    # ... and the conversation was doing nothing else, so what the patient's context calls for
+    # may take the place of the menu.
+    consent_opens_context: bool = False
     # When True, the tenant's bot is not activated: send a single polite
     # fallback and do nothing else (no conversation, no LLM).
     service_unavailable: bool = False

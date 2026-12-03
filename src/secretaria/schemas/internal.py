@@ -162,6 +162,27 @@ class BrainMessageOpen(BaseModel):
     entry_context: ConversationEntryContext | None = None
 
 
+class RegisteredPatientIn(BaseModel):
+    """`POST /internal/brain-message/registered-patients` — the clinic registered a patient.
+
+    brain-api, the identity authority, sends it when "Nova consulta" finishes a registration.
+    Strict for the reason `BrainMessageOpen` gives.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: UUID
+    external_id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=255)
+    email: str = Field(min_length=3, max_length=255)
+
+
+class RegisteredPatientReady(BaseModel):
+    """The patient is in the clinic's Chat (already was, or is now)."""
+
+    status: Literal["ready"] = "ready"
+
+
 class BrainMessageAck(BaseModel):
     """`POST /internal/brain-message/inbound` response.
 

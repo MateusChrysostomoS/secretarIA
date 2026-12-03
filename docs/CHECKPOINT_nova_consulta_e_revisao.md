@@ -1,7 +1,7 @@
 # CHECKPOINT — "Nova consulta" da clínica e oferta de revisão (TASK-112)
 
 **Estado (2026-12-03):** construído, testado e commitado na branch `task/TASK-112-consulta-revisao`. Sem push,
-sem deploy. **Não tem migração.** API e worker sobem juntos, depois da brain-api da mesma task.
+sem deploy. **Não tem migração** (a brain-api tem duas: 0043 e 0044). API e worker sobem juntos, depois da brain-api da mesma task.
 Registro completo: `C:\TECH\BRAIN\tasks\TASK-112\TASK.md`.
 
 ## 1. A clínica cria a consulta (`api/hub/consultations.py` → `services/staff_consultation.py`)
@@ -54,13 +54,38 @@ mudaram.
 pela equipe** (`staff_appointment_edit`) e a troca de serviço paga (`payments/service_change`). O chat do paciente já
 usava a hora local. Teste: `test_calendar_edit_methods.py` (mesmo horário, nos dois fusos).
 
-## 5. Testes e prova
+## 5. Paciente cadastrado aparece no Chat, e o aceite fica pendente
+
+- `POST /internal/brain-message/registered-patients {tenant_id, external_id, name, email}` (chamada pela brain-api) cria
+  paciente e conversa **vazia** (`services/clinic_patients.py`). Nada é enviado. O que o paciente já contou nunca é
+  sobrescrito. O hub devolve `created_at` para o console ordenar a conversa sem mensagem.
+- Um aceite por **conta**: `IdentityState.VERIFIED_TERMS_PENDING` = e-mail provado, "Concordo" nunca dado em clínica
+  nenhuma. Ordem: saudação → termos → (tocou "Concordo") agradecimento + o que cabe ao paciente: cartão da consulta,
+  pergunta da revisão ou menu. Nada com botão fica sem resposta acima dos termos. Só Portal; o WhatsApp não mudou.
+- O aceite vai para a brain-api (`report_terms_acceptance`); se ela não responder, o paciente segue e a conta será
+  perguntada de novo em outra clínica.
+- Uma conversa "começou" (`portal/open.py::_BEGUN`) quando o paciente escreveu ou uma pessoa da clínica assumiu. Lembrete
+  e aviso automático da agenda (assinado como a clínica) não contam: não escondem mais a saudação e os termos.
+- Pessoa da clínica atendendo: o robô não saúda por cima (`open` e `merge`). Quando ela devolve a conversa, a próxima
+  entrada saúda.
+- "📩 Mudar e-mail" só é oferecido enquanto o e-mail não foi provado (`_email_can_change`).
+
+## 6. Testes e prova
+
+`tests/test_portal_terms_and_registered_patients.py` cobre a seção 5. Visto no navegador: cadastrar → aparece no Chat;
+entrar → termos → "Concordo" → cartão da consulta (futura) ou pergunta da revisão (passada); segunda clínica sem termos;
+aviso "a clínica alterou sua consulta" antes da primeira entrada. Só por teste automático: clínica atendendo em pessoa
+antes da primeira entrada.
+
 
 `tests/test_staff_consultation.py`, `test_revision_offer.py`, `test_brain_patients.py`, e casos novos nos de agenda e de
 trocas com sinal. No navegador, com dados sintéticos: criar, recusar, insistir, Sim, Não, repetir até responder, e outra
 clínica sem a pergunta. **Só por teste automático:** consulta para outra pessoa, WhatsApp e Google Agenda.
 
-## 6. Pendências
+## 7. Pendências
+
+- Entre o deploy da brain-api e o do worker, um aceite pode não ser repassado e ser pedido de novo em outra clínica: manter
+  o intervalo curto.
 
 - Conferir em produção a grafia exata do nome da clínica e dos dois serviços (o banco de produção não foi consultado).
 - Texto legal do consentimento de quem é cadastrado pela clínica.

@@ -43,6 +43,7 @@ from secretaria.core.database import async_session_factory
 from secretaria.core.logging import get_logger
 from secretaria.models import (
     Conversation,
+    HandoverState,
     Message,
     MessageDirection,
     Patient,
@@ -56,6 +57,7 @@ from secretaria.services.entitlements_client import get_entitlements
 from secretaria.services.patient_context import as_utc
 from secretaria.services.payments.payer_data import ConversationKeyMove
 from secretaria.workers.portal.open import (
+    _BEGUN,
     _enter_ledger_key,
     _latest_message,
     _open_ledger_key,
@@ -426,16 +428,23 @@ async def _after_merge(ctx: dict, tenant_uuid: UUID, tenant_id: str, into_extern
             if account is not None
             else None
         )
-        has_history = (
-            conversation is not None
-            and await session.scalar(
-                select(Message.id).where(Message.conversation_id == conversation.id).limit(1)
-            )
-            is not None
-        )
+        has_history = False
+        if conversation is not None:
+            stmt = select(Message.id).where(Message.conversation_id == conversation.id)
+            if not account.lgpd_accepted:
+                # TASK-112: the clinic's automatic notices alone are not a first time already
+                # lived - the greeting and the terms are still owed.
+                stmt = stmt.join(Conversation, Conversation.id == Message.conversation_id).where(
+                    _BEGUN
+                )
+            has_history = await session.scalar(stmt.limit(1)) is not None
         tenant = await session.get(Tenant, tenant_uuid)
 
     if tenant is None:
+        return
+    if conversation is not None and conversation.handover_state == HandoverState.HUMAN_ACTIVE:
+        # A person of the clinic is attending this patient: the bot never speaks over them.
+        logger.info("brain_message_merge_human_active", tenant_id=tenant_id)
         return
     summary = await get_entitlements(tenant_uuid, ctx.get("redis"))
     if summary is None or not (summary.active and summary.secretaria_enabled):

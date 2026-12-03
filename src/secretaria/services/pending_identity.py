@@ -628,9 +628,18 @@ class IdentityState(StrEnum):
     # the case this probe exists for (a verified patient opening a NEW clinic's
     # link is a first contact HERE and would otherwise be asked again).
     VERIFIED = "verified"
+    # The same proven account, but nobody ever accepted the Terms for it: the clinic
+    # registered the patient, or they only logged in (TASK-112). Asked once, at any clinic
+    # (Terms, 3.1). Derived HERE from `terms_pending`; never a status brain-api sends.
+    VERIFIED_TERMS_PENDING = "verified_terms_pending"
     # No pending visit and no account brain-api will talk about.
     UNKNOWN = "unknown"
     UNAVAILABLE = "unavailable"
+
+    @property
+    def is_verified(self) -> bool:
+        """The e-mail is proven - which says nothing about the Terms."""
+        return self in (IdentityState.VERIFIED, IdentityState.VERIFIED_TERMS_PENDING)
 
 
 @dataclass(frozen=True)
@@ -762,10 +771,13 @@ async def probe_identity(tenant_id: UUID, external_id: str) -> IdentityState:
             tenant_id=str(tenant_id),
         )
         return IdentityState.UNAVAILABLE
-    if state is IdentityState.UNAVAILABLE:
-        # Not a value brain-api is allowed to send; treating it as one would let
+    if state in (IdentityState.UNAVAILABLE, IdentityState.VERIFIED_TERMS_PENDING):
+        # Not values brain-api is allowed to send; treating them as such would let
         # the far side fabricate our own failure mode.
         return IdentityState.UNKNOWN
+    # Absent on a brain-api that predates the field: the account counts as accepted, as before.
+    if state is IdentityState.VERIFIED and response.json().get("terms_pending") is True:
+        state = IdentityState.VERIFIED_TERMS_PENDING
     logger.info("pending_identity_probed", state=state.value, tenant_id=str(tenant_id))
     return state
 
@@ -800,6 +812,33 @@ async def report_name(tenant_id: UUID, external_id: str, name: str) -> bool:
         )
         return False
     logger.info("patient_name_reported", tenant_id=str(tenant_id))
+    return True
+
+
+async def report_terms_acceptance(tenant_id: UUID, external_id: str) -> bool:
+    """Tell brain-api this patient tapped "✅ Concordo". Best effort, never raises.
+
+    The acceptance counts for the whole Portal ACCOUNT, at every clinic (Terms, 3.1), and only
+    brain-api knows the account. One that did not get through only means the next clinic asks
+    once more; here it is already recorded.
+    """
+    response = await _post(
+        "/internal/brain-message/terms-acceptance",
+        {"tenant_id": str(tenant_id), "external_id": external_id},
+        tenant_id=tenant_id,
+        event="terms_acceptance_report",
+    )
+    if response is None:
+        return False
+    if response.status_code != 200:
+        logger.warning(
+            "terms_acceptance_report_failed",
+            reason="unexpected_status",
+            status_code=response.status_code,
+            tenant_id=str(tenant_id),
+        )
+        return False
+    logger.info("terms_acceptance_reported", tenant_id=str(tenant_id))
     return True
 
 

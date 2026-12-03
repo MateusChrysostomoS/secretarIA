@@ -103,6 +103,7 @@ from secretaria.services.pending_identity import (
     claim_email,
     code_give_up_message,
     report_name,
+    report_terms_acceptance,
     request_code,
     verify_code,
 )
@@ -138,6 +139,7 @@ from secretaria.workers.portal.identity import (
     _code_wait_booking,
     _continue_after_email_change,
     _continue_after_email_claim,
+    _email_can_change,
     _finish_account_code_before_consent,
     _handle_identity_card_action,
     _handle_pre_consent_identity,
@@ -204,6 +206,7 @@ from secretaria.workers.shared.llm_context import (
     _should_inject_appointment_context,
     _should_inject_post_consult_knowledge,
 )
+from secretaria.workers.shared.opening import _send_context_opening
 from secretaria.workers.shared.patient_roster import build_patient_roster, hidden_ids
 from secretaria.workers.shared.payment_notice import send_payment_notice_once
 from secretaria.workers.shared.reminder_opening import (
@@ -813,8 +816,7 @@ async def _send_bot_reply_inner(reply: _ReplyContext, redis=None) -> None:
             waba_token=waba_token,
             body=NAME_REQUEST_MESSAGE,
             event="patient_name_reactivated",
-            offer_email_change=policy_for(reply.channel).has_inline_identity
-            and patient_owes_consent,
+            offer_email_change=patient_owes_consent and await _email_can_change(reply),
         )
         return
 
@@ -952,8 +954,7 @@ async def _send_bot_reply_inner(reply: _ReplyContext, redis=None) -> None:
             waba_token=waba_token,
             body=NAME_INVALID_MESSAGE,
             event="patient_name_reprompt_sent",
-            offer_email_change=policy_for(reply.channel).has_inline_identity
-            and patient_owes_consent,
+            offer_email_change=patient_owes_consent and await _email_can_change(reply),
         )
         return
 
@@ -968,8 +969,7 @@ async def _send_bot_reply_inner(reply: _ReplyContext, redis=None) -> None:
             waba_token=waba_token,
             body=NAME_REQUEST_MESSAGE,
             event="patient_name_change_requested",
-            offer_email_change=policy_for(reply.channel).has_inline_identity
-            and patient_owes_consent,
+            offer_email_change=patient_owes_consent and await _email_can_change(reply),
         )
         return
 
@@ -1192,6 +1192,7 @@ async def _send_bot_reply_inner(reply: _ReplyContext, redis=None) -> None:
             patient_wa=patient_wa,
             redis=redis,
             waba_token=waba_token,
+            reminder=True,
         ):
             return
         await _send_consent_notice(
@@ -1204,6 +1205,21 @@ async def _send_bot_reply_inner(reply: _ReplyContext, redis=None) -> None:
         return
 
     if reply.greeting_override is not None:
+        if reply.consent_accepted and policy_for(reply.channel).has_inline_identity:
+            # TASK-112: the acceptance is the ACCOUNT's, so brain-api hears of it; and a patient
+            # the clinic already booked goes on to that consultation, not to the bare menu.
+            if reply.tenant_id is not None:
+                await report_terms_acceptance(reply.tenant_id, reply.patient_ref)
+            if reply.consent_opens_context and await _send_context_opening(
+                reply,
+                tenant,
+                patient_wa,
+                redis=redis,
+                waba_token=waba_token,
+                source="terms_accepted",
+                after_consent=True,
+            ):
+                return
         await _send_greeting(reply, tenant=tenant, waba_token=waba_token)
         if reply.send_name_request:
             # WhatsApp first contact: the name question in the consent

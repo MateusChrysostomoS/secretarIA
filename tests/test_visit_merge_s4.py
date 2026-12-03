@@ -491,12 +491,13 @@ async def test_a10_the_open_job_logs_name_no_handle(db, _worker, monkeypatch) ->
     monkeypatch.setattr(open_job, "_claim_event", free)
     monkeypatch.setattr(open_job, "_open_brain_message_conversation", nothing)
     monkeypatch.setattr(open_job, "_release_event", released)
-    for has_outbound in (True, False):
+    for after in (1, 0):  # the greeting landed / nothing was sent
+        counts = iter((0, after))
 
-        async def has(tenant_id, external_id, direction=None, _v=has_outbound):
-            return _v
+        async def sent(tenant_id, external_id, _counts=counts):
+            return next(_counts)
 
-        monkeypatch.setattr(open_job, "_portal_conversation_has", has)
+        monkeypatch.setattr(open_job, "_portal_outbound_count", sent)
         with recorded_logs() as logs:
             await open_job._greet_visitor(ctx, str(tenant.id), handle)
         assert logs and handle not in repr(logs)

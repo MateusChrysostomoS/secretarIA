@@ -22,14 +22,12 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.core.logging import get_logger
 from secretaria.models import (
     Appointment,
     AppointmentStatus,
-    ConsentEvent,
     Patient,
     Professional,
     Tenant,
@@ -48,7 +46,11 @@ from secretaria.services.calendar import (
     overlaps_other_agenda,
     own_agenda_view,
 )
-from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
+from secretaria.services.clinic_patients import (
+    known_patient,
+    link_registered_patient,
+    patient_conversation,
+)
 from secretaria.services.event_notes import with_notes
 from secretaria.services.flow_router import LABEL_INSURANCE_PARTICULAR
 from secretaria.services.insurance_acceptance import EMPTY, is_accepted
@@ -76,7 +78,6 @@ from secretaria.services.unit_booking import (
     service_offered_at_unit,
     unit_options_for,
 )
-from secretaria.workers.shared.db import _get_or_create_conversation
 
 logger = get_logger(__name__)
 
@@ -249,62 +250,6 @@ async def _registered(tenant: Tenant, patient_ref: UUID) -> brain_patients.Regis
     return result.patient
 
 
-async def _known_patient(session: AsyncSession, tenant: Tenant, external_id: str) -> Patient | None:
-    return await session.scalar(
-        select(Patient).where(
-            Patient.tenant_id == tenant.id,
-            Patient.channel == CHANNEL_BRAIN_MESSAGE,
-            Patient.external_id == external_id,
-        )
-    )
-
-
-async def _linked_patient(
-    session: AsyncSession, tenant: Tenant, registered: brain_patients.RegisteredPatient
-) -> Patient:
-    """The patient's row at this clinic, created exactly as their first Portal visit would.
-
-    Same row and same consent event as workers/portal/open.py, so the chat the patient opens later
-    finds this booking. Fills name and e-mail only where they are missing: what the patient told
-    the clinic's chat is never overwritten from here.
-    """
-    external_id = str(registered.external_id)
-    patient = await _known_patient(session, tenant, external_id)
-    if patient is None:
-        try:
-            async with session.begin_nested():
-                patient = Patient(
-                    tenant_id=tenant.id,
-                    channel=CHANNEL_BRAIN_MESSAGE,
-                    external_id=external_id,
-                    name=registered.name,
-                    email=registered.email,
-                )
-                session.add(patient)
-                await session.flush()
-                session.add(
-                    ConsentEvent(
-                        tenant_id=tenant.id,
-                        wa_id=external_id,
-                        kind="first_contact_service",
-                        legal_basis=(
-                            "TODO_LAWYER: execução de contrato vs consentimento — "
-                            "pendencias_advogado.md item pendente"
-                        ),
-                    )
-                )
-        except IntegrityError:
-            # The patient opened the chat at this very moment: their row is the one to use.
-            patient = await _known_patient(session, tenant, external_id)
-            if patient is None:
-                raise
-    if not patient.name:
-        patient.name = registered.name
-    if not patient.email:
-        patient.email = registered.email
-    return patient
-
-
 async def _refuse_if_already_booked(
     session: AsyncSession,
     tenant: Tenant,
@@ -396,7 +341,7 @@ async def book_consultation(
     plan_name = _insurance(terms, insurance)
     service = str(terms.entry.get("name") or "").strip()
     registered = await _registered(tenant, patient_ref)
-    known = await _known_patient(session, tenant, str(registered.external_id))
+    known = await known_patient(session, tenant.id, str(registered.external_id))
     await _refuse_if_already_booked(session, tenant, known, professional_id, start)
 
     professional = await _professional(session, tenant, professional_id)
@@ -420,14 +365,20 @@ async def book_consultation(
     )
     event_id = str(event.get("id") or "")
     try:
-        patient = await _linked_patient(session, tenant, registered)
+        patient = await link_registered_patient(
+            session,
+            tenant,
+            external_id=str(registered.external_id),
+            name=registered.name,
+            email=registered.email,
+        )
         # Two clicks at once both passed the check above; here the second waits for the first.
         # key_share: rows that only point at the patient (a message arriving) are never held up.
         await session.execute(
             select(Patient.id).where(Patient.id == patient.id).with_for_update(key_share=True)
         )
         await _refuse_if_already_booked(session, tenant, patient, professional_id, start)
-        conversation = await _get_or_create_conversation(session, tenant, patient)
+        conversation = await patient_conversation(session, tenant, patient)
         plan_id, professional_plan_id = await resolve_booking_plan_ids(
             session, tenant.id, plan_name, professional_id
         )

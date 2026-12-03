@@ -265,6 +265,7 @@ from secretaria.services.pending_identity import (
     parse_email,
     probe_identity,
     report_name,
+    report_terms_acceptance,
     request_code,
     verify_code,
 )

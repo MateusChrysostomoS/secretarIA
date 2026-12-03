@@ -275,6 +275,9 @@ async def test_list_returns_only_own_tenant_conversations_with_correct_shape(
     assert body[1]["patient_name"] is None
     assert body[1]["handover_state"] == "HUMAN_ACTIVE"
     assert body[1]["last_message_at"] is None
+    # A conversation with no message yet (a patient the clinic registered) still has an instant
+    # of its own, which is what the console dates and sorts that row by.
+    assert all(row["created_at"] is not None for row in body)
 
 
 async def test_list_includes_brain_message_patient_with_no_wa_id(

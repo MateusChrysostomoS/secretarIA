@@ -575,7 +575,7 @@ async def test_when_the_rows_fail_the_event_leaves_the_agenda(
     async def _boom(*_args, **_kwargs):
         raise RuntimeError("database")
 
-    monkeypatch.setattr(staff_consultation, "_get_or_create_conversation", _boom)
+    monkeypatch.setattr(staff_consultation, "patient_conversation", _boom)
     world = await _world(db, acting)
     with pytest.raises(RuntimeError):
         await _post(client, world, _person(brain))

@@ -47,6 +47,7 @@ from secretaria.services.pending_identity import (
 from secretaria.workers.shared.booking_hold import (
     _hold_when,
 )
+from secretaria.workers.shared.channel_policy import policy_for
 from secretaria.workers.shared.context import (
     _ReplyContext,
 )
@@ -168,6 +169,17 @@ async def _code_appointment_stands_in(
         patient_id=patient.id,
         conversation_id=conversation.id,
     )
+
+async def _email_can_change(reply: _ReplyContext) -> bool:
+    """May the name question carry "📩 Mudar e-mail"? Only for an address still to be proved.
+
+    An account that owes the terms (TASK-112) has its address proved already: a new one typed here
+    would be refused by brain-api and silently dropped.
+    """
+    if not policy_for(reply.channel).has_inline_identity or reply.tenant_id is None:
+        return False
+    return not (await probe_identity(reply.tenant_id, reply.patient_ref)).is_verified
+
 
 async def _continue_after_email_claim(
     reply: _ReplyContext,
@@ -487,9 +499,10 @@ async def _handle_identity_card_action(
 async def _record_verified_account_consent(conversation_id: UUID | None) -> bool:
     """Mirror brain-api's verified-account fact into the local LGPD gate.
 
-    `IdentityState.VERIFIED` is authoritative: brain-api already completed the
-    account consent and e-mail proof. This local stamp prevents a new clinic's
-    freshly-created Patient row from asking for the same account consent again.
+    `IdentityState.VERIFIED` is authoritative: the e-mail is proven and the Terms owe nothing
+    (an account that still owes them is `VERIFIED_TERMS_PENDING`). This local stamp
+    prevents a new clinic's freshly-created Patient row from asking for the same account
+    consent again.
     The distinct audit kind avoids pretending the click happened in this chat.
     """
     if conversation_id is None:
@@ -589,12 +602,15 @@ async def _handle_pre_consent_identity(
     patient_wa: str | None,
     redis,
     waba_token: str | None,
+    reminder: bool = False,
 ) -> bool:
     """Resolve brain-api identity before sending any local LGPD notice.
 
     Returns True when the identity branch sent the complete answer for this
     turn. PENDING_CLAIMED/UNKNOWN/UNAVAILABLE return False so the caller keeps
     the pre-existing LGPD behaviour.
+
+    `reminder`: the patient was already asked for the terms and said something else.
     """
     if reply.tenant_id is None:
         return False
@@ -609,9 +625,13 @@ async def _handle_pre_consent_identity(
             event="pending_email_requested",
         )
         return True
-    if state is not IdentityState.VERIFIED:
+    if not state.is_verified:
         return False
-    if not await _record_verified_account_consent(reply.conversation_id):
+    owes_terms = state is IdentityState.VERIFIED_TERMS_PENDING
+    if owes_terms and reminder:
+        # The caller's own re-prompt; the name had its turn before the terms did.
+        return False
+    if not owes_terms and not await _record_verified_account_consent(reply.conversation_id):
         # Fail closed on the local audit write: a verified remote account does
         # not justify bypassing a local gate we failed to persist.
         return False
@@ -621,7 +641,8 @@ async def _handle_pre_consent_identity(
         # brain-api sends it on the `open` when the ACCOUNT already gave one at
         # another clinic, and then this is skipped; otherwise it is asked once,
         # here, and still no e-mail and no code. The answer leaves AWAITING_NAME
-        # through `name_captured`, which sends a consented patient to the menu.
+        # through `name_captured`, which sends a consented patient to the menu and
+        # whoever still owes the terms to the terms.
         await _write_flow_state(reply.conversation_id, FlowState.AWAITING_NAME)
         await _send_plain_reply(
             reply,
@@ -630,6 +651,13 @@ async def _handle_pre_consent_identity(
             body=NAME_REQUEST_MESSAGE,
             event="verified_account_name_requested",
         )
+        return True
+    if owes_terms:
+        # The terms come before anything with buttons; what the patient's context calls for
+        # follows the acceptance (`_send_context_opening(after_consent=True)`). The state is
+        # written because the claim race arrives here from AWAITING_EMAIL.
+        await _write_flow_state(reply.conversation_id, FlowState.IDLE)
+        await _send_consent_notice(reply, tenant=tenant, waba_token=waba_token, change_name=True)
         return True
     # A known account: the context-aware opening (upcoming appointment, the
     # first visit after a consult, or the menu) instead of the bare menu.

@@ -187,6 +187,7 @@ async def test_mine_lists_only_the_viewers_patients_newest_first(
         "patient_email",
         "handover_state",
         "last_message_at",
+        "created_at",
         # The console list signals: the same row shape as the default list.
         "needs_human",
         "unread_count",

@@ -165,6 +165,7 @@ def _read_model(
         patient_email=patient.email,
         handover_state=conversation.handover_state.value,
         last_message_at=last_message_at,
+        created_at=conversation.created_at,
         needs_human=signals.needs_human,
         unread_count=signals.unread_count,
         last_message_preview=signals.last_message_preview,

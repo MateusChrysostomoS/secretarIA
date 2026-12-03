@@ -83,6 +83,8 @@ from secretaria.schemas.internal import (
     InternalPatient,
     InternalPatientList,
     PatientInsuranceOverviewOut,
+    RegisteredPatientIn,
+    RegisteredPatientReady,
     TypingAck,
 )
 from secretaria.services import (
@@ -93,6 +95,7 @@ from secretaria.services import (
     visit_merge_queue,
 )
 from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
+from secretaria.services.clinic_patients import link_registered_patient, patient_conversation
 from secretaria.services.patient_insurance_overview import patient_insurance_overview
 from secretaria.services.typing_indicator import mark_typing, typing_by as typing_by_for
 from secretaria.services.visit_merge import discard_empty_visit
@@ -711,6 +714,43 @@ async def brain_message_open(
         ref=short_ref(payload.external_id),
     )
     return BrainMessageAck(status="queued")
+
+
+@router.post(
+    "/brain-message/registered-patients",
+    response_model=RegisteredPatientReady,
+    summary="Put a patient the clinic registered in its Chat (internal)",
+    description=(
+        "TASK-112. brain-api calls this when the clinic finishes registering a patient in "
+        '"Nova consulta". Creates, if missing, the patient and an EMPTY conversation, so the '
+        "clinic's Chat lists them at once. Nothing is sent and no job is queued: the greeting "
+        "and the terms still wait for the patient's own first entry. Idempotent; a name or "
+        "e-mail already stored is never overwritten. Requires the X-Internal-Api-Key header."
+    ),
+    responses={**_INTERNAL_RESPONSES, 404: {"description": "Unknown tenant."}},
+)
+async def registered_patient(
+    payload: RegisteredPatientIn,
+    session: AsyncSession = Depends(get_session),
+) -> RegisteredPatientReady:
+    tenant = await session.get(Tenant, payload.tenant_id)
+    if tenant is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found.")
+    patient = await link_registered_patient(
+        session,
+        tenant,
+        external_id=payload.external_id,
+        name=payload.name,
+        email=payload.email,
+    )
+    await patient_conversation(session, tenant, patient)
+    await session.commit()
+    logger.info(
+        "registered_patient_ready",
+        tenant_id=str(payload.tenant_id),
+        ref=short_ref(payload.external_id),
+    )
+    return RegisteredPatientReady()
 
 
 @router.get(

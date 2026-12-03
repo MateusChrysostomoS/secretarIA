@@ -64,9 +64,10 @@ CONSENT_BUTTON_LABEL = "✅ Concordo"
 # actual service menu, which is the FIRST message of the conversation to carry
 # action buttons. Everything before it is deliberately button-free — see
 # workers/tasks.py::_persist_inbound_message's consent gate.
-CONSENT_ACCEPTED_MESSAGE = (
-    "Perfeito, obrigado! ✅ Sua concordância foi registrada.\n\nO que você precisa?"
-)
+# The first line goes alone when the patient's own context (a consultation the clinic
+# booked, TASK-112) follows it instead of the menu.
+CONSENT_RECORDED_MESSAGE = "Perfeito, obrigado! ✅ Sua concordância foi registrada."
+CONSENT_ACCEPTED_MESSAGE = f"{CONSENT_RECORDED_MESSAGE}\n\nO que você precisa?"
 
 # The re-prompt for a patient who says something else while consent is still
 # pending. PreCheck's equivalent ("Reenviar LGPD") is plain TEXT, which leaves

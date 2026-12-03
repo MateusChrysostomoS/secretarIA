@@ -47,6 +47,9 @@ class ConversationRead(BaseModel):
     patient_email: str | None = None
     handover_state: str
     last_message_at: datetime | None
+    # When the conversation began: what the console dates and sorts a patient the clinic
+    # registered and nobody wrote to yet by (`last_message_at` is NULL for them).
+    created_at: datetime | None = None
     needs_human: bool = False
     unread_count: int = 0
     last_message_preview: str | None = None
