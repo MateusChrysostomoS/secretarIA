@@ -49,8 +49,9 @@ from secretaria.ai.pii import scrub_messages
 from secretaria.config import get_settings
 from secretaria.core.database import async_session_factory
 from secretaria.core.logging import get_logger
-from secretaria.models import Message, MessageSender
+from secretaria.models import Conversation, Message, MessageSender, Patient
 from secretaria.schemas.webhook import inbound_routing_text
+from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.pii_pseudonymization import (
     load_pseudonymizer,
     persist_pseudonymizer,
@@ -156,6 +157,18 @@ async def _recent_history(conversation_id: UUID) -> list[BaseMessage]:
         else:
             out.append(AIMessage(content=content))
     return out
+
+
+async def _is_portal_history(conversation_id: UUID, history: list[BaseMessage]) -> bool:
+    if not any(isinstance(message.content, str) and "@" in message.content for message in history):
+        return False
+    async with async_session_factory() as session:
+        channel = await session.scalar(
+            select(Patient.channel)
+            .join(Conversation, Conversation.patient_id == Patient.id)
+            .where(Conversation.id == conversation_id, Conversation.tenant_id == Patient.tenant_id)
+        )
+    return channel == CHANNEL_BRAIN_MESSAGE
 
 
 _SCOPED_RULES = (
@@ -301,7 +314,10 @@ async def _run(
         history = await _recent_history(conversation_id)
     if not history:
         history = [HumanMessage(content=patient_message)]
-    history = scrub_messages(history, p)
+    portal_history = conversation_id is not None and await _is_portal_history(
+        conversation_id, history
+    )
+    history = scrub_messages(history, p, portal_history=portal_history)
     try:
         decision = await _get_decision_model().ainvoke(
             [SystemMessage(content=system_prompt), *history]

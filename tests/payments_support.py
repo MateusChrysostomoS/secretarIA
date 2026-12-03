@@ -173,7 +173,7 @@ class FakeAsaasClient:
 
 
 class FakeRedis:
-    """The few Redis calls the payments code makes (SET NX EX, INCR, EXPIRE, GET, DEL)."""
+    """The Redis operations used by payment and Portal worker fixtures."""
 
     def __init__(self) -> None:
         self.store: dict[str, Any] = {}
@@ -190,6 +190,9 @@ class FakeRedis:
     async def get(self, key):
         return self.store.get(key)
 
+    async def exists(self, *keys):
+        return sum(key in self.store for key in keys)
+
     async def incr(self, key):
         self.store[key] = int(self.store.get(key, 0)) + 1
         return self.store[key]
@@ -205,10 +208,11 @@ class FakeRedis:
         return self.ttls.get(key, -1)
 
     async def eval(self, script, numkeys, *args):
-        """Only the compare-and-delete script of `payer_data.ConversationKeyMove` (S5, H-11)."""
+        """Compare-and-delete for payer data and the Portal turn lock."""
         from secretaria.services.payments.payer_data import _DELETE_IF_EQUAL
+        from secretaria.services.portal_otp import _UNLOCK
 
-        assert script == _DELETE_IF_EQUAL and numkeys == 1, "unsupported script in this fake"
+        assert script in (_DELETE_IF_EQUAL, _UNLOCK) and numkeys == 1, "unsupported script"
         key, expected = args
         if self.store.get(key) == expected:
             return await self.delete(key)

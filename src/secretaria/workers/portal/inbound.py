@@ -1,6 +1,7 @@
 """inbound - split out of workers/tasks.py (TASK-023)."""
 
 import re
+from dataclasses import replace
 from hashlib import sha256
 from uuid import UUID, uuid4
 
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.config import Settings, get_settings
 from secretaria.core.attachments import attachment_body
+from secretaria.core.crypto import EncryptionError
 from secretaria.core.database import async_session_factory
 from secretaria.core.logging import get_logger
 from secretaria.models import (
@@ -41,6 +43,7 @@ from secretaria.services.channel_sender import (
 from secretaria.services.flow_router import calendar_day_row_id
 from secretaria.services.payments.service_change import CHOICE_ACTIONS, REFUND_ACTIONS
 from secretaria.services.pending_identity import IdentityState, probe_identity
+from secretaria.services.portal_otp import OtpConversation, open_queue_text, scrub_address_text
 from secretaria.services.release_offer import RELEASE_OFFER_ACTIONS
 from secretaria.services.reminder_text import REMINDER_ROW_ACTIONS
 from secretaria.workers.orchestrator import (
@@ -310,8 +313,6 @@ async def _validated_brain_message_reply_id(
         "brain_message_reply_id_rejected",
         tenant_id=str(tenant.id),
         conversation_id=str(conversation_id) if conversation_id is not None else None,
-        # Untrusted input: bounded by the schema, cut again for the log line.
-        reply_id=reply_id[:80],
         offered_count=len(offered),
     )
     return None
@@ -622,6 +623,7 @@ async def _persist_brain_message_inbound(
                             [original_attachment.get("r2_object_key")],
                             REASON_RESCOPE_UNAVAILABLE,
                         )
+                inbound_message_id = uuid4()
                 reply = await _route_inbound_turn(
                     session,
                     tenant=tenant,
@@ -638,7 +640,10 @@ async def _persist_brain_message_inbound(
                     attachment=attachment,
                     attachment_lost=file_lost,
                     tap_rejected=tap_rejected,
+                    inbound_message_id=inbound_message_id,
                 )
+                if reply is not None and reply.identity_action is not None:
+                    reply = replace(reply, identity_tap_message_id=inbound_message_id)
         except IntegrityError as exc:
             if copied_to is not None:
                 await media_storage.delete_object(copied_to)
@@ -668,6 +673,7 @@ async def process_brain_message_inbound(
     dedupe_id: str | None = None,
     interactive_reply_id: str | None = None,
     attachment: dict | None = None,
+    encrypted_text: str | None = None,
 ) -> None:
     """arq job: run one Brain-Message turn end to end.
 
@@ -694,29 +700,43 @@ async def process_brain_message_inbound(
         if work.merge_starting:
             logger.info("brain_message_inbound_merge_starting_retry", tenant_id=tenant_id)
             raise Retry(defer=visit_activity.VISIT_JOB_RETRY_SECONDS)
-        # The attachment branch has its own pre-upload quota and ends in a fixed
-        # receipt (including captions), never reaching the LLM; skipping here avoids
-        # orphaning bytes the API already stored in R2.
-        if attachment is None and not await _admit_portal_message(redis, tenant, external_id):
-            return
-        # A message still queued when the merge COMMITTED is answered in the account (where
-        # the screen already is), never in a visit recreated under the old handle. Such a
-        # turn no longer touches the visit, so it lets go at once.
+        # A turn still queued at the merge's commit belongs to the account.
         if work.merged_into is not None:
             logger.info("brain_message_inbound_merged_visit_redirected", tenant_id=tenant_id)
             external_id = work.merged_into
             await work.release()
-        try:
-            reply = await _persist_brain_message_inbound(
-                tenant_id=tenant,
-                external_id=external_id,
-                text=text,
-                patient_name=patient_name,
-                dedupe_id=dedupe_id,
-                interactive_reply_id=interactive_reply_id,
-                attachment=attachment,
-            )
-        except VisitRecordGone as exc:
-            raise Retry(defer=visit_activity.VISIT_JOB_RETRY_SECONDS) from exc
-        if reply is not None:
-            await _send_bot_reply(reply, redis=redis)
+        otp = OtpConversation(redis, tenant, external_id)
+        if await otp.is_paused():
+            await _remember_discarded_attachment(tenant, attachment, "portal_otp_pause")
+            return
+        async with otp.turn_lock() as acquired:
+            if not acquired:
+                raise Retry(defer=visit_activity.VISIT_JOB_RETRY_SECONDS)
+            if await otp.is_paused():
+                await _remember_discarded_attachment(tenant, attachment, "portal_otp_pause")
+                return
+            # The attachment's budget is charged at upload time.
+            if attachment is None and not await _admit_portal_message(redis, tenant, external_id):
+                return
+            if encrypted_text is not None:
+                try:
+                    text = open_queue_text(encrypted_text)
+                except EncryptionError:
+                    # A stale ciphertext after rotation is an unusable answer,
+                    # never a reason to log/deliver the ciphertext as patient text.
+                    logger.warning("portal_otp_queue_text_unavailable")
+                    text = None
+            try:
+                reply = await _persist_brain_message_inbound(
+                    tenant_id=tenant,
+                    external_id=external_id,
+                    text=text,
+                    patient_name=scrub_address_text(patient_name) if patient_name else None,
+                    dedupe_id=dedupe_id,
+                    interactive_reply_id=interactive_reply_id,
+                    attachment=attachment,
+                )
+            except VisitRecordGone as exc:
+                raise Retry(defer=visit_activity.VISIT_JOB_RETRY_SECONDS) from exc
+            if reply is not None:
+                await _send_bot_reply(reply, redis=redis)

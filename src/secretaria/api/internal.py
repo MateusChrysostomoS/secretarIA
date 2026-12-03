@@ -45,6 +45,7 @@ from secretaria.api.attachment_http import (
 )
 from secretaria.config import get_settings
 from secretaria.core import attachments
+from secretaria.core.crypto import EncryptionError
 from secretaria.core.database import get_session
 from secretaria.core.logging import get_logger, short_ref
 from secretaria.models import (
@@ -71,6 +72,7 @@ from secretaria.schemas.internal import (
     BrainMessageOpen,
     BrainMessageOptionsPage,
     BrainMessageOptionsQuery,
+    BrainMessageOtpSilence,
     BrainMessageReadMark,
     BrainMessageTyping,
     BrainMessageVisitDiscard,
@@ -94,6 +96,13 @@ from secretaria.services import (
 )
 from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.patient_insurance_overview import patient_insurance_overview
+from secretaria.services.portal_otp import (
+    HELP_PREFIX,
+    OtpConversation,
+    scrub_address_text,
+    seal_queue_text,
+    show_help_address,
+)
 from secretaria.services.typing_indicator import mark_typing, typing_by as typing_by_for
 from secretaria.services.visit_merge import discard_empty_visit
 
@@ -420,6 +429,43 @@ async def _attachment_gate(
     return patient.id
 
 
+async def _otp_paused(redis, tenant_id: UUID, external_id: str) -> bool:
+    try:
+        return await OtpConversation(redis, tenant_id, external_id).is_paused()
+    except Exception as exc:
+        logger.warning("portal_otp_pause_check_failed", error_type=type(exc).__name__)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Queue unavailable."
+        ) from None
+
+
+def _otp_queue_text_args(value: str | None) -> dict:
+    try:
+        encrypted = seal_queue_text(value)
+    except EncryptionError:
+        logger.warning("portal_otp_queue_encryption_unavailable")
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Queue unavailable."
+        ) from None
+    if encrypted is None:
+        return {"text": value}
+    return {
+        "encrypted_text": encrypted,
+        "_expires": get_settings().PORTAL_OTP_EMAIL_TTL_SECONDS,
+    }
+
+
+@router.get("/brain-message/otp-silence", responses=_INTERNAL_RESPONSES)
+async def brain_message_otp_silence(
+    request: Request,
+    tenant_id: UUID,
+    external_id: Annotated[str, Query(min_length=1, max_length=64)],
+) -> BrainMessageOtpSilence:
+    """Read the pause on this authenticated, clinic-scoped visit."""
+    redis = _arq_pool_or_503(request)
+    return BrainMessageOtpSilence(paused=await _otp_paused(redis, tenant_id, external_id))
+
+
 async def _inbound_with_attachment(
     request: Request, session: AsyncSession, arq_pool
 ) -> BrainMessageAck:
@@ -440,6 +486,9 @@ async def _inbound_with_attachment(
         fields, upload, form = await read_attachment_form(request, BrainMessageInboundForm)
         try:
             tenant_id = fields.tenant_id
+            if await _otp_paused(arq_pool, fields.tenant_id, fields.external_id):
+                return BrainMessageAck(status="paused")
+            text_args = _otp_queue_text_args(fields.text)
             checked = await checked_upload(upload)
             patient_id = await _attachment_gate(
                 session, fields.tenant_id, fields.external_id, checked.size_bytes
@@ -469,10 +518,10 @@ async def _inbound_with_attachment(
             "process_brain_message_inbound",
             str(fields.tenant_id),
             fields.external_id,
-            text=fields.text,
-            patient_name=fields.patient_name,
-            interactive_reply_id=fields.interactive_reply_id,
+            patient_name=scrub_address_text(fields.patient_name),
+            interactive_reply_id=scrub_address_text(fields.interactive_reply_id),
             attachment=attachments.attachment_record(checked, key),
+            **text_args,
         )
     except Exception:
         await media_storage.delete_object(key)
@@ -548,14 +597,16 @@ async def brain_message_inbound(
         return await _inbound_with_attachment(request, session, _arq_pool_or_503(request))
     payload = await read_json_body(request, BrainMessageInbound)
     arq_pool = _arq_pool_or_503(request)
+    if await _otp_paused(arq_pool, payload.tenant_id, payload.external_id):
+        return BrainMessageAck(status="paused")
     await arq_pool.enqueue_job(
         "process_brain_message_inbound",
         str(payload.tenant_id),
         payload.external_id,
-        text=payload.text,
-        patient_name=payload.patient_name,
-        dedupe_id=payload.dedupe_id,
-        interactive_reply_id=payload.interactive_reply_id,
+        patient_name=scrub_address_text(payload.patient_name),
+        dedupe_id=scrub_address_text(payload.dedupe_id),
+        interactive_reply_id=scrub_address_text(payload.interactive_reply_id),
+        **_otp_queue_text_args(payload.text),
     )
     logger.info(
         "brain_message_inbound_queued",
@@ -649,6 +700,10 @@ async def brain_message_open(
     Fail-closed on a missing queue with 503, like `/inbound`: answering 202
     with nothing enqueued would promise a greeting that never comes.
     """
+    redis = getattr(request.app.state, "arq_pool", None)
+    if await _otp_paused(redis, payload.tenant_id, payload.external_id):
+        response.status_code = status.HTTP_200_OK
+        return BrainMessageAck(status="exists")
     if payload.entry_context is not None or await _brain_message_conversation_started(
         session,
         payload.tenant_id,
@@ -693,7 +748,7 @@ async def brain_message_open(
             "process_brain_message_open",
             str(payload.tenant_id),
             payload.external_id,
-            patient_name=payload.patient_name,
+            patient_name=scrub_address_text(payload.patient_name),
         )
     except Exception as exc:
         # `_arq_pool_or_503` only proves a pool OBJECT exists; the enqueue
@@ -732,6 +787,7 @@ async def brain_message_open(
 )
 async def list_brain_message_messages(
     request: Request,
+    response: Response,
     external_id: Annotated[str, Path(description="The patient's id on the Brain-Message channel.")],
     tenant_id: Annotated[UUID, Query(description="Tenant UUID — REQUIRED; the outer scope.")],
     since: Annotated[
@@ -900,18 +956,34 @@ async def list_brain_message_messages(
         conversation_id=str(conversation_id),
         count=len(rows),
     )
-    typer = await typing_by_for(
-        getattr(request.app.state, "arq_pool", None), conversation_id, viewer="patient"
-    )
-    return BrainMessageMessageList(
-        data=[
+    redis = getattr(request.app.state, "arq_pool", None)
+    typing = await typing_by_for(redis, conversation_id, viewer="patient")
+    otp = OtpConversation(redis, tenant_id, external_id)
+    try:
+        paused = await otp.is_paused()
+    except Exception as exc:
+        logger.warning("portal_otp_pause_read_failed", error_type=type(exc).__name__)
+        paused = False  # the thread remains readable when a message cannot be sent
+    response.headers["Cache-Control"] = "no-store"
+    data = []
+    for row in rows:
+        body = row.body
+        interactive = interactive_read_or_none(row.interactive, message_id=row.id)
+        if interactive is not None and interactive.body.startswith(HELP_PREFIX):
+            address = await otp.read_card(row.id)
+            if address is not None:
+                body = show_help_address(body, address) if body is not None else None
+                interactive = interactive.model_copy(
+                    update={"body": show_help_address(interactive.body, address)}
+                )
+        data.append(
             BrainMessageMessage(
                 id=row.id,
                 direction=row.direction,
                 sender=row.sender,
-                body=row.body,
+                body=body,
                 created_at=row.created_at,
-                interactive=interactive_read_or_none(row.interactive, message_id=row.id),
+                interactive=interactive,
                 interactive_reply_id=row.interactive_reply_id,
                 attachment=attachment_read_or_none(row.attachment, message_id=row.id),
                 status=status_of(row),
@@ -919,12 +991,14 @@ async def list_brain_message_messages(
                 read_at=row.read_at,
                 updated_at=row.updated_at,
             )
-            for row in rows
-        ],
+        )
+    return BrainMessageMessageList(
+        data=data,
         has_more=has_more,
-        typing=typer is not None,
-        typing_by=typer,
-        accepts_typing=handover_state == HandoverState.HUMAN_ACTIVE,
+        typing=typing is not None and not paused,
+        typing_by=None if paused else typing,
+        accepts_typing=handover_state == HandoverState.HUMAN_ACTIVE and not paused,
+        paused=paused,
     )
 
 

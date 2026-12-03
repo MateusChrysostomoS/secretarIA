@@ -58,6 +58,7 @@ from secretaria.plugins.base import PostBookingContext  # noqa: E402
 from secretaria.plugins.registry import enabled_plugins  # noqa: E402
 from secretaria.services.email import EmailOutcome  # noqa: E402
 from secretaria.services.entitlements_client import EntitlementSummary  # noqa: E402
+from tests.payments_support import FakeRedis  # noqa: E402
 
 # The patient's phone, in the two shapes the DB really carries it:
 # `Patient.wa_id` (the WhatsApp id) and `Appointment.phone`. No test in this
@@ -151,10 +152,11 @@ def mailer(monkeypatch: pytest.MonkeyPatch) -> _Mailer:
     return sender
 
 
-class _FakeRedis:
+class _FakeRedis(FakeRedis):
     """The arq pool, recording what the hook asks to be enqueued."""
 
     def __init__(self, explode: bool = False):
+        super().__init__()
         self.jobs: list[tuple] = []
         self.explode = explode
 

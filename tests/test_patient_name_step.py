@@ -714,9 +714,10 @@ async def test_portal_known_email_skips_the_name_and_asks_the_code(db, calls) ->
     assert NAME_REQUEST_MESSAGE not in sent
     assert LGPD_ROW not in sent
     assert [title for _, title in EXISTING_ACCOUNT_CODE_BUTTONS] == [
-        "↩️ Reenviar código",
         "📩 Mudar e-mail",
-    ], "no Voltar on the known-address code card"
+        "↩️ Reenviar código",
+        "Não recebi o código",
+    ]
     assert sent[2] == interactive_history_body(
         existing_account_code_body(EMAIL_MASKED),
         [title for _, title in EXISTING_ACCOUNT_CODE_BUTTONS],

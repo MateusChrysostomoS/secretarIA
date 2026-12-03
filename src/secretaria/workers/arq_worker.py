@@ -145,7 +145,7 @@ class WorkerSettings:
         # TASK-107: the three jobs of a Portal VISIT step back (arq Retry, a couple of seconds)
         # while a merge of that visit is starting, so they need more tries than arq's default 5:
         # enough to outlast the merge's short "starting" mark if its job died holding it.
-        func(process_brain_message_inbound, max_tries=VISIT_JOB_MAX_TRIES),
+        func(process_brain_message_inbound, max_tries=VISIT_JOB_MAX_TRIES, keep_result=0),
         # The one turn that is NOT a reply: the Portal link was opened and the
         # automation greets first, with no inbound message behind it. Enqueued
         # by POST /internal/brain-message/open. See workers/tasks.py.

@@ -106,6 +106,7 @@ from secretaria.services.pending_identity import (
     request_code,
     verify_code,
 )
+from secretaria.services.portal_otp import OtpConversation
 from secretaria.services.professional_units import (
     has_usable_units as clinic_has_active_units,
     usable_units as clinic_usable_units,
@@ -140,8 +141,10 @@ from secretaria.workers.portal.identity import (
     _continue_after_email_claim,
     _finish_account_code_before_consent,
     _handle_identity_card_action,
+    _handle_invalid_otp,
     _handle_pre_consent_identity,
     _send_code_notice,
+    _send_email_question_after_code,
 )
 from secretaria.workers.shared.actions import (
     _handle_action_button,
@@ -224,28 +227,6 @@ from secretaria.workers.shared.text import _render_greeting_template, without_qu
 from secretaria.workers.shared.unit_gate import reply_blocked_no_usable_unit
 
 logger = get_logger(__name__)
-
-
-async def _remember_claimed_email(reply, email: str | None) -> None:
-    """Save the address the patient just gave in `Patient.email`, for the console's patient context.
-
-    Best-effort and never logged (the address is personal data): a failure only means the
-    clinic sees it after the first booking instead of right away. brain-api stays the identity
-    authority - this is the local copy `booking_notifications` already keeps current.
-    """
-    if not email:
-        return
-    try:
-        async with async_session_factory() as session:
-            async with session.begin():
-                conversation = await session.get(Conversation, reply.conversation_id)
-                if conversation is None or conversation.patient_id is None:
-                    return
-                patient = await session.get(Patient, conversation.patient_id)
-                if patient is not None and patient.tenant_id == conversation.tenant_id:
-                    patient.email = email
-    except Exception as exc:
-        logger.warning("patient_email_claim_remember_failed", error_type=type(exc).__name__)
 
 
 async def _send_turn_fallback(reply: _ReplyContext, redis, *, cause: str) -> None:
@@ -352,6 +333,9 @@ async def _send_bot_reply(reply: _ReplyContext, redis=None) -> None:
             await clear_typing(redis, reply.conversation_id, "automation", turn_id=typing_turn_id)
     if sent > 0 or reply.conversation_id is None:
         return
+    if policy_for(reply.channel).has_inline_identity and reply.tenant_id is not None:
+        if await OtpConversation(redis, reply.tenant_id, reply.patient_ref).is_paused():
+            return
     logger.warning(
         "turn_unanswered",
         cause=cause,
@@ -854,6 +838,16 @@ async def _send_bot_reply_inner(reply: _ReplyContext, redis=None) -> None:
         result = RequestCodeResult(RequestCodeOutcome.UNAVAILABLE)
         if reply.tenant_id is not None:
             result = await request_code(reply.tenant_id, reply.patient_ref)
+        if result.outcome is RequestCodeOutcome.NO_EMAIL:
+            await _write_flow_state(reply.conversation_id, FlowState.AWAITING_EMAIL)
+            await _send_email_question_after_code(
+                reply,
+                tenant=tenant,
+                waba_token=waba_token,
+                redis=redis,
+                event="pending_email_expired_reasked",
+            )
+            return
         if result.outcome is RequestCodeOutcome.SENT:
             await _write_flow_state(reply.conversation_id, FlowState.AWAITING_EMAIL_CODE)
             if not patient_owes_consent and reply.conversation_id is not None:
@@ -903,10 +897,7 @@ async def _send_bot_reply_inner(reply: _ReplyContext, redis=None) -> None:
         return
 
     if reply.existing_account_code_reprompt:
-        # TASK-042: a known address's code wait, before consent, got something that is
-        # not a code. The same two-button card again ("Reenviar código" / "Mudar
-        # e-mail"), the wait untouched; its exit is the clock. No mask: this turn asked
-        # brain-api for no new code, so the card says "o seu e-mail".
+        # Reprompt without sending another code, so there is no new inbox mask.
         await _send_code_notice(
             reply,
             tenant=tenant,
@@ -1016,10 +1007,10 @@ async def _send_bot_reply_inner(reply: _ReplyContext, redis=None) -> None:
         if reply.tenant_id is not None:
             claim = await claim_email(reply.tenant_id, reply.patient_ref, reply.pending_email_claim)
         outcome = claim.outcome
-        if outcome is ClaimOutcome.CLAIMED:
-            # The clinic's patient context shows the address as soon as it is saved, not only
-            # after a booking (booking_notifications keeps the copy current from then on).
-            await _remember_claimed_email(reply, reply.pending_email_claim)
+        if outcome is ClaimOutcome.CLAIMED and reply.tenant_id is not None:
+            await OtpConversation(redis, reply.tenant_id, reply.patient_ref).remember_email(
+                reply.pending_email_claim
+            )
         if outcome is ClaimOutcome.CLAIMED and patient_owes_consent:
             # The opening: brain-api just told us whether this inbox is new.
             await _continue_after_email_claim(reply, claim, tenant=tenant, waba_token=waba_token)
@@ -1064,6 +1055,12 @@ async def _send_bot_reply_inner(reply: _ReplyContext, redis=None) -> None:
         if reply.tenant_id is not None:
             verification = await verify_code(reply.tenant_id, reply.patient_ref, reply.pending_code)
         result = verification.outcome
+        if result is VerifyOutcome.VERIFIED and reply.tenant_id is not None:
+            await OtpConversation(redis, reply.tenant_id, reply.patient_ref).clear_verified()
+        if result is VerifyOutcome.INVALID and await _handle_invalid_otp(
+            reply, redis=redis, pre_consent=patient_owes_consent
+        ):
+            return
         if patient_owes_consent and result is not VerifyOutcome.INVALID:
             # The KNOWN-ADDRESS code, asked before consent. No hold, no
             # appointment: success makes this a verified account, which is
@@ -1159,11 +1156,7 @@ async def _send_bot_reply_inner(reply: _ReplyContext, redis=None) -> None:
             if promoted is not None:
                 body = CODE_ACCEPTED_MESSAGE + chr(10) + chr(10) + promoted
         elif result is VerifyOutcome.INVALID:
-            # Stay in the state: brain-api owns the attempt budget and the
-            # 10-minute life of the challenge, and re-prompting is what lets
-            # the patient spend the attempts they still have. Duplicating that
-            # count here would be a second source of truth (see
-            # `services/pending_identity.py`).
+            # The authority still owns the number of code comparisons and challenge expiry.
             body, next_state = CODE_INVALID_MESSAGE, FlowState.AWAITING_EMAIL_CODE
         else:
             # NOT_PENDING / NO_EMAIL / UNAVAILABLE: nothing the patient can act

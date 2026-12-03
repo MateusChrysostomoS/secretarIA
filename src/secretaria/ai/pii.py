@@ -50,11 +50,14 @@ from pseudonymize_core import Pseudonymizer, has_unresolved_tokens
 
 from secretaria.core.logging import get_logger
 from secretaria.services.pii_pseudonymization import current_pseudonymizer
+from secretaria.services.portal_otp import scrub_address_text
 
 logger = get_logger(__name__)
 
 
-def scrub_messages(messages: Sequence[BaseMessage], p: Pseudonymizer) -> list[BaseMessage]:
+def scrub_messages(
+    messages: Sequence[BaseMessage], p: Pseudonymizer, *, portal_history: bool = False
+) -> list[BaseMessage]:
     """Mask every message's content, preserving its TYPE.
 
     `model_copy` rather than mutation: the caller's list may be shared (the
@@ -68,6 +71,8 @@ def scrub_messages(messages: Sequence[BaseMessage], p: Pseudonymizer) -> list[Ba
         if not content:
             out.append(m)
             continue
+        if portal_history and isinstance(content, str):
+            content = scrub_address_text(content)
         out.append(m.model_copy(update={"content": p.scrub(content)}))
     return out
 

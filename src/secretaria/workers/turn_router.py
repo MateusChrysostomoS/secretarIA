@@ -51,6 +51,7 @@ from secretaria.services.pending_identity import (
     identity_action_or_none,
     parse_code,
 )
+from secretaria.services.portal_otp import scrub_address_text
 from secretaria.services.reminder_opening import (
     OPEN,
     SKIP_NO_PATIENT,
@@ -120,6 +121,7 @@ async def _route_inbound_turn(
     interactive_reply_id: str | None = None,
     attachment: dict | None = None,
     attachment_lost: bool = False,
+    inbound_message_id: UUID | None = None,
     tap_rejected: bool = False,
 ) -> _ReplyContext | None:
     """Decide what the bot should answer, for an ALREADY-RESOLVED turn.
@@ -214,15 +216,25 @@ async def _route_inbound_turn(
             region=await load_clinic_region(session, tenant),
         )
 
-    # Capture a self-introduced name ("meu nome é ...") when we don't
-    # have one yet, so future returning greetings can use {{name}}.
+    conversation = await _get_or_create_conversation(session, tenant, patient)
+    policy = policy_for(channel)
+    redacted_body = scrub_address_text(stored_body) if policy.has_inline_identity else stored_body
+
+    # Retain the actual text only for the deterministic address capture steps.
+    payer_answer = payer_data.should_redact_inbound(
+        conversation.flow_state, conversation.flow_step, stored_body
+    )
+    if redacted_body != stored_body and not (
+        conversation.flow_state == FlowState.AWAITING_EMAIL or payer_answer
+    ):
+        body = redacted_body
+
+    # Never turn an address into a display name or include it in a prompt.
     if not patient.name:
-        extracted = extract_patient_name(body)
+        extracted = extract_patient_name(redacted_body if redacted_body != stored_body else body)
         if extracted:
             patient.name = extracted
             logger.info("worker_patient_name_captured", patient_id=str(patient.id))
-
-    conversation = await _get_or_create_conversation(session, tenant, patient)
 
     # First contact = no prior message on this conversation. Counted
     # BEFORE the inbound below is added so a brand-new conversation
@@ -242,17 +254,14 @@ async def _route_inbound_turn(
     # (services/answer_masks.py). This check is deliberately state- and
     # channel-bound so an ordinary six-digit message elsewhere keeps its
     # original meaning and display.
-    policy = policy_for(channel)
-    persisted_body = stored_body
+    persisted_body = redacted_body
     if (
         policy.redacts_email_code
         and conversation.flow_state == FlowState.AWAITING_EMAIL_CODE
         and parse_code(body) is not None
     ):
         persisted_body = CODE_MASK
-    elif payer_data.should_redact_inbound(
-        conversation.flow_state, conversation.flow_step, stored_body
-    ):
+    elif payer_answer:
         # Decision D7: the answer to "qual é o CPF / e-mail?" (typed, a transcribed voice
         # note, a repeat of it) is personal data that must never become a `messages` row, so the
         # staff console, the patient transcript and the LLM history never hold it. The value
@@ -261,6 +270,7 @@ async def _route_inbound_turn(
 
     session.add(
         Message(
+            id=inbound_message_id,
             conversation_id=conversation.id,
             direction=MessageDirection.INBOUND,
             sender=MessageSender.PATIENT,

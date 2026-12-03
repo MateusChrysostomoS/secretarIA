@@ -4,7 +4,7 @@ import json
 from functools import lru_cache
 from uuid import UUID
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, PositiveInt, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -280,6 +280,15 @@ class Settings(BaseSettings):
     PORTAL_RATE_LIMIT_UNVERIFIED_MAX_MESSAGES: int = 60
     PORTAL_RATE_LIMIT_WINDOW_SECONDS: int = 60
     PORTAL_RATE_LIMIT_SILENCE_SECONDS: int = 60
+
+    # The Portal identity chat has a separate, per-conversation delivery policy.
+    PORTAL_OTP_FAILURES_BEFORE_HELP: int = Field(default=3, ge=1)
+    PORTAL_OTP_RESENDS_AFTER_HELP: int = Field(default=3, ge=1)
+    PORTAL_OTP_STATE_TTL_SECONDS: int = Field(default=3600, ge=1)
+    PORTAL_OTP_RECURRENCE_TTL_SECONDS: int = Field(default=86400, ge=1)
+    PORTAL_OTP_PAUSE_SECONDS: tuple[PositiveInt, PositiveInt, PositiveInt] = (900, 3600, 21600)
+    PORTAL_OTP_EMAIL_TTL_SECONDS: int = Field(default=900, ge=1)
+    PORTAL_OTP_PRESENTATION_KEY: SecretStr | None = None
 
     # --- Admin endpoint ---
     # Shared secret required on the X-Admin-Token header for POST /admin/reset.

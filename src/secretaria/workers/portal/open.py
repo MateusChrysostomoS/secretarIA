@@ -35,6 +35,7 @@ from secretaria.services.clinic_region import load_clinic_region
 from secretaria.services.entitlements_client import get_entitlements
 from secretaria.services.flow_router import reactivation_gap_minutes
 from secretaria.services.payments import adjustment_suspension
+from secretaria.services.portal_otp import OtpConversation, scrub_address_text
 from secretaria.services.reminder_text import REMINDER_TERMINAL_TEXT
 from secretaria.workers.orchestrator import (
     _send_bot_reply,
@@ -254,7 +255,14 @@ async def process_brain_message_open(
         if work.merged_into is not None:
             logger.info("brain_message_open_merged_visit", tenant_id=tenant_id)
             return
-        await _greet_visitor(ctx, tenant_id, external_id, patient_name)
+        otp = OtpConversation(ctx.get("redis"), UUID(tenant_id), external_id)
+        async with otp.turn_lock() as acquired:
+            if not acquired:
+                raise Retry(defer=visit_activity.VISIT_JOB_RETRY_SECONDS)
+            if not await otp.is_paused():
+                await _greet_visitor(
+                    ctx, tenant_id, external_id, scrub_address_text(patient_name)
+                )
 
 
 async def _greet_visitor(
@@ -714,7 +722,12 @@ async def process_brain_message_enter(
         if work.merged_into is not None:
             logger.info("brain_message_enter_merged_visit", tenant_id=tenant_id)
             return
-        await _enter_conversation(ctx, tenant_id, external_id, entry_context)
+        otp = OtpConversation(ctx.get("redis"), UUID(tenant_id), external_id)
+        async with otp.turn_lock() as acquired:
+            if not acquired:
+                raise Retry(defer=visit_activity.VISIT_JOB_RETRY_SECONDS)
+            if not await otp.is_paused():
+                await _enter_conversation(ctx, tenant_id, external_id, entry_context)
 
 
 async def _enter_conversation(
@@ -748,7 +761,7 @@ async def _enter_conversation(
             and context.source == "clinic_link"
             and not await _portal_conversation_has(tenant_uuid, external_id)
         ):
-            await process_brain_message_open(ctx, tenant_id, external_id)
+            await _greet_visitor(ctx, tenant_id, external_id)
         return
     summary = await get_entitlements(tenant_uuid, ctx.get("redis"))
     if summary is None or not (summary.active and summary.secretaria_enabled):

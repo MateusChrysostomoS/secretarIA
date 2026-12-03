@@ -101,6 +101,7 @@ from secretaria.services.pending_identity import (  # noqa: E402
     EMAIL_REQUEST_MESSAGE,
     IDENTITY_BACK_ACTION,
     IDENTITY_CHANGE_EMAIL_ACTION,
+    IDENTITY_MISSING_CODE_ACTION,
     IDENTITY_RESEND_ACTION,
     ClaimOutcome,
     ClaimResult,
@@ -274,7 +275,7 @@ async def _seed_tenant(
         return tenant
 
 
-async def _bm_turn(tenant: Tenant, body: str, external_id: str = EXTERNAL_ID):
+async def _bm_turn(tenant: Tenant, body: str, external_id: str = EXTERNAL_ID, *, redis=None):
     """One inbound on the Brain-Message channel, decided AND delivered."""
     reply = await tasks._persist_brain_message_inbound(
         tenant_id=tenant.id,
@@ -283,7 +284,7 @@ async def _bm_turn(tenant: Tenant, body: str, external_id: str = EXTERNAL_ID):
         patient_name="Maria",
     )
     if reply is not None:
-        await tasks._send_bot_reply(reply, redis=None)
+        await tasks._send_bot_reply(reply, redis=redis)
     return reply
 
 
@@ -795,15 +796,15 @@ async def test_the_right_code_activates_the_account_and_ends_the_wait(db, calls)
     assert (await _inbound(db, tenant))[-1] == CODE_MASK
 
 
-async def test_the_claimed_email_is_saved_on_the_patient_for_the_console(db, calls) -> None:
-    """The clinic's patient context shows the address as soon as it is saved (owner, 2026-10-30)."""
+async def test_the_claimed_email_is_absent_from_the_patient_and_chat_history(db, calls) -> None:
     tenant = await _seed_tenant(db)
     await _bm_turn(tenant, "oi")
     await _bm_turn(tenant, EMAIL)
 
     async with db() as session:
         patient = await session.scalar(select(Patient).where(Patient.tenant_id == tenant.id))
-    assert patient is not None and patient.email == EMAIL
+    assert patient is not None and patient.email is None
+    assert not any(EMAIL in row for row in await _inbound(db, tenant))
 
 
 async def test_a_wrong_code_reprompts_and_keeps_the_patient_able_to_retry(db, calls) -> None:
@@ -1437,9 +1438,9 @@ def test_the_three_button_titles_fit_the_reply_button_cap() -> None:
     from secretaria.core.whatsapp_limits import MAX_BUTTON_LABEL_CHARS
 
     assert [action for action, _ in CODE_NOTICE_BUTTONS] == [
-        IDENTITY_BACK_ACTION,
-        IDENTITY_RESEND_ACTION,
         IDENTITY_CHANGE_EMAIL_ACTION,
+        IDENTITY_RESEND_ACTION,
+        IDENTITY_MISSING_CODE_ACTION,
     ]
     for _action, title in CODE_NOTICE_BUTTONS:
         assert len(title) <= MAX_BUTTON_LABEL_CHARS, title
@@ -1527,9 +1528,9 @@ async def test_the_code_notice_is_a_card_with_three_ids_and_the_mask(db) -> None
     assert EMAIL_MASKED in card["body"]
     assert EMAIL not in card["body"]
     assert [option["id"] for option in card["options"]] == [
-        IDENTITY_BACK_ACTION,
-        IDENTITY_RESEND_ACTION,
         IDENTITY_CHANGE_EMAIL_ACTION,
+        IDENTITY_RESEND_ACTION,
+        IDENTITY_MISSING_CODE_ACTION,
     ]
     assert [option["title"] for option in card["options"]] == [
         title for _, title in CODE_NOTICE_BUTTONS
@@ -1569,6 +1570,48 @@ async def test_a_resend_that_cannot_be_mailed_frees_the_conversation(db, monkeyp
     assert await _flow_state(db, tenant) == FlowState.IDLE
 
 
+@pytest.mark.parametrize("action", [IDENTITY_RESEND_ACTION, IDENTITY_MISSING_CODE_ACTION, None])
+@pytest.mark.parametrize("pre_consent", [False, True])
+async def test_expired_address_is_requested_again_on_explicit_resume(
+    db, calls, monkeypatch, action, pre_consent
+) -> None:
+    tenant = await _seed_tenant(db)
+    if pre_consent:
+        async def _known(tenant_id, external_id, email):
+            calls.claimed.append(email)
+            return ClaimResult(ClaimOutcome.CLAIMED, account_exists=True)
+
+        monkeypatch.setattr(workers_ns, "claim_email", _known)
+        await _bm_turn(tenant, "oi")
+        await _bm_turn(tenant, EMAIL)
+    else:
+        await _card_state(db, tenant)
+
+    async def _expired(tenant_id, external_id):
+        return RequestCodeResult(RequestCodeOutcome.NO_EMAIL)
+
+    with monkeypatch.context() as expired:
+        expired.setattr(workers_ns, "request_code", _expired)
+        if action is None:
+            await _age_conversation(db, hours=5)
+            await _bm_turn(tenant, "voltei")
+            await _bm_turn(tenant, "Sim")
+        else:
+            await _bm_tap(tenant, dict(CODE_NOTICE_BUTTONS)[action], action)
+
+    assert (await _outbound(db, tenant))[-1] == EMAIL_REQUEST_MESSAGE
+    assert await _flow_state(db, tenant) == FlowState.AWAITING_EMAIL
+    assert calls.cancelled == [EXTERNAL_ID]
+    requests = list(calls.code_requests)
+    await _bm_turn(tenant, "outro@exemplo.com")
+    assert calls.claimed[-1] == "outro@exemplo.com"
+    assert calls.code_requests == [*requests, EXTERNAL_ID]
+    assert await _flow_state(db, tenant) == FlowState.AWAITING_EMAIL_CODE
+    await _bm_turn(tenant, "123456")
+    assert calls.verified == ["123456"]
+    assert await _flow_state(db, tenant) != FlowState.AWAITING_EMAIL_CODE
+
+
 async def test_change_email_goes_back_to_the_address_question(db, calls) -> None:
     """CHECKLIST (§4): `identity_change_email` -> AWAITING_EMAIL + the ask.
 
@@ -1600,6 +1643,15 @@ async def test_back_leaves_for_the_menu_without_touching_the_appointment(db, cal
     """CHECKLIST (§4): `identity_back` -> IDLE/MENU and the menu is shown."""
     tenant = await _seed_tenant(db)
     _patient_row, appointment = await _card_state(db, tenant)
+    from secretaria.services.channel_sender import BrainMessageSender
+
+    async with db() as session:
+        conversation_id = await session.scalar(
+            select(Conversation.id).where(Conversation.tenant_id == tenant.id)
+        )
+    await BrainMessageSender(
+        conversation_id=conversation_id, session_factory=db
+    ).send_buttons(EXTERNAL_ID, "Código", [(IDENTITY_BACK_ACTION, "Voltar")])
     before = await _outbound(db, tenant)
 
     await _bm_tap(tenant, "Voltar", IDENTITY_BACK_ACTION)
@@ -1679,3 +1731,314 @@ async def test_whatsapp_never_sees_a_code_card(db, calls) -> None:
     assert calls.code_requests == []
     assert calls.probed == []
     assert calls.verified == []
+
+
+async def test_missing_code_is_private_through_queue_db_and_model(db, calls, monkeypatch):
+    """Exercise the real wire, worker and model prompt with a synthetic inbox."""
+    from fakeredis.aioredis import FakeRedis
+    from fastapi import FastAPI
+    from langchain_core.messages import AIMessage
+    from structlog.testing import capture_logs
+
+    from secretaria.ai import graph
+    from secretaria.api.internal import require_internal_api_key, router
+    from secretaria.core.database import get_session
+    from secretaria.services.portal_otp import OtpConversation, help_body
+
+    tenant = await _seed_tenant(db)
+    await _bm_turn(tenant, "oi")
+    app = FastAPI()
+    app.include_router(router)
+
+    async def session_override():
+        async with db() as session:
+            yield session
+
+    app.dependency_overrides[get_session] = session_override
+    app.dependency_overrides[require_internal_api_key] = lambda: None
+
+    async with FakeRedis() as redis:
+        jobs = []
+
+        async def enqueue(name, *args, _expires=None, **kwargs):
+            jobs.append((name, args, kwargs))
+            if kwargs.get("encrypted_text"):
+                assert _expires > 0
+
+        redis.enqueue_job = enqueue
+        app.state.arq_pool = redis
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            scope = {"tenant_id": str(tenant.id), "external_id": EXTERNAL_ID}
+
+            async def turn(label, action=None):
+                response = await client.post(
+                    "/internal/brain-message/inbound",
+                    json={**scope, "text": label, "interactive_reply_id": action},
+                )
+                assert response.status_code == 202
+                if response.json() == {"status": "paused"}:
+                    assert not jobs
+                    return
+                assert EMAIL not in repr(jobs)
+                name, args, kwargs = jobs.pop()
+                assert name == "process_brain_message_inbound"
+                await tasks.process_brain_message_inbound({"redis": redis}, *args, **kwargs)
+
+            async def get_thread():
+                return await client.get(
+                    f"/internal/brain-message/conversations/{EXTERNAL_ID}/messages",
+                    params={"tenant_id": scope["tenant_id"]},
+                )
+
+            with capture_logs() as logs:
+                await turn(EMAIL)
+                await turn(NAME)
+                await turn(CONSENT_BUTTON_LABEL)
+                patient = await _patient(db, tenant)
+                appointment = await _booked(db, tenant, patient)
+                await plugin._post_booking(_ctx(tenant, patient, appointment))
+                await turn("Não recebi o código", IDENTITY_MISSING_CODE_ACTION)
+                assert calls.code_requests == [EXTERNAL_ID, EXTERNAL_ID]
+
+                thread = await get_thread()
+                assert thread.headers["cache-control"] == "no-store"
+                last = next(
+                    row for row in thread.json()["data"]
+                    if row["interactive"] and row["interactive"]["body"].startswith("📧 Confirme")
+                )
+                assert last["interactive"]["body"] == help_body(EMAIL, sent=True)
+                assert [item["id"] for item in last["interactive"]["options"]] == [
+                    action for action, _ in CODE_NOTICE_BUTTONS
+                ]
+
+                async with db() as session:
+                    conversation_id = await session.scalar(
+                        select(Conversation.id).where(Conversation.tenant_id == tenant.id)
+                    )
+                    messages = (
+                        await session.scalars(
+                            select(Message).where(Message.conversation_id == conversation_id)
+                        )
+                    ).all()
+                    assert patient.email is None
+                    assert all(EMAIL not in repr((row.body, row.interactive)) for row in messages)
+                    assert any(EMAIL_MASKED in (row.body or "") for row in messages)
+                    saved_help = next(
+                        row.body for row in messages if (row.body or "").startswith("📧 Confirme")
+                    )
+                    assert "[e-mail oculto]" in saved_help and "@" not in saved_help
+
+                prompts = []
+
+                class ModelDouble:
+                    async def ainvoke(self, inputs):
+                        history = inputs["messages"]
+                        prompt = graph._prompt_with_today({"messages": history})
+                        prompts.append([message.content for message in prompt])
+                        return {"messages": [*history, AIMessage(content="Tudo certo.")]}
+
+                monkeypatch.setattr(graph, "async_session_factory", db)
+                monkeypatch.setattr(graph, "build_agent", lambda *_args, **_kwargs: ModelDouble())
+                await graph.run_agent(
+                    "Qual é o endereço da clínica?",
+                    {"conversation_id": str(conversation_id)},
+                    channel=CHANNEL_BRAIN_MESSAGE,
+                )
+                assert prompts and EMAIL not in repr(prompts)
+                # Redis stores the address as ciphertext and never in a key.
+                for key in await redis.keys("*"):
+                    assert EMAIL.encode() not in key
+                    if await redis.type(key) == b"string":
+                        assert EMAIL.encode() not in await redis.get(key)
+
+                for _ in range(3):
+                    await turn("Reenviar código", IDENTITY_RESEND_ACTION)
+                assert len(calls.code_requests) == 4
+                paused_thread = (await get_thread()).json()
+                assert paused_thread["paused"] is True
+                assert paused_thread["data"][-1]["interactive_reply_id"] is None
+                scope_check = await client.get("/internal/brain-message/otp-silence", params=scope)
+                assert scope_check.json() == {"paused": True}
+                second_clinic = await _seed_tenant(db, phone_number_id=None)
+                assert (await client.get(
+                    "/internal/brain-message/otp-silence",
+                    params={**scope, "tenant_id": str(second_clinic.id)},
+                )).json() == {"paused": False}
+                previous = await _outbound(db, tenant)
+                await turn("123456")
+                await tasks.process_brain_message_inbound(
+                    {"redis": redis}, str(tenant.id), EXTERNAL_ID, text="123456"
+                )
+                opening = await client.post("/internal/brain-message/open", json=scope)
+                assert opening.status_code == 200 and opening.json()["status"] == "exists"
+                assert not jobs
+                upload = await client.post(
+                    "/internal/brain-message/inbound",
+                    data=scope,
+                    files={"file": ("local.pdf", b"never saved", "application/pdf")},
+                )
+                assert upload.status_code == 202 and upload.json()["status"] == "paused"
+                assert not jobs
+                assert await _outbound(db, tenant) == previous
+                assert calls.verified == []
+                otp = OtpConversation(redis, tenant.id, EXTERNAL_ID)
+                await redis.delete(otp.pause_key)
+                assert (await get_thread()).json()["paused"] is False
+                await turn("Reenviar código", IDENTITY_RESEND_ACTION)
+                assert len(calls.code_requests) == 5
+                assert (await get_thread()).json()["paused"] is False
+                assert EMAIL not in repr(logs)
+
+
+@pytest.mark.parametrize("transient_resend", [False, True])
+async def test_three_mixed_failures_guide_and_verification_clears_the_wait(
+    db, calls, monkeypatch, transient_resend
+):
+    from fakeredis.aioredis import FakeRedis
+
+    from secretaria.services.portal_otp import (
+        HELP_ADDRESS_MARKER,
+        OtpAction,
+        OtpConversation,
+        help_body,
+    )
+
+    tenant = await _seed_tenant(db)
+    await _card_state(db, tenant)
+    if transient_resend:
+
+        async def retry_later(tenant_id, external_id):
+            calls.code_requests.append(external_id)
+            return RequestCodeResult(RequestCodeOutcome.RETRYABLE)
+
+        monkeypatch.setattr(workers_ns, "request_code", retry_later)
+    async with FakeRedis() as redis:
+        otp = OtpConversation(redis, tenant.id, EXTERNAL_ID)
+
+        async def resend():
+            await tasks.process_brain_message_inbound(
+                {"redis": redis},
+                str(tenant.id),
+                EXTERNAL_ID,
+                text="Reenviar código",
+                interactive_reply_id=IDENTITY_RESEND_ACTION,
+            )
+
+        await _bm_turn(tenant, "222222", redis=redis)
+        await resend()
+        assert "cheque o spam" not in (await _last_card(db, tenant))["body"]
+        assert await _flow_state(db, tenant) == FlowState.AWAITING_EMAIL_CODE
+        await _bm_turn(tenant, "333333", redis=redis)
+        assert (await _last_card(db, tenant))["body"] == help_body(
+            HELP_ADDRESS_MARKER, sent=not transient_resend
+        )
+        assert len(calls.code_requests) == 3
+
+        await resend()
+        await _bm_turn(tenant, "123456", redis=redis)
+        assert (await _outbound(db, tenant))[-1] == CODE_ACCEPTED_MESSAGE
+        assert await otp.record_failure() is OtpAction.ALLOW
+        assert await otp.record_failure() is OtpAction.ALLOW
+        assert await otp.record_failure() is OtpAction.SHOW_HELP
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+async def test_help_recovers_an_address_missing_from_the_local_copy(
+    db, calls, monkeypatch, delivered
+):
+    from fakeredis.aioredis import FakeRedis
+
+    from secretaria.services.portal_otp import (
+        HELP_ADDRESS_MARKER,
+        HELP_PREFIX,
+        OtpConversation,
+        help_body,
+    )
+    from secretaria.workers.portal import identity
+
+    tenant = await _seed_tenant(db)
+    await _card_state(db, tenant)
+
+    async def fetch_address(tenant_id, external_id):
+        assert (tenant_id, external_id) == (tenant.id, EXTERNAL_ID)
+        return EMAIL
+
+    async def resend(tenant_id, external_id):
+        outcome = RequestCodeOutcome.SENT if delivered else RequestCodeOutcome.UNAVAILABLE
+        return RequestCodeResult(outcome)
+
+    monkeypatch.setattr(identity, "read_pending_address_for_help", fetch_address)
+    monkeypatch.setattr(workers_ns, "request_code", resend)
+    async with FakeRedis() as redis:
+        otp = OtpConversation(redis, tenant.id, EXTERNAL_ID)
+        assert await otp.read_email() is None
+        await tasks.process_brain_message_inbound(
+            {"redis": redis}, str(tenant.id), EXTERNAL_ID,
+            text="Não recebi o código", interactive_reply_id=IDENTITY_MISSING_CODE_ACTION,
+        )
+        assert (await _last_card(db, tenant))["body"] == help_body(
+            HELP_ADDRESS_MARKER, sent=delivered
+        )
+        async with db() as session:
+            message = await session.scalar(
+                select(Message).where(Message.body.startswith(HELP_PREFIX))
+            )
+        assert await otp.read_card(message.id) == EMAIL
+        assert EMAIL not in repr((message.body, message.interactive))
+
+
+async def test_post_help_resends_without_mail_still_end_in_silence(db, calls, monkeypatch):
+    from fakeredis.aioredis import FakeRedis
+
+    from secretaria.services.portal_otp import OtpConversation
+
+    tenant = await _seed_tenant(db)
+    await _card_state(db, tenant)
+
+    async def hit_cap(tenant_id, external_id):
+        calls.code_requests.append(external_id)
+        return RequestCodeResult(RequestCodeOutcome.UNAVAILABLE)
+
+    monkeypatch.setattr(workers_ns, "request_code", hit_cap)
+    async with FakeRedis() as redis:
+        async def tap(action):
+            await tasks.process_brain_message_inbound(
+                {"redis": redis}, str(tenant.id), EXTERNAL_ID,
+                text="Pedido de código", interactive_reply_id=action,
+            )
+
+        await tap(IDENTITY_MISSING_CODE_ACTION)
+        assert "Mandamos" not in (await _last_card(db, tenant))["body"]
+        await tap(IDENTITY_RESEND_ACTION)
+        await tap(IDENTITY_RESEND_ACTION)
+        before = await _outbound(db, tenant)
+        await tap(IDENTITY_RESEND_ACTION)
+        assert await OtpConversation(redis, tenant.id, EXTERNAL_ID).is_paused()
+        assert await _outbound(db, tenant) == before
+        assert len(calls.code_requests) == 4
+
+
+async def test_help_copy_is_the_same_before_and_after_the_booking(db, calls, monkeypatch):
+    from fakeredis.aioredis import FakeRedis
+
+    known = await _seed_tenant(db)
+    new = await _seed_tenant(db, phone_number_id=None)
+
+    async def claim(tenant_id, external_id, address):
+        return ClaimResult(ClaimOutcome.CLAIMED, account_exists=tenant_id == known.id)
+
+    monkeypatch.setattr(workers_ns, "claim_email", claim)
+    async with FakeRedis() as redis:
+        await _bm_turn(known, "oi", redis=redis)
+        await _bm_turn(known, EMAIL, redis=redis)
+        assert "já está no nosso sistema" in (await _last_card(db, known))["body"]
+
+        await _card_state(db, new)
+        for tenant in (known, new):
+            await tasks.process_brain_message_inbound(
+                {"redis": redis}, str(tenant.id), EXTERNAL_ID,
+                text="Não recebi o código", interactive_reply_id=IDENTITY_MISSING_CODE_ACTION,
+            )
+        assert (await _last_card(db, known)) == (await _last_card(db, new))

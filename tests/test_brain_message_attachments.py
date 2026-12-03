@@ -167,6 +167,9 @@ class _FakeArqPool:
         self.jobs: list[tuple] = []
         self.fail = False
 
+    async def exists(self, *_keys) -> int:
+        return 0
+
     async def enqueue_job(self, name, *args, **kwargs):
         if self.fail:
             raise RuntimeError("redis down")

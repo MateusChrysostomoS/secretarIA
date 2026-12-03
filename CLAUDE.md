@@ -598,3 +598,5 @@ TASK-034: Portal visit discard on account promotion; local validation and deploy
 TASK-042: descarte de visita vazia (`POST /internal/brain-message/visits/discard`) e espera de código de conta conhecida que não cai mais no LGPD: `docs/CHECKPOINT_retencao_visitas_portal.md`. Local, não deployado.
 
 TASK-082: listas longas — Portal com rolagem + busca (ponteiro do cartão, rota de opções, toque em linha carregada depois), WhatsApp com páginas de 8 + "Ver mais", limites no cadastro; mesclado no `main` local, sem deploy (API + worker primeiro): `docs/CHECKPOINT_listas_paginadas.md`.
+
+TASK-109 (local): ajuda de entrega, pausa por conversa e proteção do endereço do paciente no Portal. [Checkpoint](docs/CHECKPOINT_TASK109_ajuda_codigo_portal.md).

@@ -58,6 +58,7 @@ from secretaria.services.channel_sender import BrainMessageSender  # noqa: E402
 from secretaria.services.entitlements_client import EntitlementSummary  # noqa: E402
 from secretaria.services.message_status import meta_timestamp  # noqa: E402
 from secretaria.workers import tasks  # noqa: E402
+from tests.payments_support import FakeRedis  # noqa: E402
 
 KEY_HEADER = {"X-Internal-Api-Key": "test-internal-key"}
 PNID = "1234567890"
@@ -84,10 +85,11 @@ async def db():
     await engine.dispose()
 
 
-class _Queue:
+class _Queue(FakeRedis):
     """Stands in for both the arq pool (API) and ctx["redis"] (worker)."""
 
     def __init__(self) -> None:
+        super().__init__()
         self.jobs: list[tuple[str, tuple, dict]] = []
 
     async def enqueue_job(self, name, *args, **kwargs):

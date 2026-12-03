@@ -261,6 +261,49 @@ async def test_job_loads_rows_and_dispatches_to_registry(db, monkeypatch: pytest
     assert ctx.source == "flow"
 
 
+async def test_portal_job_retries_while_an_otp_turn_owns_the_conversation(db, monkeypatch):
+    from arq import Retry
+    from fakeredis.aioredis import FakeRedis
+
+    from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
+    from secretaria.services.portal_otp import OtpConversation
+
+    tenant, patient, appointment = await _make_appointment(db)
+    external_id = str(uuid4())
+    async with db() as session:
+        patient = await session.get(Patient, patient.id)
+        patient.channel = CHANNEL_BRAIN_MESSAGE
+        patient.external_id = external_id
+        await session.commit()
+
+    calls = []
+
+    async def fake_dispatch(summary, context):
+        calls.append(context.appointment.id)
+        # It must still own the conversation while the hooks are dispatched.
+        async with otp.turn_lock() as acquired:
+            assert not acquired
+
+    async def active_entitlement(tenant_id, redis):
+        return _summary()
+
+    monkeypatch.setattr(post_booking, "run_post_booking", fake_dispatch)
+    monkeypatch.setattr(post_booking, "get_entitlements", active_entitlement)
+    async with FakeRedis() as redis:
+        otp = OtpConversation(redis, tenant.id, external_id)
+        async with otp.turn_lock() as acquired:
+            assert acquired
+            with pytest.raises(Retry):
+                await post_booking.run_post_booking_hooks(
+                    {"redis": redis}, str(tenant.id), str(appointment.id)
+                )
+        assert calls == []
+        await post_booking.run_post_booking_hooks(
+            {"redis": redis}, str(tenant.id), str(appointment.id)
+        )
+        assert calls == [appointment.id]
+
+
 async def test_job_appointment_with_no_patient_passes_none(db, monkeypatch: pytest.MonkeyPatch):
     tenant, _patient, appointment = await _make_appointment(db, with_patient=False)
     captured: list[PostBookingContext] = []
