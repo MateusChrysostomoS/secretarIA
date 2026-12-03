@@ -9,6 +9,7 @@ POST  /tenants/me/calendar/appointments/{id}/message    - write to the patient (
 POST  /tenants/me/calendar/appointments/{id}/reschedule - reschedule + notify.
 POST  /tenants/me/calendar/appointments/{id}/edit       - Editar/Remarcar + notify (R7).
 POST  /tenants/me/calendar/blocks                      - block slot (no notification).
+POST  /tenants/me/calendar/blocks/all-professionals    - same block for every active doctor.
 PATCH /tenants/me/calendar/appointments/{id}/status    - mark attended / no-show / etc.
 
 Native agenda (founder's decision 2026-10-20): a clinic without Google is served by the
@@ -82,6 +83,7 @@ from secretaria.schemas.calendar import (
     AppointmentStatusUpdate,
     AppointmentWriteRead,
     AwaitingPaymentRead,
+    BlockAllCreate,
     BlockCreate,
     CalendarDepositRead,
     CalendarEventRead,
@@ -125,6 +127,12 @@ from secretaria.services.calendar import (
     build_event_description,
     is_event_not_found,
     overlaps_other_agenda,
+)
+from secretaria.services.clinic_blocks import (
+    BlockAllFailed,
+    BlockTarget,
+    block_all,
+    block_row,
 )
 from secretaria.services.event_notes import carried_notes, with_notes
 from secretaria.services.insurance_catalog import AppointmentPlan, load_appointment_plans
@@ -1422,24 +1430,69 @@ async def create_block(
         )
     except GoogleTokenRevokedError as exc:
         raise _reconnect_required("create_block") from exc
-    appt = Appointment(
-        tenant_id=tenant.id,
-        professional_id=professional_id,
-        google_calendar_source=_creation_origin(professional_id),
-        patient_id=None,
-        google_event_id=event.get("id", ""),
-        google_event_link=event.get("htmlLink"),
-        appointment_type="Bloqueado",
-        start_at=body.start,
-        end_at=body.end,
-        phone=None,
-        status=AppointmentStatus.SCHEDULED,
-    )
+    appt = block_row(tenant.id, professional_id, event, body.start, body.end)
     session.add(appt)
     await session.commit()
     await session.refresh(appt)
     logger.info("calendar_block_created", appointment_id=str(appt.id))
     return _appointment_read(appt)
+
+
+@router.post(
+    "/blocks/all-professionals",
+    response_model=list[AppointmentRead],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_block_for_everyone(
+    body: BlockAllCreate,
+    tenant: Tenant = Depends(get_current_tenant),
+    viewer: AgendaViewer = Depends(get_agenda_viewer),
+    session: AsyncSession = Depends(get_session),
+) -> list[AppointmentRead]:
+    """The same block for every active professional, all or nothing (services/clinic_blocks.py).
+
+    Its own route, not a flag on /blocks: a server without it must refuse, never take the request
+    for a block without a professional, which leaves every doctor's agenda open.
+    """
+    if viewer.restricted:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, _detail(*_CREATE_ON_OTHER_AGENDA))
+    roster = await list_active_professionals(session, tenant.id)
+    if not roster:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            _detail("no_professionals", "A clínica não tem profissionais ativos para bloquear."),
+        )
+    # Every agenda is resolved before the first one is written on.
+    targets = [
+        BlockTarget(p.id, p.name, await _calendar_for_professional(session, tenant, p.id))
+        for p in roster
+    ]
+    try:
+        rows = await block_all(
+            session,
+            tenant.id,
+            targets,
+            start=body.start,
+            end=body.end,
+            summary=body.summary,
+            description=body.description,
+        )
+    except BlockAllFailed as exc:
+        if exc.taken_back and isinstance(exc.__cause__, GoogleTokenRevokedError):
+            raise _reconnect_required("create_block_for_everyone") from exc
+        outcome = (
+            "Nenhuma agenda foi bloqueada; tente de novo em instantes."
+            if exc.taken_back
+            else "Confira a agenda: o bloqueio pode ter ficado em outro profissional."
+        )
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            _detail(
+                "block_all_failed", f"Não foi possível bloquear a agenda de {exc.name}. {outcome}"
+            ),
+        ) from exc
+    logger.info("calendar_block_created_for_everyone", professionals=len(rows))
+    return [_appointment_read(row) for row in rows]
 
 
 # ---------------------------------------------------------------------------

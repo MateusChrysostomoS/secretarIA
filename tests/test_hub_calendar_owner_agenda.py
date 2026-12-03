@@ -808,6 +808,116 @@ async def test_create_with_a_revoked_grant_asks_to_reconnect_and_writes_nothing(
     assert await _appointment_count(db, clinic) == 0
 
 
+# ---------------------------------------------------------------------------
+# Block every professional at once (TASK-112)
+# ---------------------------------------------------------------------------
+
+WHOLE_DAY = {"start": f"{DAY}T03:00:00+00:00", "end": "2027-03-16T03:00:00+00:00"}
+
+
+async def _block_all(client: AsyncClient, **extra):
+    return await client.post(
+        f"{CALENDAR}/blocks/all-professionals",
+        json={**WHOLE_DAY, "summary": "Bloqueado: Congresso", **extra},
+    )
+
+
+async def _add_professional(db, clinic, name: str, **fields) -> None:
+    async with db() as session:
+        session.add(Professional(id=uuid4(), tenant_id=clinic.tenant.id, name=name, **fields))
+        await session.commit()
+
+
+async def test_blocking_everyone_writes_one_block_on_each_active_doctors_agenda(
+    client: AsyncClient, db, clinic, google
+):
+    await _shared_account_clinic(db, clinic, google)
+    await _add_professional(db, clinic, "Dr. Antigo", is_active=False)
+
+    resp = await _block_all(client)
+
+    assert resp.status_code == 201, resp.text
+    rows = [await _row(db, read["id"]) for read in resp.json()]
+    assert [r.professional_id for r in rows] == [clinic.ana.id, clinic.bia.id]
+    assert {(r.appointment_type, r.google_calendar_source) for r in rows} == {
+        ("Bloqueado", "professional")
+    }
+    assert google.ids("cal-ana") == {rows[0].google_event_id}
+    assert google.ids("cal-bia") == {rows[1].google_event_id}
+    assert google.ids("cal-clinic") == set()
+    assert await _appointment_count(db, clinic) == 2
+    async with db() as session:
+        tenant = await session.get(Tenant, clinic.tenant.id)
+        for pro_id in (clinic.ana.id, clinic.bia.id):
+            pro = await session.get(Professional, pro_id)
+            agenda = await resolve_professional_calendar(session, tenant, pro)
+            for hour in (8, 18):  # any hour of that day, for either doctor's patients
+                assert await agenda.check_availability(_when(hour), _when(hour + 1))
+
+
+async def test_blocking_everyone_is_all_or_nothing(client: AsyncClient, db, clinic, google):
+    """Ana's agenda takes the block, Bia's refuses: Ana's is taken back and the answer says
+    whose agenda failed, so nobody believes the clinic is closed when half of it is open."""
+    await _per_professional_clinic(db, clinic, google)
+    google.down.add("tok-clinic")
+
+    resp = await _block_all(client)
+
+    assert resp.status_code == 502
+    detail = resp.json()["detail"]
+    assert detail["code"] == "block_all_failed"
+    assert "Dra. Bia" in detail["message"] and "Nenhuma agenda foi bloqueada" in detail["message"]
+    assert google.where("insert") == ["cal-ana-own"]  # it did get there first
+    assert google.ids("cal-ana-own") == set()
+    assert await _appointment_count(db, clinic) == 0
+
+
+async def test_a_block_that_could_not_be_taken_back_is_admitted(
+    client: AsyncClient, db, clinic, google, monkeypatch
+):
+    await _per_professional_clinic(db, clinic, google)
+    google.down.add("tok-clinic")
+
+    async def _refuse(self, event_id):
+        raise CalendarUnavailableError("down")
+
+    monkeypatch.setattr(CalendarService, "cancel_event", _refuse)
+
+    resp = await _block_all(client)
+
+    assert resp.status_code == 502
+    message = resp.json()["detail"]["message"]
+    assert "Nenhuma agenda foi bloqueada" not in message and "Confira a agenda" in message
+
+
+async def test_blocking_everyone_with_a_revoked_grant_asks_to_reconnect_and_leaves_nothing(
+    client: AsyncClient, db, clinic, google
+):
+    await _per_professional_clinic(db, clinic, google)
+    google.revoked.add("tok-clinic")
+
+    resp = await _block_all(client)
+
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == RECONNECT
+    assert google.ids("cal-ana-own") == set()
+    assert await _appointment_count(db, clinic) == 0
+
+
+async def test_a_doctor_restricted_to_his_agenda_cannot_block_everyone(
+    client: AsyncClient, db, clinic, google
+):
+    await _shared_account_clinic(db, clinic, google)
+    view_as(AgendaViewer("own", clinic.ana.id))
+
+    resp = await _block_all(client)
+
+    assert resp.status_code == 403
+    assert resp.json()["detail"]["code"] == "professional_not_allowed"
+    assert google.calls == []
+    assert await _appointment_count(db, clinic) == 0
+
+
 async def test_cancel_with_a_revoked_grant_asks_to_reconnect_and_changes_nothing(
     client: AsyncClient, db, clinic, google
 ):
