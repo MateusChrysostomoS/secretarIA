@@ -517,6 +517,22 @@ async def test_a_taken_time_is_refused_until_the_clinic_insists(client, db, acti
     assert forced.status_code == 201, forced.text
 
 
+@pytest.mark.parametrize("days_ahead", [200, 365, 730])
+async def test_the_clinic_books_as_far_ahead_as_the_form_goes(
+    client, db, acting, brain, days_ahead
+):
+    """The patient's own flow looks 180 days ahead; the clinic's form offers two years. A far day
+    is booked with the same care: what is already there is still refused."""
+    world = await _world(db, acting)
+    far = (tomorrow_at(10) + timedelta(days=days_ahead - 1)).isoformat()
+
+    booked = await _post(client, world, _person(brain), start=far)
+
+    assert booked.status_code == 201, booked.text
+    taken = await _post(client, world, _person(brain, "Rui"), start=far)
+    assert (taken.status_code, taken.json()["detail"]["code"]) == (409, "slot_unavailable")
+
+
 async def test_the_doctors_hours_are_respected_until_the_clinic_insists(
     client, db, acting, brain
 ):
