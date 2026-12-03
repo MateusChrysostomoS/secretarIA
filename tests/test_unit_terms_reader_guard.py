@@ -137,6 +137,13 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     ("services/staff_appointment_edit.py", "_resolve_target"): (
         "D6: resolve_entry_at_unit's own duration, else the service base as before"
     ),
+    ("services/staff_consultation.py", "consultation_terms"): (
+        "TASK-112: ResolvedTerms of resolve_entry_at_unit at the chosen unit"
+    ),
+    ("services/staff_consultation.py", "end_of"): "ConsultationTerms, already resolved (above)",
+    ("api/hub/consultations.py", "consultation_terms"): (
+        "ConsultationTerms, already resolved by staff_consultation.consultation_terms"
+    ),
     # TASK-085 R (D-R1): `_own_price` / `_unit_reprices` are gone - every money change goes
     # through the engine, which prices the unit itself (service_change._price_cents).
     ("services/tenant_config.py", "_runtime_appointment_type"): (
