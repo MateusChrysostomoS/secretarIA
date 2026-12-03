@@ -517,6 +517,30 @@ async def test_a_taken_time_is_refused_until_the_clinic_insists(client, db, acti
     assert forced.status_code == 201, forced.text
 
 
+async def test_the_doctors_hours_are_respected_until_the_clinic_insists(
+    client, db, acting, brain
+):
+    """Seen in the browser: 12:00 was booked over lunch and 9:00 refused (hours read in UTC)."""
+    world = await _world(db, acting)
+    async with db() as session:
+        ana = await session.get(Professional, world.ana.id)
+        day = [{"start": "08:00", "end": "12:00"}, {"start": "14:00", "end": "18:00"}]
+        ana.business_hours = {
+            name: day
+            for name in (
+                "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"
+            )
+        }
+        await session.commit()
+    lunch = tomorrow_at(12).isoformat()
+    refused = await _post(client, world, _person(brain), start=lunch)
+    assert (refused.status_code, refused.json()["detail"]["code"]) == (409, "slot_unavailable")
+    morning = tomorrow_at(9).isoformat()
+    assert (await _post(client, world, _person(brain), start=morning)).status_code == 201
+    forced = await _post(client, world, _person(brain), start=lunch, allow_overlap=True)
+    assert forced.status_code == 201, forced.text
+
+
 async def test_a_past_consultation_can_still_be_recorded_on_purpose(client, db, acting, brain):
     """The clinic registers a "Primeira Consulta" that already happened."""
     world = await _world(db, acting)

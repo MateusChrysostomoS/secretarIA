@@ -1463,7 +1463,9 @@ class CalendarService:
         edited, so an appointment never "conflicts" with itself. Raises
         `CalendarUnavailableError` like the other reads.
         """
-        start_dt, end_dt = self._ensure_tz(start), self._ensure_tz(end)
+        # On the clinic's clock: the hours are read off it, and the console's times arrive in UTC.
+        start_dt = self._ensure_tz(start).astimezone(self._tz)
+        end_dt = self._ensure_tz(end).astimezone(self._tz)
         if start_dt <= datetime.now(self._tz):
             return False
         windows = self._windows_for_day(start_dt, 8, 18)

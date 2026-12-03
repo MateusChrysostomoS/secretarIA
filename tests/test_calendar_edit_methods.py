@@ -9,7 +9,7 @@ os.environ.setdefault("META_ACCESS_TOKEN", "test-access-token")
 os.environ.setdefault("META_PHONE_NUMBER_ID", "1234567890")
 os.environ.setdefault("ENCRYPTION_KEY", "gBSpATEZoI21UX0_59nHvxdUDJ4drCttg2RAEaPJc1w=")
 
-from datetime import datetime, timedelta  # noqa: E402
+from datetime import UTC, datetime, timedelta  # noqa: E402
 
 from secretaria.services.calendar import CalendarService  # noqa: E402
 
@@ -103,6 +103,19 @@ async def test_outside_the_business_hours_or_in_the_past_is_not_free():
     assert await _free(service, [], _tomorrow_at(service, 7)) is False
     assert await _free(service, [], _tomorrow_at(service, 17, 30)) is False  # ends after 18:00
     assert await _free(service, [], datetime.now(service.tzinfo) - timedelta(hours=1)) is False
+
+
+async def test_the_hours_are_the_clinics_clock_whatever_zone_the_time_comes_in():
+    """The console sends UTC: 10:00 at the clinic is 13:00 there, and must mean the same."""
+    service = _service()
+    service._business_hours = {
+        day: [{"start": "08:00", "end": "12:00"}, {"start": "14:00", "end": "18:00"}]
+        for day in ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+    }
+    for hour, free in ((8, True), (9, True), (12, False), (13, False), (17, True), (19, False)):
+        start = _tomorrow_at(service, hour)
+        assert await _free(service, [], start) is free
+        assert await _free(service, [], start.astimezone(UTC)) is free
 
 
 async def test_a_busy_event_blocks_unless_it_is_the_one_being_edited():
