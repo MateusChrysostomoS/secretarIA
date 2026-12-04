@@ -265,22 +265,31 @@ class AppointmentCreate(BaseModel):
     service_id: UUID | None = None
 
 
-class BlockAllCreate(BaseModel):
-    """POST /blocks/all-professionals — the same block on every active professional's agenda."""
-
+class BlockWindow(BaseModel):
     start: datetime
     end: datetime
+
+
+class _BlockFields(BaseModel):
     summary: str = Field(default="Bloqueado", min_length=1, max_length=500)
     description: str = ""
-
-
-class BlockCreate(BlockAllCreate):
-    """POST /blocks — block a time slot without patient notification."""
-
     # TASK-044 R7 (owner 2026-10-09): whose agenda the new row belongs to. A viewer
     # restricted to his own agenda may omit it (= his own) or send his own; a
     # clinic-wide viewer may name any active professional of the clinic or none.
     professional_id: UUID | None = None
+
+
+class BlockCreate(_BlockFields, BlockWindow):
+    """POST /blocks — block a time slot without patient notification."""
+
+
+class BlockBatchCreate(_BlockFields):
+    """POST /blocks/batch — the same block on several days, for one professional or for everyone."""
+
+    # A month at a time: each one is an event written on each agenda while the request waits.
+    windows: list[BlockWindow] = Field(min_length=1, max_length=31)
+    # Every active professional, instead of `professional_id`.
+    everyone: bool = False
 
 
 class BlockRemove(BaseModel):

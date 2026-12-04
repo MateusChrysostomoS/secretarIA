@@ -82,12 +82,14 @@ antes da primeira entrada.
 trocas com sinal. No navegador, com dados sintéticos: criar, recusar, insistir, Sim, Não, repetir até responder, e outra
 clínica sem a pergunta. **Só por teste automático:** consulta para outra pessoa, WhatsApp e Google Agenda.
 
-### Bloquear todos os profissionais
+### Bloquear vários dias e todos os profissionais
 
-`POST /tenants/me/calendar/blocks/all-professionals` (`services/clinic_blocks.py`): um bloqueio em cada agenda ativa,
-tudo ou nada. Uma agenda recusou: as já escritas são desfeitas e a resposta (502 `block_all_failed`) diz de quem foi; se
+`POST /tenants/me/calendar/blocks/batch` (`services/clinic_blocks.py`) com `windows` (1 a 31), `professional_id` ou
+`everyone`: um bloqueio por dia em cada agenda, tudo ou nada. As agendas são escritas ao mesmo tempo, cada uma um dia por
+vez. Uma recusou: as outras param, o já escrito é desfeito e a resposta (502 `block_all_failed`) diz de quem foi; se
 alguma não pôde ser desfeita, diz para conferir a agenda. Rota própria de propósito: um servidor antigo responde 404 em vez
-de ignorar o campo e bloquear só a agenda da clínica. Quem só vê a própria agenda recebe 403. Consultas já marcadas ficam.
+de bloquear só um dia ou só a agenda da clínica. Quem só vê a própria agenda recebe 403 ao pedir todos ou outro
+profissional. Consultas já marcadas ficam.
 Testes em `tests/test_hub_calendar_owner_agenda.py`.
 
 ### Remover bloqueio

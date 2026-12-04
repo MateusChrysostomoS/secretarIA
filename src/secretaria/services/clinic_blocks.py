@@ -1,12 +1,14 @@
 """The clinic's BLOCK: a window nobody is booked in, and a row with no patient (TASK-112).
 
 One block lives on one agenda, because a professional's patients are offered only what HIS agenda
-has free. Blocking everyone is therefore one block per professional, all or nothing: a clinic told
-"closed" while one agenda stayed open would only find out from the patient at the door.
+has free. Blocking everyone, or several days, is therefore one block per professional and day, all
+or nothing: a clinic told "closed" while one agenda or day stayed open would only find out from the
+patient at the door.
 """
 
+import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -24,20 +26,22 @@ from secretaria.services.appointment_status import SOURCE_HUB, log_status_transi
 
 logger = get_logger(__name__)
 
+Window = tuple[datetime, datetime]
+
 
 @dataclass(frozen=True)
 class BlockTarget:
     """Whose agenda takes a block, and that agenda. `professional_id` None = the clinic's own."""
 
     professional_id: UUID | None
-    name: str
+    name: str | None
     calendar: Any
 
 
 class BlockAllFailed(Exception):
     """One agenda refused, so none is blocked; the refusal itself is `__cause__`."""
 
-    def __init__(self, name: str, *, taken_back: bool) -> None:
+    def __init__(self, name: str | None, *, taken_back: bool) -> None:
         super().__init__("block_all_failed")
         self.name = name
         # False: an agenda that had already taken the block would not give it back.
@@ -64,54 +68,85 @@ def block_row(
     )
 
 
-async def _take_back(written: list[tuple[BlockTarget, dict]]) -> bool:
-    """Undo every event already written; True when none was left behind."""
+@dataclass
+class _Written:
+    """What one agenda took, in the order of the windows asked for."""
+
+    target: BlockTarget
+    events: list[tuple[Window, dict]] = field(default_factory=list)
+    refusal: Exception | None = None
+
+
+async def _take_back(written: _Written) -> bool:
+    """Undo every event already written on one agenda; True when none was left behind."""
     clean = True
-    for target, event in written:
+    for _, event in written.events:
         try:
-            await target.calendar.cancel_event(event.get("id", ""))
+            await written.target.calendar.cancel_event(event.get("id", ""))
         except Exception as exc:  # noqa: BLE001 - the first failure is what the caller raises
             clean = False
             logger.error(
                 "block_all_event_orphaned",
-                professional_id=str(target.professional_id),
+                professional_id=str(written.target.professional_id),
                 error_type=type(exc).__name__,
             )
     return clean
+
+
+async def _take_all_back(agendas: list[_Written]) -> bool:
+    return all(await asyncio.gather(*(_take_back(w) for w in agendas)))
 
 
 async def block_all(
     session: AsyncSession,
     tenant_id: UUID,
     targets: list[BlockTarget],
+    windows: list[Window],
     *,
-    start: datetime,
-    end: datetime,
     summary: str,
     description: str,
 ) -> list[Appointment]:
-    """The same block on every agenda of `targets`. Commits. Raises with no row written."""
-    written: list[tuple[BlockTarget, dict]] = []
-    for target in targets:
-        try:
-            event = await target.calendar.create_event(
-                start=start, end=end, summary=summary, description=description
-            )
-        except Exception as exc:
-            logger.warning(
-                "block_all_refused",
-                professional_id=str(target.professional_id),
-                error_type=type(exc).__name__,
-            )
-            raise BlockAllFailed(target.name, taken_back=await _take_back(written)) from exc
-        written.append((target, event))
-    rows = [block_row(tenant_id, t.professional_id, event, start, end) for t, event in written]
+    """Every window of `windows` on every agenda of `targets`, or nothing. Commits.
+
+    The agendas are written side by side, each one window at a time: a month for a whole clinic
+    would otherwise outlast the request.
+    """
+    agendas = [_Written(target) for target in targets]
+
+    async def _write(written: _Written) -> None:
+        for start, end in windows:
+            if any(w.refusal for w in agendas):
+                return  # all of it is going to be undone
+            try:
+                event = await written.target.calendar.create_event(
+                    start=start, end=end, summary=summary, description=description
+                )
+            except Exception as exc:  # noqa: BLE001 - raised below, once every agenda has stopped
+                logger.warning(
+                    "block_all_refused",
+                    professional_id=str(written.target.professional_id),
+                    error_type=type(exc).__name__,
+                )
+                written.refusal = exc
+                return
+            written.events.append(((start, end), event))
+
+    await asyncio.gather(*(_write(w) for w in agendas))
+    refused = next((w for w in agendas if w.refusal), None)
+    if refused is not None:
+        taken_back = await _take_all_back(agendas)
+        raise BlockAllFailed(refused.target.name, taken_back=taken_back) from refused.refusal
+    rows = [
+        block_row(tenant_id, w.target.professional_id, event, start, end)
+        for w in agendas
+        for (start, end), event in w.events
+    ]
     session.add_all(rows)
     try:
         await session.commit()
     except Exception:
         await session.rollback()
-        await _take_back(written)
+        await _take_all_back(agendas)
         raise
     for row in rows:
         await session.refresh(row)

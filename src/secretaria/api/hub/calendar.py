@@ -9,7 +9,7 @@ POST  /tenants/me/calendar/appointments/{id}/message    - write to the patient (
 POST  /tenants/me/calendar/appointments/{id}/reschedule - reschedule + notify.
 POST  /tenants/me/calendar/appointments/{id}/edit       - Editar/Remarcar + notify (R7).
 POST  /tenants/me/calendar/blocks                      - block slot (no notification).
-POST  /tenants/me/calendar/blocks/all-professionals    - same block for every active doctor.
+POST  /tenants/me/calendar/blocks/batch                - several days and/or every active doctor.
 POST  /tenants/me/calendar/blocks/remove               - remove a block (no notification).
 PATCH /tenants/me/calendar/appointments/{id}/status    - mark attended / no-show / etc.
 
@@ -84,7 +84,7 @@ from secretaria.schemas.calendar import (
     AppointmentStatusUpdate,
     AppointmentWriteRead,
     AwaitingPaymentRead,
-    BlockAllCreate,
+    BlockBatchCreate,
     BlockCreate,
     BlockRemove,
     CalendarDepositRead,
@@ -1442,22 +1442,22 @@ async def create_block(
     return _appointment_read(appt)
 
 
-@router.post(
-    "/blocks/all-professionals",
-    response_model=list[AppointmentRead],
-    status_code=status.HTTP_201_CREATED,
-)
-async def create_block_for_everyone(
-    body: BlockAllCreate,
-    tenant: Tenant = Depends(get_current_tenant),
-    viewer: AgendaViewer = Depends(get_agenda_viewer),
-    session: AsyncSession = Depends(get_session),
-) -> list[AppointmentRead]:
-    """The same block for every active professional, all or nothing (services/clinic_blocks.py).
-
-    Its own route, not a flag on /blocks: a server without it must refuse, never take the request
-    for a block without a professional, which leaves every doctor's agenda open.
-    """
+async def _block_targets(
+    session: AsyncSession, tenant: Tenant, viewer: AgendaViewer, body: BlockBatchCreate
+) -> list[BlockTarget]:
+    """Whose agendas a batch goes on. Every one is resolved before the first is written on."""
+    if not body.everyone:
+        pro_id = await _creation_professional(session, tenant, viewer, body.professional_id)
+        name = None
+        if pro_id is not None:
+            name = await session.scalar(
+                select(Professional.name).where(
+                    Professional.id == pro_id, Professional.tenant_id == tenant.id
+                )
+            )
+        return [
+            BlockTarget(pro_id, name, await _calendar_for_professional(session, tenant, pro_id))
+        ]
     if viewer.restricted:
         raise HTTPException(status.HTTP_403_FORBIDDEN, _detail(*_CREATE_ON_OTHER_AGENDA))
     roster = await list_active_professionals(session, tenant.id)
@@ -1466,36 +1466,52 @@ async def create_block_for_everyone(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             _detail("no_professionals", "A clínica não tem profissionais ativos para bloquear."),
         )
-    # Every agenda is resolved before the first one is written on.
-    targets = [
+    return [
         BlockTarget(p.id, p.name, await _calendar_for_professional(session, tenant, p.id))
         for p in roster
     ]
+
+
+@router.post(
+    "/blocks/batch",
+    response_model=list[AppointmentRead],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_block_batch(
+    body: BlockBatchCreate,
+    tenant: Tenant = Depends(get_current_tenant),
+    viewer: AgendaViewer = Depends(get_agenda_viewer),
+    session: AsyncSession = Depends(get_session),
+) -> list[AppointmentRead]:
+    """Several days and/or every professional, all or nothing (services/clinic_blocks.py).
+
+    Its own route, not fields on /blocks: a server without it must refuse, never ignore them and
+    block one day, or the clinic's agenda alone, which leaves every doctor's open.
+    """
+    targets = await _block_targets(session, tenant, viewer, body)
     try:
         rows = await block_all(
             session,
             tenant.id,
             targets,
-            start=body.start,
-            end=body.end,
+            [(w.start, w.end) for w in body.windows],
             summary=body.summary,
             description=body.description,
         )
     except BlockAllFailed as exc:
         if exc.taken_back and isinstance(exc.__cause__, GoogleTokenRevokedError):
-            raise _reconnect_required("create_block_for_everyone") from exc
+            raise _reconnect_required("create_block_batch") from exc
+        whose = f"de {exc.name}" if exc.name else "da clínica"
         outcome = (
-            "Nenhuma agenda foi bloqueada; tente de novo em instantes."
+            "Nada foi bloqueado; tente de novo em instantes."
             if exc.taken_back
-            else "Confira a agenda: o bloqueio pode ter ficado em outro profissional."
+            else "Confira a agenda: algum bloqueio pode ter ficado."
         )
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY,
-            _detail(
-                "block_all_failed", f"Não foi possível bloquear a agenda de {exc.name}. {outcome}"
-            ),
+            _detail("block_all_failed", f"Não foi possível bloquear a agenda {whose}. {outcome}"),
         ) from exc
-    logger.info("calendar_block_created_for_everyone", professionals=len(rows))
+    logger.info("calendar_block_batch_created", agendas=len(targets), days=len(body.windows))
     return [_appointment_read(row) for row in rows]
 
 

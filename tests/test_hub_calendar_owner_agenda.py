@@ -809,17 +809,25 @@ async def test_create_with_a_revoked_grant_asks_to_reconnect_and_writes_nothing(
 
 
 # ---------------------------------------------------------------------------
-# Block every professional at once (TASK-112)
+# Block several days and/or every professional at once (TASK-112)
 # ---------------------------------------------------------------------------
 
 WHOLE_DAY = {"start": f"{DAY}T03:00:00+00:00", "end": "2027-03-16T03:00:00+00:00"}
 
 
-async def _block_all(client: AsyncClient, **extra):
+async def _block_batch(client: AsyncClient, *windows: dict, **extra):
     return await client.post(
-        f"{CALENDAR}/blocks/all-professionals",
-        json={**WHOLE_DAY, "summary": "Bloqueado: Congresso", **extra},
+        f"{CALENDAR}/blocks/batch",
+        json={"windows": list(windows), "summary": "Bloqueado: Congresso", **extra},
     )
+
+
+async def _block_all(client: AsyncClient):
+    return await _block_batch(client, WHOLE_DAY, everyone=True)
+
+
+def _noon(day: str) -> dict:
+    return {"start": f"{day}T15:00:00+00:00", "end": f"{day}T16:00:00+00:00"}
 
 
 async def _add_professional(db, clinic, name: str, **fields) -> None:
@@ -866,7 +874,7 @@ async def test_blocking_everyone_is_all_or_nothing(client: AsyncClient, db, clin
     assert resp.status_code == 502
     detail = resp.json()["detail"]
     assert detail["code"] == "block_all_failed"
-    assert "Dra. Bia" in detail["message"] and "Nenhuma agenda foi bloqueada" in detail["message"]
+    assert "Dra. Bia" in detail["message"] and "Nada foi bloqueado" in detail["message"]
     assert google.where("insert") == ["cal-ana-own"]  # it did get there first
     assert google.ids("cal-ana-own") == set()
     assert await _appointment_count(db, clinic) == 0
@@ -887,7 +895,7 @@ async def test_a_block_that_could_not_be_taken_back_is_admitted(
 
     assert resp.status_code == 502
     message = resp.json()["detail"]["message"]
-    assert "Nenhuma agenda foi bloqueada" not in message and "Confira a agenda" in message
+    assert "Nada foi bloqueado" not in message and "Confira a agenda" in message
 
 
 async def test_blocking_everyone_with_a_revoked_grant_asks_to_reconnect_and_leaves_nothing(
@@ -916,6 +924,87 @@ async def test_a_doctor_restricted_to_his_agenda_cannot_block_everyone(
     assert resp.json()["detail"]["code"] == "professional_not_allowed"
     assert google.calls == []
     assert await _appointment_count(db, clinic) == 0
+
+
+async def test_several_days_at_once_are_one_block_a_day_on_the_chosen_doctors_agenda(
+    client: AsyncClient, db, clinic, google
+):
+    await _shared_account_clinic(db, clinic, google)
+    days = ["2027-03-15", "2027-03-17", "2027-04-02"]  # not in a row, and across months
+
+    resp = await _block_batch(
+        client, *(_noon(day) for day in days), professional_id=str(clinic.ana.id)
+    )
+
+    assert resp.status_code == 201, resp.text
+    rows = [await _row(db, read["id"]) for read in resp.json()]
+    assert [r.start_at.date().isoformat() for r in rows] == days
+    assert {(r.professional_id, r.appointment_type) for r in rows} == {
+        (clinic.ana.id, "Bloqueado")
+    }
+    assert google.ids("cal-ana") == {r.google_event_id for r in rows}
+    assert google.ids("cal-bia") == google.ids("cal-clinic") == set()
+
+
+async def test_several_days_for_everyone_block_every_day_on_every_agenda(
+    client: AsyncClient, db, clinic, google
+):
+    await _shared_account_clinic(db, clinic, google)
+
+    resp = await _block_batch(client, _noon("2027-03-15"), _noon("2027-03-16"), everyone=True)
+
+    assert resp.status_code == 201, resp.text
+    assert len(google.ids("cal-ana")) == len(google.ids("cal-bia")) == 2
+    assert await _appointment_count(db, clinic) == 4
+
+
+async def test_a_day_that_fails_takes_the_other_days_back(
+    client: AsyncClient, db, clinic, google, monkeypatch
+):
+    await _shared_account_clinic(db, clinic, google)
+    real = CalendarService.create_event
+
+    async def _second_day_fails(self, start, end, summary, description="", *args, **kwargs):
+        if start.day == 16:
+            raise CalendarUnavailableError("down")
+        return await real(self, start, end, summary, description, *args, **kwargs)
+
+    monkeypatch.setattr(CalendarService, "create_event", _second_day_fails)
+
+    resp = await _block_batch(
+        client, _noon("2027-03-15"), _noon("2027-03-16"), professional_id=str(clinic.ana.id)
+    )
+
+    assert resp.status_code == 502
+    detail = resp.json()["detail"]
+    assert detail["code"] == "block_all_failed"
+    assert "Dra. Ana" in detail["message"] and "Nada foi bloqueado" in detail["message"]
+    assert google.where("insert") == ["cal-ana"]
+    assert google.ids("cal-ana") == set()
+    assert await _appointment_count(db, clinic) == 0
+
+
+async def test_a_restricted_doctor_blocks_several_days_of_his_own_agenda_only(
+    client: AsyncClient, db, clinic, google
+):
+    await _shared_account_clinic(db, clinic, google)
+    view_as(AgendaViewer("own", clinic.ana.id))
+    days = (_noon("2027-03-15"), _noon("2027-03-16"))
+
+    other = await _block_batch(client, *days, professional_id=str(clinic.bia.id))
+    assert other.status_code == 403 and google.calls == []
+
+    assert (await _block_batch(client, *days)).status_code == 201
+    assert len(google.ids("cal-ana")) == 2 and google.ids("cal-bia") == set()
+
+
+async def test_a_batch_without_days_or_with_too_many_is_refused(
+    client: AsyncClient, db, clinic, google
+):
+    await _shared_account_clinic(db, clinic, google)
+    for windows in ([], [_noon("2027-03-15")] * 32):
+        assert (await _block_batch(client, *windows, everyone=True)).status_code == 422
+    assert google.calls == []
 
 
 # ---------------------------------------------------------------------------
