@@ -5,8 +5,9 @@ has free. Blocking everyone is therefore one block per professional, all or noth
 "closed" while one agenda stayed open would only find out from the patient at the door.
 """
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -19,6 +20,7 @@ from secretaria.services.appointment_calendar_origin import (
     CALENDAR_SOURCE_CLINIC,
     CALENDAR_SOURCE_PROFESSIONAL,
 )
+from secretaria.services.appointment_status import SOURCE_HUB, log_status_transition
 
 logger = get_logger(__name__)
 
@@ -114,3 +116,48 @@ async def block_all(
     for row in rows:
         await session.refresh(row)
     return rows
+
+
+def is_block(appt: Appointment) -> bool:
+    """A window the clinic closed: never a consultation, which has a patient to warn."""
+    return appt.appointment_type == BLOCK_APPOINTMENT_TYPE and appt.patient_id is None
+
+
+async def remove_blocks(
+    session: AsyncSession,
+    rows: list[Appointment],
+    delete_event: Callable[[Appointment], Awaitable[None]],
+) -> list[tuple[Appointment, Exception]]:
+    """Free the agenda of each block of `rows`; returns the ones that would not be freed.
+
+    Commits one by one, unlike `block_all`: an agenda that was freed stays freed and its row says
+    so, and asking again (the removed rows are skipped) only touches what is left.
+    """
+    failed: list[tuple[Appointment, Exception]] = []
+    for row in rows:
+        if row.status == AppointmentStatus.CANCELLED:
+            continue
+        try:
+            if row.google_event_id:
+                await delete_event(row)
+        except Exception as exc:  # noqa: BLE001 - every other agenda still gets its turn
+            logger.warning(
+                "block_remove_refused",
+                appointment_id=str(row.id),
+                error_type=type(exc).__name__,
+            )
+            failed.append((row, exc))
+            continue
+        previous = row.status
+        row.status = AppointmentStatus.CANCELLED
+        row.updated_at = datetime.now(UTC)
+        log_status_transition(
+            appointment_id=row.id,
+            tenant_id=row.tenant_id,
+            old_status=previous,
+            new_status=AppointmentStatus.CANCELLED,
+            source=SOURCE_HUB,
+            idempotency_key=f"block_remove:{row.id}",
+        )
+        await session.commit()
+    return failed

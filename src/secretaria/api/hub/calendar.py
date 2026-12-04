@@ -10,6 +10,7 @@ POST  /tenants/me/calendar/appointments/{id}/reschedule - reschedule + notify.
 POST  /tenants/me/calendar/appointments/{id}/edit       - Editar/Remarcar + notify (R7).
 POST  /tenants/me/calendar/blocks                      - block slot (no notification).
 POST  /tenants/me/calendar/blocks/all-professionals    - same block for every active doctor.
+POST  /tenants/me/calendar/blocks/remove               - remove a block (no notification).
 PATCH /tenants/me/calendar/appointments/{id}/status    - mark attended / no-show / etc.
 
 Native agenda (founder's decision 2026-10-20): a clinic without Google is served by the
@@ -85,6 +86,7 @@ from secretaria.schemas.calendar import (
     AwaitingPaymentRead,
     BlockAllCreate,
     BlockCreate,
+    BlockRemove,
     CalendarDepositRead,
     CalendarEventRead,
     CalendarInsurancePlanRead,
@@ -133,6 +135,8 @@ from secretaria.services.clinic_blocks import (
     BlockTarget,
     block_all,
     block_row,
+    is_block,
+    remove_blocks,
 )
 from secretaria.services.event_notes import carried_notes, with_notes
 from secretaria.services.insurance_catalog import AppointmentPlan, load_appointment_plans
@@ -1492,6 +1496,53 @@ async def create_block_for_everyone(
             ),
         ) from exc
     logger.info("calendar_block_created_for_everyone", professionals=len(rows))
+    return [_appointment_read(row) for row in rows]
+
+
+@router.post("/blocks/remove", response_model=list[AppointmentRead])
+async def remove_block(
+    body: BlockRemove,
+    tenant: Tenant = Depends(get_current_tenant),
+    viewer: AgendaViewer = Depends(get_agenda_viewer),
+    session: AsyncSession = Depends(get_session),
+) -> list[AppointmentRead]:
+    """Remove a block from every agenda it is on; the time is offered to patients again.
+
+    Not /cancel: that one writes to a patient. Everything is checked before the first agenda is
+    touched, so one id that is not a block (or not visible to the viewer) removes nothing.
+    """
+    rows = [
+        await _get_appointment(session, tenant, str(appt_id), viewer)
+        for appt_id in dict.fromkeys(body.appointment_ids)
+    ]
+    if not all(is_block(row) for row in rows):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            _detail("not_a_block", "Este horário é de uma consulta, não é um bloqueio."),
+        )
+
+    async def _delete(row: Appointment) -> None:
+        await _delete_owned_event(session, tenant, row, "remove_block")
+
+    failed = await remove_blocks(session, rows, _delete)
+    if failed:
+        some_removed = len(failed) < len(rows)
+        if not some_removed and all(isinstance(e, GoogleTokenRevokedError) for _, e in failed):
+            raise _reconnect_required("remove_block")
+        names = ", ".join(
+            [await _professional_name(session, tenant, row) or "agenda da clínica"
+             for row, _ in failed]
+        )
+        outcome = "Nas outras agendas ele já foi removido. " if some_removed else ""
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            _detail(
+                "block_remove_failed",
+                f"Não foi possível remover o bloqueio de: {names}. "
+                f"{outcome}Tente de novo em instantes.",
+            ),
+        )
+    logger.info("calendar_block_removed", agendas=len(rows))
     return [_appointment_read(row) for row in rows]
 
 

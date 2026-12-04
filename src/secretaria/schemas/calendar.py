@@ -283,6 +283,13 @@ class BlockCreate(BlockAllCreate):
     professional_id: UUID | None = None
 
 
+class BlockRemove(BaseModel):
+    """POST /blocks/remove — every row of one block: the console draws a block that several
+    professionals share as a single one."""
+
+    appointment_ids: list[UUID] = Field(min_length=1, max_length=200)
+
+
 class AppointmentCancel(BaseModel):
     """POST /appointments/{id}/cancel.
 

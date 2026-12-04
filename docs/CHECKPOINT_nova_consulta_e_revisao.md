@@ -90,6 +90,13 @@ alguma não pôde ser desfeita, diz para conferir a agenda. Rota própria de pro
 de ignorar o campo e bloquear só a agenda da clínica. Quem só vê a própria agenda recebe 403. Consultas já marcadas ficam.
 Testes em `tests/test_hub_calendar_owner_agenda.py`.
 
+### Remover bloqueio
+
+`POST /tenants/me/calendar/blocks/remove` com `{appointment_ids}` (`clinic_blocks.remove_blocks`): apaga o evento de cada
+agenda e marca a linha como cancelada, sem avisar ninguém. Antes de tocar em qualquer agenda confere todos os ids: de outra
+clínica ou fora da visão de quem pede, 404; de consulta, 409 `not_a_block`. Não é tudo ou nada: cada agenda liberada fica
+liberada, a resposta (502 `block_remove_failed`) diz de quem falhou e repetir o pedido só mexe no que sobrou.
+
 ## 7. Pendências
 
 - Entre o deploy da brain-api e o do worker, um aceite pode não ser repassado e ser pedido de novo em outra clínica: manter

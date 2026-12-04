@@ -918,6 +918,165 @@ async def test_a_doctor_restricted_to_his_agenda_cannot_block_everyone(
     assert await _appointment_count(db, clinic) == 0
 
 
+# ---------------------------------------------------------------------------
+# Remove a block, of one agenda or of several at once (TASK-112)
+# ---------------------------------------------------------------------------
+
+
+async def _blocked_everywhere(client: AsyncClient) -> list[str]:
+    resp = await _block_all(client)
+    assert resp.status_code == 201, resp.text
+    return [read["id"] for read in resp.json()]
+
+
+async def _remove(client: AsyncClient, *ids):
+    return await client.post(
+        f"{CALENDAR}/blocks/remove", json={"appointment_ids": [str(i) for i in ids]}
+    )
+
+
+async def _statuses(db, ids) -> list[AppointmentStatus]:
+    return [(await _row(db, i)).status for i in ids]
+
+
+async def test_removing_a_block_frees_every_agenda_it_was_on(
+    client: AsyncClient, db, clinic, google
+):
+    await _shared_account_clinic(db, clinic, google)
+    ids = await _blocked_everywhere(client)
+
+    resp = await _remove(client, *ids)
+
+    assert resp.status_code == 200, resp.text
+    assert sorted(read["id"] for read in resp.json()) == sorted(ids)
+    assert google.ids("cal-ana") == google.ids("cal-bia") == set()
+    assert await _statuses(db, ids) == [AppointmentStatus.CANCELLED] * 2
+    async with db() as session:
+        tenant = await session.get(Tenant, clinic.tenant.id)
+        ana = await session.get(Professional, clinic.ana.id)
+        agenda = await resolve_professional_calendar(session, tenant, ana)
+        assert not await agenda.check_availability(_when(10), _when(11))
+
+
+async def test_removing_one_doctors_block_leaves_the_others_alone(
+    client: AsyncClient, db, clinic, google
+):
+    await _shared_account_clinic(db, clinic, google)
+    ana_block, bia_block = await _blocked_everywhere(client)
+
+    assert (await _remove(client, ana_block)).status_code == 200
+
+    assert google.ids("cal-ana") == set()
+    assert google.ids("cal-bia") == {(await _row(db, bia_block)).google_event_id}
+
+
+async def test_a_consultation_is_never_removed_as_a_block(client: AsyncClient, db, clinic, google):
+    """It would vanish with no notice to the patient; the block sent along stays too."""
+    await _shared_account_clinic(db, clinic, google)
+    ids = await _blocked_everywhere(client)
+    google.put("cal-ana", "evt-a", _at(10), _at(10, 30))
+    consultation = await _appointment(db, clinic, "evt-a", clinic.ana, patient=True)
+
+    resp = await _remove(client, ids[0], consultation.id)
+
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "not_a_block"
+    assert google.where("delete") == []
+    assert await _statuses(db, [*ids, consultation.id]) == [AppointmentStatus.SCHEDULED] * 3
+
+
+async def test_a_restricted_doctor_cannot_remove_a_block_he_does_not_see(
+    client: AsyncClient, db, clinic, google
+):
+    await _shared_account_clinic(db, clinic, google)
+    ids = await _blocked_everywhere(client)
+    view_as(AgendaViewer("own", clinic.ana.id))
+
+    assert (await _remove(client, *ids)).status_code == 404
+    assert google.where("delete") == []
+    assert (await _remove(client, ids[0])).status_code == 200
+
+
+async def test_another_clinics_block_is_not_found(client: AsyncClient, db, clinic, google):
+    await _shared_account_clinic(db, clinic, google)
+    ids = await _blocked_everywhere(client)
+    await _make_clinic(
+        db, clinic, mode="shared_account", ana_calendar="cal-ana", bia_calendar="cal-bia"
+    )
+
+    resp = await _remove(client, ids[0])
+
+    assert (resp.status_code, resp.json()["detail"]) == (404, "Appointment not found")
+    assert google.where("delete") == []
+
+
+async def test_an_agenda_that_fails_is_named_and_a_second_try_finishes_the_job(
+    client: AsyncClient, db, clinic, google
+):
+    await _per_professional_clinic(db, clinic, google)
+    ids = await _blocked_everywhere(client)
+    google.down.add("tok-clinic")
+
+    resp = await _remove(client, *ids)
+
+    assert resp.status_code == 502
+    detail = resp.json()["detail"]
+    assert detail["code"] == "block_remove_failed"
+    assert "Dra. Bia" in detail["message"] and "Dra. Ana" not in detail["message"]
+    assert "já foi removido" in detail["message"]
+    assert google.ids("cal-ana-own") == set()
+    assert await _statuses(db, ids) == [AppointmentStatus.CANCELLED, AppointmentStatus.SCHEDULED]
+
+    google.down.clear()
+    assert (await _remove(client, *ids)).status_code == 200
+    assert google.ids("cal-clinic") == set()
+    assert google.where("delete").count("cal-ana-own") == 1
+    assert await _statuses(db, ids) == [AppointmentStatus.CANCELLED] * 2
+
+
+async def test_a_failure_that_changed_nothing_says_so(client: AsyncClient, db, clinic, google):
+    await _shared_account_clinic(db, clinic, google)
+    ids = await _blocked_everywhere(client)
+    google.down.add("tok-clinic")
+
+    resp = await _remove(client, *ids)
+
+    assert resp.status_code == 502
+    message = resp.json()["detail"]["message"]
+    assert "Dra. Ana" in message and "Dra. Bia" in message and "já foi removido" not in message
+    assert await _statuses(db, ids) == [AppointmentStatus.SCHEDULED] * 2
+
+
+async def test_removing_a_block_with_a_revoked_grant_asks_to_reconnect(
+    client: AsyncClient, db, clinic, google
+):
+    await _shared_account_clinic(db, clinic, google)
+    ids = await _blocked_everywhere(client)
+    google.revoked.add("tok-clinic")
+
+    resp = await _remove(client, *ids)
+
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == RECONNECT
+    assert await _statuses(db, ids) == [AppointmentStatus.SCHEDULED] * 2
+
+
+async def test_a_block_already_deleted_in_google_is_removed_here_too(
+    client: AsyncClient, db, clinic, google
+):
+    await _shared_account_clinic(db, clinic, google)
+    ids = await _blocked_everywhere(client)
+    google.calendars["cal-ana"].clear()
+
+    assert (await _remove(client, ids[0])).status_code == 200
+    assert await _statuses(db, ids[:1]) == [AppointmentStatus.CANCELLED]
+
+
+async def test_removing_nothing_is_refused(client: AsyncClient, db, clinic, google):
+    await _shared_account_clinic(db, clinic, google)
+    assert (await _remove(client)).status_code == 422
+
+
 async def test_cancel_with_a_revoked_grant_asks_to_reconnect_and_changes_nothing(
     client: AsyncClient, db, clinic, google
 ):
