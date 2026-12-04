@@ -794,7 +794,7 @@ async def test_path_the_clinic_is_not_warned_about_an_open_consultation(db, acti
 # --------------------------------------------------------------------------
 
 # Appointment(...) constructions that are NOT a consultation on a slot.
-_NOT_A_BOOKING = {("api/hub/calendar.py", "create_block")}
+_NOT_A_BOOKING = {("services/clinic_blocks.py", "block_row")}
 
 
 def _constructions() -> list[tuple[str, str]]:

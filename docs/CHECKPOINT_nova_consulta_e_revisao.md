@@ -1,7 +1,7 @@
 # CHECKPOINT — "Nova consulta" da clínica e oferta de revisão (TASK-112)
 
-**Estado (2026-12-03):** construído, testado e commitado na branch `task/TASK-112-consulta-revisao`. Sem push,
-sem deploy. **Não tem migração** (a brain-api tem duas: 0043 e 0044). API e worker sobem juntos, depois da brain-api da mesma task.
+**Estado (2026-12-04):** construído, testado e na `main`. Deploy feito pelo dono; ainda não confirmado em produção.
+**Não tem migração** (a brain-api tem duas: 0043 e 0044). API e worker sobem juntos, depois da brain-api da mesma task.
 Registro completo: `C:\TECH\BRAIN\tasks\TASK-112\TASK.md`.
 
 ## 1. A clínica cria a consulta (`api/hub/consultations.py` → `services/staff_consultation.py`)
