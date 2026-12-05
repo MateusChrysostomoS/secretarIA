@@ -176,6 +176,7 @@ neither" do `README.md`.
 
 ## Documentação
 
+`docs/CHECKPOINT_calendario_direto.md` — calendário direto (2026-12-04, na `main`, deploy pendente): no Portal o cartão de dias abre o calendário de 180 dias com os horários de cada dia (`interactive.calendar.slots`/`held`, `CalendarService.list_free_slots_by_day`), e o toque em um horário (`slot|<dia>T<hora>`) vai direto à confirmação nos três ramos; WhatsApp inalterado; sem migração; API+worker antes do Portal.
 `docs/CHECKPOINT_calendario_outra_data.md` — "Outra data" (2026-11-04): busca de 180 dias e calendário no Portal, sem migração; API+worker antes do Portal.
 `docs/CHECKPOINT_voltar_mensagem_recorrente.md` — TASK-076: digitar `voltar` envia a "Mensagem para paciente recorrente" da clínica com os botões do menu (só `voltar`; sem mensagem configurada, menu de sempre); em `main` local, sem push/deploy; exige deploy do worker.
 

@@ -38,7 +38,7 @@ from secretaria.services import (
 from secretaria.services.channel_sender import (
     CHANNEL_BRAIN_MESSAGE,
 )
-from secretaria.services.flow_router import calendar_day_row_id
+from secretaria.services.flow_router import calendar_day_row_id, calendar_slot_row_id
 from secretaria.services.payments.service_change import CHOICE_ACTIONS, REFUND_ACTIONS
 from secretaria.services.pending_identity import IdentityState, probe_identity
 from secretaria.services.release_offer import RELEASE_OFFER_ACTIONS
@@ -255,9 +255,18 @@ def offered_reply_ids(cards: list[dict | None]) -> set[str]:
         # A day tapped on the card's calendar comes back as a day row would.
         calendar = card.get("calendar")
         days = calendar.get("days") if isinstance(calendar, dict) else None
-        for day in days if isinstance(days, list) else []:
-            if isinstance(day, str):
-                ids.add(calendar_day_row_id(day))
+        listed = days if isinstance(days, list) else []
+        offered_days = {day for day in listed if isinstance(day, str)}
+        for day in offered_days:
+            ids.add(calendar_day_row_id(day))
+        # A time tapped under one of those days comes back as a row of its time list would.
+        slots = calendar.get("slots") if isinstance(calendar, dict) else None
+        for day, times in slots.items() if isinstance(slots, dict) else []:
+            if day not in offered_days or not isinstance(times, list):
+                continue
+            for time in times:
+                if isinstance(time, str):
+                    ids.add(calendar_slot_row_id(day, time))
     return ids
 
 

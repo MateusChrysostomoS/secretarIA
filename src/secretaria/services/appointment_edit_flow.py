@@ -890,7 +890,16 @@ async def _time_entry(conversation, tenant, draft, professionals, ctx) -> fr.Flo
 async def _day_step(conversation, tenant, body, draft, appt, professionals, ctx):
     calendar = _calendar(ctx, draft, professionals, tenant)
     day_check = _day_check(tenant, draft, _doctor(professionals, draft))
-    if draft.stage.get("mode") == "date":
+
+    def _pick_calendar_slot(start: datetime) -> fr.FlowRouterResult:
+        # A time picked on the card's calendar is the day and the time at once: straight to
+        # the confirmation, like a row of the time list (`_slot_step`).
+        end = start + timedelta(minutes=draft.duration_minutes)
+        return _confirm_result(
+            draft.with_changes(start_at=_iso(start), end_at=_iso(end)), tenant, professionals, ctx
+        )
+
+    if draft.stage.get("mode") == "date" and fr.calendar_slot_tap(body) is None:
         target, _page = fr._day_from_body(body)
         if target is None and calendar is not None:
             target = fr._parse_day(body, datetime.now(calendar.tzinfo))
@@ -922,6 +931,7 @@ async def _day_step(conversation, tenant, body, draft, appt, professionals, ctx)
         back_target=None,
         professionals=professionals,
         refuse_day=day_check,
+        pick_slot=_pick_calendar_slot,
     )
 
 
