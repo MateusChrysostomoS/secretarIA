@@ -35,6 +35,7 @@ not padded. docs/CHECKPOINT_intervalo_profissional.md.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING
 
@@ -421,6 +422,79 @@ async def available_day_starts(
             continue
         kept.append(day_start)
     return kept
+
+
+@dataclass(frozen=True)
+class DaySlots:
+    """One day of a calendar card: the times a patient may pick, and the ones another
+    conversation is holding (shown, never pickable - TASK-052)."""
+
+    day: date
+    free: list[dict]
+    held: list[dict]
+
+
+async def free_slots_by_day(
+    calendar: CalendarService,
+    *,
+    start: datetime,
+    window_days: int,
+    duration_minutes: int,
+    holds: Sequence[Window] = (),
+    not_before: datetime | None = None,
+    buffer_minutes: int = 0,
+    consultations: Sequence[Window] | None = None,
+    ignore_event_id: str | None = None,
+) -> list[DaySlots] | None:
+    """The free times of EVERY day in the window, in order - the day list and each day's time
+    list in one answer, for a channel that shows the times under the day the patient taps.
+
+    ONE calendar read for the whole window (`CalendarService.list_free_slots_by_day`), and the
+    same rules as the slot list a day tap opens (`flow_router._enter_slot_picker`): the doctor's
+    hours and busy time, `not_before` (`booking_notice_floor`), the buffer around consultations
+    (padded into the walk, which snaps to its end) and around held windows, and the windows
+    other conversations hold - those come back in `held`, so the screen can say they may free
+    up. A day is listed when it has a free or a held time.
+
+    None when `calendar` cannot answer by day (the bare fakes of older tests, an agenda that is
+    not a clinic's): the caller keeps the day list it already has. Raises
+    `CalendarUnavailableError` exactly like the calendar does.
+    """
+    seam = getattr(calendar, "list_free_slots_by_day", None)
+    if seam is None:
+        return None
+    tz = calendar.tzinfo
+    walk: dict = {}
+    if buffer_minutes > 0:
+        if consultations is None:
+            first = _aware(start, tz)
+            consultations = await offer_consultation_windows(
+                calendar,
+                first,
+                first + timedelta(days=window_days),
+                buffer_minutes=buffer_minutes,
+                ignore_event_id=ignore_event_id,
+            )
+        walk = {"extra_busy": padded(consultations, buffer_minutes), "snap_after_busy": True}
+    per_day = await seam(
+        start_day=start,
+        days=window_days,
+        slot_minutes=duration_minutes,
+        max_slots_per_day=slot_scan_limit(duration_minutes),
+        **walk,
+    )
+    padded_holds = padded(holds, buffer_minutes) if holds and buffer_minutes > 0 else ()
+    out: list[DaySlots] = []
+    for day_start, slots in per_day:
+        slots = at_or_after(slots, not_before, tz)
+        held = held_slots(slots, holds, duration_minutes=duration_minutes, tz=tz)
+        free = without_holds(slots, holds, duration_minutes=duration_minutes, tz=tz)
+        if padded_holds:
+            # A held time counts as a consultation: its neighbours are inside the buffer too.
+            free = without_holds(free, padded_holds, duration_minutes=duration_minutes, tz=tz)
+        if free or held:
+            out.append(DaySlots(day=day_start.date(), free=free, held=held))
+    return out
 
 
 async def days_with_free_slots(

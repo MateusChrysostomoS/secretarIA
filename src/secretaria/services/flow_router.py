@@ -23,11 +23,12 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -79,12 +80,14 @@ from secretaria.services.attendee import (
     real_attendee_name,
 )
 from secretaria.services.availability import (
+    DaySlots,
     at_or_after,
     available_day_starts,
     booking_buffer_minutes,
     booking_notice_floor,
     booking_notice_hours,
     buffer_taken_at_confirm,
+    free_slots_by_day,
     held_slots,
     offer_consultation_windows,
     padded,
@@ -580,6 +583,23 @@ def calendar_day_row_id(day: str) -> str:
     return f"{ROW_DAY_PREFIX}{day}|0"
 
 
+# A time picked on a card's calendar answers the DAY step with the slot itself: the same id a
+# row of the time list carries, so one tap stands for the day and the time (owner, 2026-12-04:
+# the times show under the day the moment it is tapped, with no second question).
+ROW_SLOT_PREFIX = "slot|"
+# What a day card's button and sheet say where the calendar is drawn.
+DAY_CALENDAR_BUTTON_LABEL = "Ver datas"
+DAY_CALENDAR_SECTION_TITLE = "Datas disponíveis"
+# The most times one card's calendar carries. Past it, the later days stay tappable and open
+# their time list the old way (the day tap), so a card never grows without bound.
+DAY_CALENDAR_MAX_SLOTS = 2000
+
+
+def calendar_slot_row_id(day: str, time: str) -> str:
+    """The row id of the time `time` ("HH:MM") on the calendar day `day` (ISO date)."""
+    return f"{ROW_SLOT_PREFIX}{day}T{time}"
+
+
 # "Ver mais dias" stays bare on purpose: it moves FORWARD through the same list,
 # so wearing the back arrow would point the wrong way, and it is not a day.
 LABEL_MORE_DAYS = "Ver mais dias"
@@ -683,6 +703,9 @@ DAY_ESCAPE_HINT = 'Se preferir falar com a gente, toque em "Outro".'
 # The day the patient picked filled up between the two taps (someone else
 # booked it). Deterministic answer: the same picker, refreshed.
 DAY_NO_LONGER_FREE_PREFIX = "Esse dia não tem mais horário livre."
+# A time picked on the calendar was free when the card was drawn and is not any more (booked,
+# held, or now inside the minimum notice). Same answer: the picker again, refreshed.
+SLOT_NO_LONGER_FREE_PREFIX = "Esse horário não está mais disponível."
 # TASK-052 (owner decision 2026-10-11): a day whose free times are held by other patients'
 # unfinished bookings (an unpaid Pix, or an e-mail code still pending) is offered, and picking it
 # says which times are held - never by whom - and that they may free up.
@@ -4966,6 +4989,21 @@ async def _catalog_step(
         return _resume_parked_draft(conversation, answered)
 
     if step in _BOOKING_DAY_STEPS:
+
+        def _pick_calendar_slot(start: datetime) -> FlowRouterResult:
+            # The day and the time in one tap: the confirmation card the slot step draws.
+            picked = _handle_slot(
+                conversation,
+                body,
+                professional=_recap_professional(conversation, tenant, professionals),
+                unit=booking_unit,
+                money_lines=_money_lines(
+                    booking_price_line(conversation, service_entry, booking_owner, booking_unit)
+                ),
+            )
+            picked.flow_selected_day = start.date().isoformat()
+            return picked
+
         return await _handle_day_step(
             conversation,
             tenant,
@@ -4977,6 +5015,7 @@ async def _catalog_step(
             back_target=back_target,
             professionals=professionals,
             refuse_day=day_check,
+            pick_slot=_pick_calendar_slot,
         )
 
     if step == STEP_AWAITING_SLOT:
@@ -5158,6 +5197,150 @@ def _calendar_unavailable(
     )
 
 
+def calendar_slot_tap(body: str | None) -> datetime | None:
+    """The start of a time picked on a card's calendar, or None for anything else.
+
+    The tap arrives as "Seg, 07/12 às 09:30 (2026-12-07T09:30)": the payload is a date AND a
+    time. A day row's payload is a date and its page ("2026-12-07|0"), never a time.
+    """
+    payload = _row_payload(body)
+    if payload is None or "T" not in payload or "|" in payload:
+        return None
+    try:
+        return datetime.fromisoformat(payload).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class CalendarOffer:
+    """What a day card's calendar carries: the days, and under each day its times.
+
+    `slots[day]` are the "HH:MM" a patient may pick and `held[day]` the ones another
+    conversation is holding (shown, not pickable). A day listed in `days` with no entry in
+    `slots` is past `DAY_CALENDAR_MAX_SLOTS`: its tap opens the time list, as before.
+    """
+
+    days: list[str]
+    slots: dict[str, list[str]]
+    held: dict[str, list[str]]
+
+
+async def _calendar_slots_by_day(
+    conversation: Conversation,
+    calendar: CalendarService,
+    *,
+    start: datetime,
+    window_days: int,
+    duration_minutes: int,
+    branch: DayBranch,
+    professionals: list | None,
+    buffer_rule: BufferRule | None,
+) -> list[DaySlots] | None:
+    """The times of each day of the window under the rules of `_enter_slot_picker` (holds of
+    other conversations, the minimum notice of a new booking, the doctor's buffer), off one
+    calendar read. None when the calendar cannot answer by day."""
+    reserved = await _hold_windows(_hold_owner(conversation, professionals))
+    buffer_minutes, moved_event_id = _picker_buffer(
+        conversation, professionals, branch, buffer_rule
+    )
+    return await free_slots_by_day(
+        calendar,
+        start=start,
+        window_days=window_days,
+        duration_minutes=duration_minutes,
+        holds=reserved,
+        not_before=_booking_floor(conversation, professionals, branch, calendar.tzinfo),
+        buffer_minutes=buffer_minutes,
+        ignore_event_id=moved_event_id,
+    )
+
+
+async def _calendar_offer(
+    conversation: Conversation,
+    calendar: CalendarService,
+    *,
+    duration_minutes: int,
+    branch: DayBranch,
+    professionals: list | None,
+    buffer_rule: BufferRule | None,
+) -> CalendarOffer | None:
+    """The calendar a day card carries (owner, 2026-12-04): every free day of the next
+    DAY_CALENDAR_WINDOW_DAYS with its times, so a channel that draws a calendar shows the
+    times the moment a day is tapped. None when there is nothing to draw: the calendar cannot
+    answer by day, the read failed, or no day came back - the card is then its rows alone.
+
+    The calendar is an addition to a card that is already complete (its rows came off their
+    own read), so NO failure here may cost the patient that card: any error is logged and the
+    card goes out as it always did."""
+    try:
+        per_day = await _calendar_slots_by_day(
+            conversation,
+            calendar,
+            start=datetime.now(calendar.tzinfo),
+            window_days=DAY_CALENDAR_WINDOW_DAYS,
+            duration_minutes=duration_minutes,
+            branch=branch,
+            professionals=professionals,
+            buffer_rule=buffer_rule,
+        )
+    except Exception as exc:  # noqa: BLE001 - see the docstring: the rows must still go out
+        logger.warning(
+            "flow_calendar_offer_failed",
+            conversation_id=str(getattr(conversation, "id", None)),
+            error_type=type(exc).__name__,
+        )
+        return None
+    if not per_day:
+        return None
+    days: list[str] = []
+    slots: dict[str, list[str]] = {}
+    held: dict[str, list[str]] = {}
+    budget = DAY_CALENDAR_MAX_SLOTS
+    for entry in per_day:
+        iso = entry.day.isoformat()
+        days.append(iso)
+        free_labels = [str(slot["label"]) for slot in entry.free]
+        if len(free_labels) > budget:
+            # This day and every later one answer with the day tap.
+            budget = 0
+            continue
+        budget -= len(free_labels)
+        slots[iso] = free_labels
+        held_labels = [str(slot["label"]) for slot in entry.held]
+        if held_labels:
+            held[iso] = held_labels
+    return CalendarOffer(days=days, slots=slots, held=held)
+
+
+async def _calendar_slot_offered(
+    conversation: Conversation,
+    calendar: CalendarService,
+    start: datetime,
+    *,
+    duration_minutes: int,
+    branch: DayBranch,
+    professionals: list | None,
+) -> bool:
+    """Is `start` still a time its day offers? Asked when a time picked on the calendar comes
+    back: the card may be minutes or hours old. True when the calendar cannot answer by day
+    (the confirmation re-check still runs)."""
+    per_day = await _calendar_slots_by_day(
+        conversation,
+        calendar,
+        start=start.replace(hour=0, minute=0, second=0, microsecond=0),
+        window_days=1,
+        duration_minutes=duration_minutes,
+        branch=branch,
+        professionals=professionals,
+        buffer_rule=None,
+    )
+    if per_day is None:
+        return True
+    wanted = start.replace(tzinfo=None).isoformat(timespec="minutes")
+    return any(slot["start"] == wanted for entry in per_day for slot in entry.free)
+
+
 async def enter_day_picker(
     conversation: Conversation,
     tenant: Tenant,
@@ -5188,6 +5371,12 @@ async def enter_day_picker(
     notice). The bubble carries every free day in `calendar_days` for a channel that draws a
     calendar; its rows are the same days paged for a channel that does not. A short window with
     nothing free opens this screen by itself instead of saying the agenda is full.
+
+    Owner, 2026-12-04: EVERY day card carries the calendar, with the times of each day
+    (`_calendar_offer`), so the Portal opens straight on it and shows a day's times the moment
+    it is tapped; a time picked there answers this step with the slot (`calendar_slot_tap`).
+    The rows stay what they were for a channel without a calendar. This costs one more read of
+    the long window; a calendar that cannot answer by day keeps the card as it was.
 
     Costs ONE calendar call for the whole window
     (`CalendarService.list_available_days`), never one per day. Rows:
@@ -5320,15 +5509,31 @@ async def enter_day_picker(
     body = f"{prefix} {day_body}" if prefix else day_body
     if escape:
         body = f"{body}\n\n{DAY_ESCAPE_HINT}"
+    offer = await _calendar_offer(
+        conversation,
+        calendar,
+        duration_minutes=duration_minutes,
+        branch=branch,
+        professionals=professionals,
+        buffer_rule=buffer_rule,
+    )
+    if offer is not None:
+        calendar_days = offer.days
+    else:
+        calendar_days = [day.date().isoformat() for day in days] if calendar_view else []
     return FlowRouterResult(
         action="reply",
         bubbles=[
             SlotsBubble(
                 body=body[:MAX_LIST_BODY_CHARS],
                 rows=rows[:MAX_LIST_ROWS],
-                button_label="Ver datas" if calendar_view else "Ver dias",
-                section_title="Datas disponíveis" if calendar_view else "Dias disponíveis",
-                calendar_days=[day.date().isoformat() for day in days] if calendar_view else [],
+                button_label=DAY_CALENDAR_BUTTON_LABEL if calendar_view else "Ver dias",
+                section_title=DAY_CALENDAR_SECTION_TITLE if calendar_view else "Dias disponíveis",
+                calendar_days=calendar_days,
+                calendar_slots=offer.slots if offer is not None else {},
+                calendar_held=offer.held if offer is not None else {},
+                calendar_button_label=DAY_CALENDAR_BUTTON_LABEL,
+                calendar_section_title=DAY_CALENDAR_SECTION_TITLE,
             )
         ],
         flow_state=branch.flow_state,
@@ -5635,8 +5840,14 @@ async def _handle_day_step(
     back_target: str | None,
     professionals: list | None,
     refuse_day: DayRefusal | None = None,
+    pick_slot: SlotPick | None = None,
 ) -> FlowRouterResult:
     """One inbound turn on a day step (plain, retry, or escape render).
+
+    `pick_slot` is what the branch does with a time picked on the card's calendar (the day
+    and the time in one tap): the same answer its slot step gives a row of the time list. The
+    time is checked against the day's free times first - the card may be old - and one that is
+    gone re-asks with the picker. Without `pick_slot` such a tap is read as its day.
 
     A date it cannot read re-asks with the picker and escalates the step (the
     escape row then reaches the model). Talk that is not a date attempt at all
@@ -5684,6 +5895,38 @@ async def _handle_day_step(
 
     if calendar is None:
         return _calendar_unavailable(conversation, branch, step)
+    picked = calendar_slot_tap(body) if pick_slot is not None else None
+    if picked is not None and not (refuse_day is not None and refuse_day(picked)):
+        # A day the service is not done on falls through: its refusal line, as for a day tap.
+        try:
+            offered = await _calendar_slot_offered(
+                conversation,
+                calendar,
+                picked,
+                duration_minutes=duration_minutes,
+                branch=branch,
+                professionals=professionals,
+            )
+        except CalendarUnavailableError:
+            return _calendar_unavailable(conversation, branch, step)
+        if offered:
+            chosen = pick_slot(picked)
+            return await chosen if isawaitable(chosen) else chosen
+        logger.info(
+            "flow_calendar_slot_gone",
+            conversation_id=str(getattr(conversation, "id", None)),
+            step=step,
+        )
+        return await enter_day_picker(
+            conversation,
+            tenant,
+            calendar,
+            duration_minutes=duration_minutes,
+            branch=branch,
+            back_target=back_target,
+            prefix=SLOT_NO_LONGER_FREE_PREFIX,
+            professionals=professionals,
+        )
     target, page = _day_from_body(body)
     if target is None:
         # Free text is still honoured as a shortcut ("amanhã", "12/06").
@@ -6034,6 +6277,8 @@ def _unit_calendar(calendar: CalendarService | None, unit: Any | None) -> Any:
 
 # A day -> the patient's refusal line when the service is not done that weekday, else None.
 DayRefusal = Callable[[Any], str | None]
+# What a branch does with a time picked on a day card's calendar (`_handle_day_step`).
+SlotPick = Callable[[datetime], "FlowRouterResult | Awaitable[FlowRouterResult]"]
 
 
 def _service_days_calendar(calendar: Any, blocked: frozenset[str]) -> Any:
@@ -8174,6 +8419,12 @@ async def _manage_step_inner(
             back_target=None,
             professionals=professionals,
             refuse_day=day_check,
+            pick_slot=lambda start: _manage_confirm_result(
+                _selected_managing_appointment_id(conversation),
+                _find_appt_by_id(appointments, _managing_appt_id_str(conversation)),
+                start,
+                start.date().isoformat(),
+            ),
         )
 
     if step == STEP_MANAGE_SLOT:

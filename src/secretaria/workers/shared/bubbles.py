@@ -100,17 +100,26 @@ async def _send_bubble(
             option_source=card_source(bubble.source),
         )
     if isinstance(bubble, SlotsBubble):
-        calendar = (
-            {"calendar_days": bubble.calendar_days}
-            if bubble.calendar_days and getattr(client, "SUPPORTS_CALENDAR", False)
-            else {}
-        )
+        draws_calendar = bool(bubble.calendar_days) and getattr(client, "SUPPORTS_CALENDAR", False)
+        calendar: dict = {}
+        if draws_calendar:
+            calendar["calendar_days"] = bubble.calendar_days
+            if bubble.calendar_slots:
+                # The times of each day, shown under it the moment it is tapped.
+                calendar["calendar_slots"] = bubble.calendar_slots
+                if bubble.calendar_held:
+                    calendar["calendar_held"] = bubble.calendar_held
         return await client.send_list(
             to=to,
             body=bubble.body,
-            button_label=bubble.button_label,
+            # Where the calendar is drawn the card opens dates, not the rows' short list.
+            button_label=(
+                (draws_calendar and bubble.calendar_button_label) or bubble.button_label
+            ),
             rows=_slots_rows(bubble),
-            section_title=bubble.section_title,
+            section_title=(
+                (draws_calendar and bubble.calendar_section_title) or bubble.section_title
+            ),
             **calendar,
         )
     return await client.send_text_message(to=to, body=bubble.body)

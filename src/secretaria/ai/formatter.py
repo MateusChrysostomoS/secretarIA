@@ -115,6 +115,15 @@ class SlotsBubble:
     # ISO dates a channel able to draw a calendar offers on it (`SUPPORTS_CALENDAR`). The rows
     # stay the card for every other channel, and the WhatsApp cap of 10 rows still holds.
     calendar_days: list[str] = field(default_factory=list)
+    # The times under each of those days ("HH:MM", keyed by ISO date), so the calendar shows
+    # them the moment a day is tapped, and the ones another conversation holds (shown, not
+    # pickable). A day without an entry in `calendar_slots` answers with the day tap.
+    calendar_slots: dict[str, list[str]] = field(default_factory=dict)
+    calendar_held: dict[str, list[str]] = field(default_factory=dict)
+    # What the card's button and sheet say on a channel that draws the calendar, where the
+    # card opens dates and not the rows' short list. Empty: the labels above.
+    calendar_button_label: str = ""
+    calendar_section_title: str = ""
     # A catalogue list a channel with `SUPPORTS_OPTION_SOURCE` pages instead of cutting
     # (workers/shared/bubbles.py::_send_bubble). None for every other list.
     source: OptionSource | None = None

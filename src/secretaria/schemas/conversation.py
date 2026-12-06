@@ -117,9 +117,16 @@ class InteractiveOption(BaseModel):
 
 
 class InteractiveCalendar(BaseModel):
-    """The days a list card's calendar lets the patient tap (ISO dates, in order)."""
+    """The days a list card's calendar lets the patient tap (ISO dates, in order).
+
+    `slots` are the times of each day ("HH:MM", keyed by ISO date), shown under the day the
+    moment it is tapped; `held` the times another conversation is holding (shown, never
+    tappable). A day with no entry in `slots` is answered by the day alone.
+    """
 
     days: list[str]
+    slots: dict[str, list[str]] = Field(default_factory=dict)
+    held: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class InteractiveSourceRead(BaseModel):

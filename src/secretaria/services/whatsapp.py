@@ -68,6 +68,8 @@ def interactive_list_record(
     section_title: str = "Opções",
     *,
     calendar_days: list[str] | None = None,
+    calendar_slots: dict[str, list[str]] | None = None,
+    calendar_held: dict[str, list[str]] | None = None,
 ) -> dict:
     """What `send_list` puts on the patient's screen, as data.
 
@@ -78,7 +80,10 @@ def interactive_list_record(
 
     `calendar_days` (Portal only) adds `"calendar": {"days": [iso, ...]}`: the days its calendar
     lets the patient tap, kept apart from `options` so the row cap, the agent's history line and
-    the staff console's list all stay as they are.
+    the staff console's list all stay as they are. `calendar_slots` adds `"slots": {iso:
+    ["HH:MM", ...]}`, the times shown under a day the moment it is tapped, and `calendar_held`
+    adds `"held"`, the times another conversation is holding (shown, never tappable). Only days
+    of `calendar_days` are kept in either.
     """
     record = {
         "kind": "list",
@@ -97,7 +102,21 @@ def interactive_list_record(
         ],
     }
     if calendar_days:
-        record["calendar"] = {"days": list(calendar_days)}
+        calendar: dict = {"days": list(calendar_days)}
+        offered = set(calendar_days)
+        slots = {
+            day: list(times) for day, times in (calendar_slots or {}).items() if day in offered
+        }
+        held = {
+            day: list(times)
+            for day, times in (calendar_held or {}).items()
+            if day in offered and times
+        }
+        if slots:
+            calendar["slots"] = slots
+        if held:
+            calendar["held"] = held
+        record["calendar"] = calendar
     return record
 
 

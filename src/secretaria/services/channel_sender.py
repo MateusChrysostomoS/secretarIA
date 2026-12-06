@@ -254,8 +254,8 @@ class BrainMessageSender:
     # portal"), so a wide menu stays buttons here and becomes a list only on WhatsApp.
     MAX_BUTTONS = 8
 
-    # The Portal draws a month calendar for a card carrying `calendar_days`; WhatsApp has only
-    # the card's rows.
+    # The Portal draws a month calendar for a card carrying `calendar_days`, with each day's
+    # times under it (`calendar_slots`); WhatsApp has only the card's rows.
     SUPPORTS_CALENDAR = True
 
     # The Portal pages a catalogue list (services, doctors, convênios) instead of cutting
@@ -400,6 +400,8 @@ class BrainMessageSender:
         section_title: str = "Opções",
         *,
         calendar_days: list[str] | None = None,
+        calendar_slots: dict[str, list[str]] | None = None,
+        calendar_held: dict[str, list[str]] | None = None,
         option_source: dict | None = None,
     ) -> dict:
         if option_source is not None:
@@ -413,7 +415,13 @@ class BrainMessageSender:
         return await self._record(
             interactive_history_body(body, [row[1] for row in rows]),
             interactive=interactive_list_record(
-                body, button_label, rows, section_title, calendar_days=calendar_days
+                body,
+                button_label,
+                rows,
+                section_title,
+                calendar_days=calendar_days,
+                calendar_slots=calendar_slots,
+                calendar_held=calendar_held,
             ),
         )
 

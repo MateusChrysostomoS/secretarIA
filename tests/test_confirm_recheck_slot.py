@@ -272,8 +272,10 @@ async def test_confirm_on_a_slot_taken_since_the_list_creates_nothing_and_relist
 
     assert agenda.created == []
     assert res.appointment is None
-    # Exactly the confirmed window (the 40-minute service), on the agenda it would go to.
-    assert agenda.reads == [(_at("08:00"), _at("08:40"))]
+    # Exactly the confirmed window (the 40-minute service), on the agenda it would go to;
+    # the read after it is the calendar of the day card that asks again (2026-12-04).
+    assert agenda.reads[0] == (_at("08:00"), _at("08:40"))
+    assert len(agenda.reads) == 2
     # TASK-072: the "just taken" line, then the DAY picker - not a dead end, not the LLM.
     assert res.action == "reply"
     [picker] = res.bubbles

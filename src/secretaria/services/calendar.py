@@ -1267,6 +1267,62 @@ class CalendarService:
             )
         ]
 
+    async def list_free_slots_by_day(
+        self,
+        start_day: datetime,
+        days: int,
+        slot_minutes: int | None = None,
+        open_hour: int = 8,
+        close_hour: int = 18,
+        max_slots_per_day: int = 96,
+        extra_busy: list[tuple[datetime, datetime]] | None = None,
+        snap_after_busy: bool = False,
+    ) -> list[tuple[datetime, list[dict]]]:
+        """Every free slot of every day in [start_day, start_day + `days`), off ONE read.
+
+        `list_available_days` and `list_free_slots` in a single answer: (clinic-local midnight,
+        that day's slot dicts) for each day with at least one free slot, in order. What the
+        Portal's calendar shows under a day the moment the patient taps it, with no second
+        question to the server.
+
+        Same single events.list call as `list_available_days`. The walk of each day only looks
+        at the busy time that touches that day, so the cost does not grow with the product of
+        slots and events.
+        """
+        delta = timedelta(minutes=slot_minutes or self._default_slot_minutes)
+        first = self._ensure_tz(start_day).replace(hour=0, minute=0, second=0, microsecond=0)
+        day_windows: list[tuple[datetime, list[tuple[datetime, datetime]]]] = []
+        for offset in range(max(days, 0)):
+            day_local = first + timedelta(days=offset)
+            windows = self._windows_for_day(day_local, open_hour, close_hour)
+            if windows:
+                day_windows.append((day_local, windows))
+        if not day_windows:
+            return []
+
+        busy = await self.check_availability(
+            day_windows[0][1][0][0],
+            day_windows[-1][1][-1][1],
+            max_results=DAY_SCAN_MAX_EVENTS,
+        )
+        busy_ranges = self._busy_ranges(busy) + self._ensure_ranges(extra_busy)
+        now = datetime.now(self._tz)
+        out: list[tuple[datetime, list[dict]]] = []
+        for day_local, windows in day_windows:
+            opens, closes = windows[0][0], windows[-1][1]
+            day_busy = [(bs, be) for bs, be in busy_ranges if bs < closes and be > opens]
+            slots = self._walk_free_slots(
+                windows,
+                day_busy,
+                delta,
+                now,
+                max_slots=max_slots_per_day,
+                snap_after_busy=snap_after_busy,
+            )
+            if slots:
+                out.append((day_local, slots))
+        return out
+
     async def create_event(
         self,
         start: datetime,
