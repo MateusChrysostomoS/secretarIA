@@ -16,7 +16,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from secretaria.core.whatsapp_limits import MAX_INTERACTIVE_REPLY_ID_CHARS
 from secretaria.models.appointment import AppointmentStatus
@@ -175,6 +175,55 @@ class RegisteredPatientIn(BaseModel):
     external_id: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=255)
     email: str = Field(min_length=3, max_length=255)
+
+
+class BrainMessagePatientUpdate(BaseModel):
+    """`PATCH /internal/brain-message/patient` — the patient changed their account (TASK-113).
+
+    brain-api, the identity authority, forwards a name or e-mail the patient edited in the
+    Portal to every clinic of the account. Unlike `RegisteredPatientIn`, this OVERWRITES what
+    is stored: it is the patient's own correction. At least one of `name`/`email` is required.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: UUID
+    patient_ref: str = Field(min_length=1, max_length=64)
+    name: str | None = None
+    email: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = " ".join(value.split())
+        if not 1 <= len(cleaned) <= 120:
+            raise ValueError("name must have 1 to 120 characters")
+        return cleaned
+
+    @field_validator("email")
+    @classmethod
+    def _email(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        local, at, domain = cleaned.partition("@")
+        if (
+            not at
+            or not local
+            or not domain
+            or len(cleaned) > 255
+            or any(ch.isspace() for ch in cleaned)
+        ):
+            raise ValueError("invalid e-mail")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _something_to_change(self) -> BrainMessagePatientUpdate:
+        if self.name is None and self.email is None:
+            raise ValueError("name or email is required")
+        return self
 
 
 class RegisteredPatientReady(BaseModel):

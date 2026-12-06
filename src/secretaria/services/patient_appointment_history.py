@@ -28,6 +28,11 @@ A released slot ("em aberto", TASK-101: still a LIVE status, `open_until` in the
 `open_until`: the clinic has already put it on offer to other patients, so the console must not
 present it as a plain confirmed booking.
 
+The same body is served to the patient themself (TASK-113): `GET /internal/brain-message/
+consultation-history` (api/internal.py) finds the patient by their Brain-Message `patient_ref`
+instead of a conversation id, and both routes shape the answer with `history_read` below, so the
+console and the Portal can never drift apart in order, cap or "em aberto".
+
 PII: an appointment is health context and an attendee name is a third party's. This module logs
 nothing; the route logs counts only.
 """
@@ -42,6 +47,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from secretaria.models.appointment import Appointment, AppointmentStatus
 from secretaria.models.professional import Professional
 from secretaria.models.unit import Unit
+from secretaria.schemas.conversation import (
+    ConversationAppointmentRead,
+    ConversationAppointmentsRead,
+)
 from secretaria.services.insurance_catalog import load_appointment_plans
 from secretaria.services.open_slot_state import open_until_of
 from secretaria.services.patient_context import as_utc
@@ -157,3 +166,32 @@ async def load_patient_history(
             )
         )
     return PatientHistory(entries=entries, truncated=truncated)
+
+
+def history_read(history: PatientHistory) -> ConversationAppointmentsRead:
+    """The wire body of a history: split into `own` and `for_others`, order and cap kept.
+
+    Shared by the console's route (api/hub/conversations.py) and the patient's own read
+    (api/internal.py, TASK-113). `restricted` is always false: nobody's view is narrowed.
+    """
+    rows = [
+        ConversationAppointmentRead(
+            id=str(entry.id),
+            status=entry.status,
+            service=entry.service,
+            start=entry.start,
+            end=entry.end,
+            professional_name=entry.professional_name,
+            unit_name=entry.unit_name,
+            insurance=entry.insurance,
+            attendee_name=entry.attendee_name,
+            open_until=entry.open_until,
+        )
+        for entry in history.entries
+    ]
+    return ConversationAppointmentsRead(
+        own=[row for row in rows if row.attendee_name is None],
+        for_others=[row for row in rows if row.attendee_name is not None],
+        restricted=False,
+        truncated=history.truncated,
+    )

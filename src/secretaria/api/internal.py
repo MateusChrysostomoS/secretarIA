@@ -58,6 +58,7 @@ from secretaria.models import (
 )
 from secretaria.models.message import status_of
 from secretaria.schemas.conversation import (
+    ConversationAppointmentsRead,
     MessagesReadResult,
     attachment_read_or_none,
     interactive_read_or_none,
@@ -71,6 +72,7 @@ from secretaria.schemas.internal import (
     BrainMessageOpen,
     BrainMessageOptionsPage,
     BrainMessageOptionsQuery,
+    BrainMessagePatientUpdate,
     BrainMessageReadMark,
     BrainMessageTyping,
     BrainMessageVisitDiscard,
@@ -95,7 +97,12 @@ from secretaria.services import (
     visit_merge_queue,
 )
 from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
-from secretaria.services.clinic_patients import link_registered_patient, patient_conversation
+from secretaria.services.clinic_patients import (
+    known_patient,
+    link_registered_patient,
+    patient_conversation,
+)
+from secretaria.services.patient_appointment_history import history_read, load_patient_history
 from secretaria.services.patient_insurance_overview import patient_insurance_overview
 from secretaria.services.typing_indicator import mark_typing, typing_by as typing_by_for
 from secretaria.services.visit_merge import discard_empty_visit
@@ -751,6 +758,91 @@ async def registered_patient(
         ref=short_ref(payload.external_id),
     )
     return RegisteredPatientReady()
+
+
+@router.patch(
+    "/brain-message/patient",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Overwrite a Brain-Message patient's name/e-mail (internal)",
+    description=(
+        "TASK-113. brain-api forwards a name or e-mail the patient changed in the Portal "
+        "account. Finds the patient of THIS clinic by `patient_ref` (the Brain-Message "
+        "`external_id` used by /open and /inbound) and OVERWRITES the stored value - unlike "
+        "/registered-patients, which only fills blanks. 204 on success, 404 when this clinic "
+        "has no such patient. Requires the X-Internal-Api-Key header."
+    ),
+    responses={
+        **_INTERNAL_RESPONSES,
+        404: {"description": "Unknown patient at this clinic."},
+        422: {"description": "Malformed body."},
+    },
+)
+async def update_brain_message_patient(
+    payload: BrainMessagePatientUpdate,
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    patient = await known_patient(session, payload.tenant_id, payload.patient_ref)
+    if patient is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail={"code": "patient_not_found"}
+        )
+    if payload.name is not None:
+        patient.name = payload.name
+    if payload.email is not None:
+        patient.email = payload.email
+    await session.commit()
+    # Which fields changed, never their values (PII).
+    logger.info(
+        "brain_message_patient_updated",
+        tenant_id=str(payload.tenant_id),
+        ref=short_ref(payload.patient_ref),
+        name=payload.name is not None,
+        email=payload.email is not None,
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get(
+    "/brain-message/consultation-history",
+    response_model=ConversationAppointmentsRead,
+    summary="A Brain-Message patient's own appointment history (internal)",
+    description=(
+        "TASK-113. brain-api calls this on behalf of a Portal patient; `tenant_id` and "
+        "`patient_ref` come from that patient's session. Same body as the console's "
+        "`GET /tenants/me/conversations/{id}/appointments` (same order, cap and 'em aberto'), "
+        "`restricted` always false. A patient this clinic does not know yet answers 200 with "
+        "empty lists. Read-only. Requires the X-Internal-Api-Key header."
+    ),
+    responses=_INTERNAL_RESPONSES,
+)
+async def brain_message_consultation_history(
+    tenant_id: Annotated[
+        UUID, Query(description="Tenant UUID - REQUIRED; from the patient's session.")
+    ],
+    patient_ref: Annotated[
+        str,
+        Query(
+            min_length=1,
+            max_length=64,
+            description="The patient's id on the Brain-Message channel (external_id).",
+        ),
+    ],
+    session: AsyncSession = Depends(get_session),
+) -> ConversationAppointmentsRead:
+    patient = await known_patient(session, tenant_id, patient_ref)
+    if patient is None:
+        return ConversationAppointmentsRead(own=[], for_others=[], restricted=False)
+    body = history_read(await load_patient_history(session, tenant_id, patient.id))
+    # Counts only: an appointment is health context and an attendee name is a third party's.
+    logger.info(
+        "brain_message_consultation_history_listed",
+        tenant_id=str(tenant_id),
+        ref=short_ref(patient_ref),
+        own=len(body.own),
+        for_others=len(body.for_others),
+        truncated=body.truncated,
+    )
+    return body
 
 
 @router.get(

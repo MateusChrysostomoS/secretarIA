@@ -85,7 +85,6 @@ from secretaria.models.conversation import Conversation, HandoverState
 from secretaria.models.message import Message, MessageDirection, MessageSender, status_of
 from secretaria.models.patient import Patient
 from secretaria.schemas.conversation import (
-    ConversationAppointmentRead,
     ConversationAppointmentsRead,
     ConversationRead,
     HandoverUpdate,
@@ -113,7 +112,7 @@ from secretaria.services.channel_sender import (
 from secretaria.services.doctor_patients import is_patient_of
 from secretaria.services.handoff_notification import activate_human_handoff
 from secretaria.services.handover import HandoverManager
-from secretaria.services.patient_appointment_history import load_patient_history
+from secretaria.services.patient_appointment_history import history_read, load_patient_history
 from secretaria.services.tenant_config import get_waba_token
 from secretaria.services.typing_indicator import clear_typing, mark_typing, typing_by
 from secretaria.services.whatsapp import TenantWhatsAppCredentialMissing, WhatsAppClient
@@ -527,39 +526,18 @@ async def list_conversation_appointments(
     """
     conversation = await _get_conversation(session, tenant, conversation_id)
     history = await load_patient_history(session, tenant.id, conversation.patient_id)
-    rows = [
-        ConversationAppointmentRead(
-            id=str(entry.id),
-            status=entry.status,
-            service=entry.service,
-            start=entry.start,
-            end=entry.end,
-            professional_name=entry.professional_name,
-            unit_name=entry.unit_name,
-            insurance=entry.insurance,
-            attendee_name=entry.attendee_name,
-            open_until=entry.open_until,
-        )
-        for entry in history.entries
-    ]
-    own = [row for row in rows if row.attendee_name is None]
-    for_others = [row for row in rows if row.attendee_name is not None]
+    # Never partial by role (owner's decision, 2026-12-02); the console still reads the flag.
+    body = history_read(history)
     # Counts only: an appointment is health context and an attendee name is a third party's.
     logger.info(
         "hub_conversation_appointments_listed",
         tenant_id=str(tenant.id),
         conversation_id=str(conversation.id),
-        own=len(own),
-        for_others=len(for_others),
+        own=len(body.own),
+        for_others=len(body.for_others),
         truncated=history.truncated,
     )
-    return ConversationAppointmentsRead(
-        own=own,
-        for_others=for_others,
-        # Never partial by role (owner's decision, 2026-12-02); the console still reads the flag.
-        restricted=False,
-        truncated=history.truncated,
-    )
+    return body
 
 
 @router.get("/{conversation_id}/typing", response_model=TypingRead)

@@ -116,3 +116,16 @@ consultas agora" (o resto do painel não muda).
   TASK-044 R7) foi removido; `restricted` ficou no contrato, sempre `false`, porque o console o lê.
 - Só SQLite foi exercitado nos testes; no Postgres de produção (datas com fuso, enum, plano da ordenação por
   `start_at`; o filtro por paciente usa `ix_appointments_patient_id`) a rota ainda não rodou.
+
+## TASK-113 — o mesmo histórico para a própria paciente (2026-12-05, LOCAL, branch `task/TASK-113-conta-paciente`)
+
+- `GET /internal/brain-message/consultation-history?tenant_id=&patient_ref=` (`api/internal.py::brain_message_consultation_history`,
+  chave `X-Internal-Api-Key`): a paciente do Portal vê as próprias consultas pelo brain-api. Acha a paciente pelo
+  `patient_ref` (o `external_id` do canal Brain-Message, `services/clinic_patients.py::known_patient`) e devolve
+  **o mesmo corpo** da rota da equipe — as duas passam por `services/patient_appointment_history.py::history_read`
+  (mesma ordem, limite e "em aberto"); `restricted` sempre falso; paciente desconhecida → 200 com listas vazias.
+- `PATCH /internal/brain-message/patient` (`api/internal.py::update_brain_message_patient`): o brain-api repassa nome
+  e/ou e-mail que a paciente trocou na conta do Portal; **sobrescreve** `patients.name` / `patients.email` (ao
+  contrário de `/registered-patients`, que só preenche vazio). 204 · 404 paciente desconhecida nesta clínica · 422
+  corpo inválido. Loga só quais campos mudaram, nunca os valores. Contrato: `tasks/TASK-113/CONTRACT.md` §A.
+- Sem migração, sem worker: deploy só da API.
