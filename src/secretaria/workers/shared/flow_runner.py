@@ -27,7 +27,13 @@ from secretaria.plugins.appointment_change_notifications import (
     enqueue_appointment_change_notification,
 )
 from secretaria.plugins.post_booking import enqueue_post_booking_hooks, portal_ref_for
-from secretaria.services import open_slot, release_carry_check, release_offer, reminder_hooks
+from secretaria.services import (
+    appointment_charges,
+    open_slot,
+    release_carry_check,
+    release_offer,
+    reminder_hooks,
+)
 from secretaria.services.appointment_edit import EditDraft
 from secretaria.services.appointment_replacement import (
     ReplacedAppointment,
@@ -474,6 +480,10 @@ async def _apply_flow_result(
                         # the deposit moves to THIS booking in this transaction (no new charge)
                         # only when the provider check said REUSABLE.
                         await session.flush()
+                        # TASK-115: the billing ledger row, in this same transaction.
+                        await appointment_charges.record_pending_charge(
+                            session, booked_appointment, source=appointment_charges.SOURCE_FLOW
+                        )
                         if await release_offer.claim_carry_over(
                             session,
                             tenant_id=conv.tenant_id,

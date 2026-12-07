@@ -1172,7 +1172,7 @@ async def _persist_appointment(
     # dev terminal, and to avoid an import cycle through models -> services.
     from secretaria.core.database import async_session_factory
     from secretaria.models import Appointment, AppointmentStatus, Conversation, Patient, Tenant
-    from secretaria.services import reminder_hooks
+    from secretaria.services import appointment_charges, reminder_hooks
 
     appointment: Any | None = None
     plan_reminders = False
@@ -1211,6 +1211,11 @@ async def _persist_appointment(
                     attendee_name=attendee_name or None,
                 )
                 session.add(appointment)
+                # TASK-115: the billing ledger row, in this same transaction (a failed
+                # insert rolls the appointment back too).
+                await appointment_charges.record_pending_charge(
+                    session, appointment, source=appointment_charges.SOURCE_AGENT
+                )
                 # TASK-101: an open consultation on this window is cancelled here.
                 await open_slot.take_slot(session, appointment)
                 # TASK-032 R2: read the clinic's reminder switch in this same
