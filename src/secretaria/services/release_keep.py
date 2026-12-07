@@ -37,6 +37,7 @@ from secretaria.models.deposit_release_offer import (
 )
 from secretaria.services import (
     agenda,
+    appointment_charges,
     booking_hold,
     booking_promotion,
     open_slot,
@@ -232,6 +233,11 @@ async def accept_keep(
                 "release_keep_orphan_event", offer_id=str(offer_id), error_type=type(exc).__name__
             )
         return await _kept(session, offer_id)
+    # TASK-115: the kept consultation inherits the released one's pending charge. Staff action:
+    # only MOVES an existing row (a staff-made released row has none), never records one.
+    await appointment_charges.move_pending_charge(
+        session, from_appointment_id=released.id, to_appointment=appointment
+    )
     await session.commit()
     logger.info("release_keep_accepted", offer_id=str(offer_id), appointment_id=str(appointment.id))
     return KeepResult(ACCEPT_KEPT, appointment)

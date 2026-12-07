@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.core.logging import get_logger
 from secretaria.models import Appointment, AppointmentStatus, Tenant, is_live_status
+from secretaria.services import appointment_charges
 from secretaria.services.appointment_status import SOURCE_FLOW, log_status_transition
 from secretaria.services.patient_context import as_utc
 from secretaria.services.payments import deposit_lifecycle
@@ -102,6 +103,10 @@ async def cancel_replaced_appointment(
         new_status=AppointmentStatus.CANCELLED,
         source=SOURCE_FLOW,
         idempotency_key=f"replace:{original.id}",
+    )
+    # TASK-115: the replaced consultation is no longer billable; the new booking has its own row.
+    await appointment_charges.void_pending_charge(
+        session, original.id, reason=appointment_charges.VOID_REPLACED, now=now
     )
     money_note: str | None = None
     try:
