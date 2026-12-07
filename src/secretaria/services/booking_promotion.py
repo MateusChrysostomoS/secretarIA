@@ -38,7 +38,7 @@ from secretaria.models import (
     Professional,
     Tenant,
 )
-from secretaria.services import booking_hold, open_slot, unit_booking
+from secretaria.services import appointment_charges, booking_hold, open_slot, unit_booking
 from secretaria.services.calendar import (
     CalendarService,
     build_event_description,
@@ -316,6 +316,11 @@ async def promote(
         return Promotion(existing, created=False)
     # TASK-101: an open consultation on this window is cancelled here.
     await open_slot.take_slot(session, appointment)
+    # TASK-115: the billing ledger row, in the claim's transaction. Only the claim's winner gets
+    # here, so a retried or lost promotion (`created=False`) never writes a second row.
+    await appointment_charges.record_pending_charge(
+        session, appointment, source=appointment_charges.SOURCE_PIX_BEFORE
+    )
     await session.commit()
     await session.refresh(deposit)
     await _log_if_no_longer_accepted(session, tenant.id, appointment, snapshot)

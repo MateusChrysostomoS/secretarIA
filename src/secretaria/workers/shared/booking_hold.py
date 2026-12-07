@@ -31,7 +31,13 @@ from secretaria.models import (
 )
 from secretaria.models.deposit_release_offer import CARRY_CHECK_REFUNDED, CARRY_CHECK_UNKNOWN
 from secretaria.plugins.post_booking import enqueue_post_booking_hooks, portal_ref_for
-from secretaria.services import open_slot, release_carry_check, release_offer, reminder_hooks
+from secretaria.services import (
+    appointment_charges,
+    open_slot,
+    release_carry_check,
+    release_offer,
+    reminder_hooks,
+)
 from secretaria.services.appointment_replacement import (
     ReplacedAppointment,
     cancel_replaced_appointment,
@@ -452,6 +458,10 @@ async def _promote_booking_hold(
                 # TASK-052: a released PAID slot's deposit moves to this booking, in this
                 # transaction (the Portal booking is born here, after the code), when REUSABLE.
                 await session.flush()
+                # TASK-115: the billing ledger row, in this same transaction.
+                await appointment_charges.record_pending_charge(
+                    session, appointment, source=appointment_charges.SOURCE_CODE_GATE
+                )
                 carried = await release_offer.claim_carry_over(
                     session,
                     tenant_id=tenant.id,
