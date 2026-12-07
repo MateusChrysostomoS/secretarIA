@@ -13,6 +13,7 @@ from secretaria.models.appointment import (
     AppointmentStatus,
     is_live_status,
 )
+from secretaria.models.appointment_charge import AppointmentBillingState, AppointmentCharge
 from secretaria.models.appointment_reminder import AppointmentReminder
 from secretaria.models.booking_hold import BookingHold
 from secretaria.models.calendar_event import CalendarEvent
@@ -64,6 +65,8 @@ __all__ = [
     "Agenda",
     "AnalyticsEvent",
     "Appointment",
+    "AppointmentBillingState",
+    "AppointmentCharge",
     "AppointmentStatus",
     "AppointmentReminder",
     "BookingHold",

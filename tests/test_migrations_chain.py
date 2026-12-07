@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # (TASK-091) and e7b3d1f9a5c2 (TASK-093 Plano 3).
 # TASK-101 (2026-11-28): `b7e2d4f6a8c1` (open slot columns) sits on top of that merge.
 # TASK-107 (2026-12-01): `d3a7e1c5b9f2` (the Portal visit merge queue) sits on top of it.
-HEAD = "d3a7e1c5b9f2"
+# TASK-115 (2026-12-07): `e5c1a9d7b3f8` (the appointment_charges billing ledger) sits on top of it.
+HEAD = "e5c1a9d7b3f8"
 DELETED_DROP = "b4d0f6e8a2c5"
 ADDED_BY = "d4f8a2c6e913"
 

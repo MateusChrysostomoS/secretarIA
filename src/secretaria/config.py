@@ -61,6 +61,17 @@ class Settings(BaseSettings):
     META_APP_ID: str = ""
     META_ES_CONFIG_ID: str = ""
 
+    # --- Per-appointment billing (TASK-115 Plano 3) ---
+    # The worker cron reports each secretary-booked appointment to brain-api
+    # (POST /internal/usage-events, feature "booked_appointments"). OFF by default: rows are
+    # still written to the ledger while it is off, but appointments whose start passed while it
+    # was off are never reported. Turning it on is the owner's call (Plano 5).
+    APPOINTMENT_BILLING_ENABLED: bool = False
+    # QA / test clinics that must never be billed (secretarIA has no test-clinic marker;
+    # brain-api's Tenant.is_test is not visible here). A JSON array of tenant UUIDs or the
+    # comma-separated form - see `appointment_billing_excluded_tenants` for parsing.
+    APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS: str = ""
+
     # --- Precheck hand-off (mesh hub-and-spoke, OUTBOUND to brain-api) ---
     # DIRECTION CHANGE: secretaria used to be designed to call precheck
     # directly (PRECHECK_BASE_URL/PRECHECK_API_KEY, now removed — see
@@ -663,6 +674,39 @@ class Settings(BaseSettings):
             if origin:
                 origins.append(origin)
         return origins
+
+    @property
+    def appointment_billing_excluded_tenants(self) -> frozenset[UUID] | None:
+        """Parse APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS into a set of tenant UUIDs.
+
+        Accepts a JSON array (`["<uuid>","<uuid>"]`, the value starts with `[`) or the
+        comma-separated form; whitespace and surrounding quotes are ignored. Returns `None`
+        when ANY entry is not a UUID (or the JSON is malformed): the billing cron then treats
+        billing as disabled for that tick instead of reporting a QA clinic by mistake or
+        crashing the worker. Same lesson as `cors_origins` above - a typo in the deploy panel
+        must fail closed, never raise from a property read on every tick.
+        """
+        raw_value = self.APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS.strip()
+        if raw_value.startswith("["):
+            try:
+                parsed = json.loads(raw_value)
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(parsed, list):
+                return None
+            entries = [str(entry) for entry in parsed]
+        else:
+            entries = raw_value.split(",")
+        tenant_ids: set[UUID] = set()
+        for raw in entries:
+            cleaned = raw.strip().strip("'\"")
+            if not cleaned:
+                continue
+            try:
+                tenant_ids.add(UUID(cleaned))
+            except ValueError:
+                return None
+        return frozenset(tenant_ids)
 
     @property
     def is_production(self) -> bool:
