@@ -23,6 +23,10 @@ from secretaria.plugins.professional_notification import retry_professional_noti
 from secretaria.plugins.reminders import send_appointment_reminders
 from secretaria.services.visit_activity import MERGE_MAX_TRIES, VISIT_JOB_MAX_TRIES
 from secretaria.workers.agenda_cron import agenda_reconcile_minutes, run_agenda_reconcile
+from secretaria.workers.appointment_billing_cron import (
+    APPOINTMENT_BILLING_MINUTES,
+    report_appointment_charges,
+)
 from secretaria.workers.calendar_sync import sync_local_calendar_to_google
 from secretaria.workers.confirmation_warnings import process_confirmation_warnings
 from secretaria.workers.deploy_parity import check_deploy_parity_cron
@@ -268,6 +272,10 @@ class WorkerSettings:
         # TASK-083: link professionals brain-api bound to an account after the attach
         # (workers/agenda_cron.py). Interval/bound come from Settings; bounded, idempotent.
         cron(run_agenda_reconcile, minute=agenda_reconcile_minutes()),
+        # TASK-115 Plano 3: report the secretary's bookings to brain-api (one usage event per
+        # appointment). Claims in a short transaction, POSTs with none open; a no-op with
+        # APPOINTMENT_BILLING_ENABLED off (workers/appointment_billing_cron.py).
+        cron(report_appointment_charges, minute=APPOINTMENT_BILLING_MINUTES),
     ]
     on_startup = on_startup
     on_shutdown = on_shutdown
