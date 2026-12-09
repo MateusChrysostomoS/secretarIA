@@ -476,14 +476,17 @@ async def _apply_flow_result(
                             **result.appointment,
                         )
                         session.add(booked_appointment)
-                        # TASK-052: "Remarcar" on a slot the clinic released with a PAID deposit -
-                        # the deposit moves to THIS booking in this transaction (no new charge)
-                        # only when the provider check said REUSABLE.
+                        # Flush first: the appointment needs its id for the ledger row and the
+                        # carry-over.
                         await session.flush()
-                        # TASK-115: the billing ledger row, in this same transaction.
+                        # TASK-115: the billing ledger row, in this same transaction. This booking
+                        # IS billed (the carry-over below only moves the deposit).
                         await appointment_charges.record_pending_charge(
                             session, booked_appointment, source=appointment_charges.SOURCE_FLOW
                         )
+                        # TASK-052: "Remarcar" on a slot the clinic released with a PAID deposit -
+                        # the deposit moves to THIS booking in this transaction (no new deposit
+                        # charge) only when the provider check said REUSABLE.
                         if await release_offer.claim_carry_over(
                             session,
                             tenant_id=conv.tenant_id,

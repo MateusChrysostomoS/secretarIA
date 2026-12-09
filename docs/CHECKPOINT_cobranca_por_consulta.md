@@ -13,8 +13,13 @@ deploy**, flag **desligada** por padrão) · **Registro da tarefa:** `tasks/TASK
 | Flag | `APPOINTMENT_BILLING_ENABLED` = `False` por padrão; ligar é decisão do dono (Plano 5) |
 | Commits (`git log 3bbf787..HEAD`) | `688fd07` tabela + estado + settings · `0eedbfd` escrita do livro-razão · `ec92f99` IA e fluxo · `ade7287` portão do código e promoção do Pix · `e3e9562` "Manter"/"Marcar outra" · `3748b79` decisão, reivindicação e entrega · `25167b0` cron |
 
-Suíte nova (11 arquivos de teste: `tests/test_appointment_*`, `test_migration_appointment_charges.py` e
-`test_usage_delivery.py`) com 118 testes, todos verdes na branch. A suíte completa foi rodada à parte pelo controlador; este checkpoint não a repete.
+Suíte nova (11 arquivos de teste: `tests/test_migration_appointment_charges.py`,
+`tests/test_appointment_billing_settings.py`, `tests/test_appointment_charges_ledger.py`,
+`tests/test_appointment_charges_bot_paths.py`, `tests/test_appointment_charges_promotions.py`,
+`tests/test_appointment_charges_keep_replace.py`, `tests/test_appointment_charges_writers.py`,
+`tests/test_usage_delivery.py`, `tests/test_appointment_charges_decide.py`,
+`tests/test_appointment_charges_claim.py` e `tests/test_appointment_billing_cron.py`) com 118 testes, todos verdes na
+branch. A suíte completa foi rodada à parte pelo controlador; este checkpoint não a repete.
 
 ## 2. O que entrou
 
@@ -41,7 +46,7 @@ promoção repetida nunca cobram duas vezes.
 |---|---|---|
 | `agent` | ferramenta de agendamento da IA | `ai/tools.py::_persist_appointment` |
 | `flow` | fluxo determinístico do bot (marcação) | `workers/shared/flow_runner.py::_apply_flow_result` |
-| `code_gate` | consulta do Portal nascida depois do código | `workers/shared/booking_hold.py::_promote_booking_hold` |
+| `code_gate` | consulta do Portal nascida depois do código; o mesmo rótulo cobre a promoção da reserva que `workers/shared/deposit_fallback.py` aciona quando o Pix não pôde ser iniciado/entregue (sem efeito em dinheiro) | `workers/shared/booking_hold.py::_promote_booking_hold` |
 | `pix_before` | promoção do pagamento Pix antes da consulta | `services/booking_promotion.py::promote` (só quem venceu a reivindicação chega ao ponto da gravação; `created=False` não grava) |
 
 **Caminhos da equipe (hub, edição, bloqueios) nunca gravam linha.** Os dois casos de equipe que mexem em linha existente:
@@ -116,7 +121,9 @@ gravadas com a flag desligada.
 - A chamada HTTP acontece **sem nenhuma sessão aberta** (`deliver_usage_event`); depois `finish_delivery` roda uma
   segunda transação curta, cada escrita guardada por `id AND claim_token AND status = 'pending'`: quem perdeu a
   reivindicação (lease vencida e retomada por outro tick) não altera nada (`lost`).
-- Qualquer 2xx -> `sent`. **HTTP 409** (o brain-api já tem esse `event_id`) -> `sent` com `last_error = http_409`.
+- Qualquer 2xx -> `sent`. O brain-api de hoje responde `event_id` repetido com **200 `recorded=false`**, que também conta
+  como enviado (qualquer 2xx é sucesso). **HTTP 409** (o brain-api já tem esse `event_id`) é tratado de forma defensiva,
+  conforme a SPEC §9 -> `sent` com `last_error = http_409`.
 - Qualquer outra falha (rede, timeout, 4xx, 5xx, não configurado) -> `attempts += 1`, `last_error` (`network`,
   `unconfigured` ou `http_<status>`), `next_attempt_at = agora + backoff(attempts)` e a reivindicação é solta.
 - **Backoff** (`backoff`): `min(5 min * 2^(tentativas-1), 6 h)`, ou seja 5, 10, 20, 40, 80, 160, 320 min e depois 6 h.
@@ -141,7 +148,8 @@ nada.
 | `APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS` | clínicas de QA que nunca são cobradas (a secretarIA não tem marca de clínica de teste; o `Tenant.is_test` do brain-api não é visível aqui). Aceita **lista JSON** (`["<uuid>","<uuid>"]`, valor começando com `[`) ou **separado por vírgula**; espaços e aspas em volta são ignorados |
 | `BRAIN_API_BASE_URL`, `INTERNAL_API_KEY` | já existentes; usados na entrega. Sem eles a entrega falha como `unconfigured` e a linha segue pendente com backoff |
 
-**Valor malformado na lista de exclusão** (JSON inválido ou qualquer item que não seja UUID): `appointment_billing_excluded_tenants`
+**Valor malformado na lista de exclusão** (JSON inválido, JSON válido que não seja uma lista, por exemplo um objeto, ou
+qualquer item que não seja UUID): `appointment_billing_excluded_tenants`
 devolve `None` e o tick **não relata nem anula nada** (falha fechada: nunca cobrar uma clínica de QA por engano); a janela
 `enabled_since` continua acompanhando a flag real. Lista vazia é válida (nenhuma exclusão).
 
@@ -167,19 +175,25 @@ sempre o mesmo par).
 
 1. **brain-api (Plano 2) primeiro.**
 2. `alembic upgrade head` **à mão** (revisão `e5c1a9d7b3f8`, sobre `d3a7e1c5b9f2`). Só cria tabelas; o código anterior
-   (API ou worker, o que subir primeiro) as ignora.
+   (API ou worker, o que subir primeiro) as ignora. **ATENÇÃO: o código novo (API ou worker) NUNCA pode rodar antes de
+   essa migração estar aplicada**, porque os caminhos do bot gravam o livro-razão mesmo com a flag desligada; sem a
+   tabela, toda marcação da secretária volta atrás (o caminho da IA diz à paciente que está marcado sem linha no banco;
+   fluxo, portão do código e Pix falham). Depois do deploy, conferir o `alembic_head` que o worker loga na subida.
 3. `secretaria_api` + `secretaria-worker` **juntos** (a gravação das linhas é do worker, e o `release_keep` roda na API).
 4. **Flag ligada por último** (Plano 5), por decisão do dono. Definir `APPOINTMENT_BILLING_EXCLUDED_TENANT_IDS` com as
    clínicas de QA **antes** de ligar.
 
-Reversão: `alembic downgrade d3a7e1c5b9f2` (apaga as duas tabelas: o que já foi relatado fica no brain-api, mas o que
-estava pendente nunca seria enviado).
+Reversão: a alavanca mais rápida é **desligar `APPOINTMENT_BILLING_ENABLED`** (o cron para de relatar no próximo tick;
+as linhas continuam sendo gravadas). Só depois, se preciso, `alembic downgrade d3a7e1c5b9f2` (apaga as duas tabelas: o
+que já foi relatado fica no brain-api, mas o que estava pendente nunca seria enviado). Há uma **segunda chave do outro
+lado**: o brain-api só repassa à Stripe quando o seu próprio `USAGE_METER_DELIVERY_ENABLED=true` (SPEC §9).
 
 ## 9. Pontos em aberto
 
 - **Horário em aberto (TASK-101)**: a consulta liberada ("Liberar horário") continua viva (`scheduled`/`confirmed`) e, se
   ninguém tomar o horário, **é cobrada**. A SPEC §10 item 2 assume que sim; confirmar com o dono. Se alguém tomar, a em
-  aberto é cancelada e a linha é anulada (`cancelled`).
+  aberto é cancelada, e a linha é anulada (`cancelled`) **na hora do relato** (o tick do cron depois do início da
+  consulta), não no momento da tomada.
 - **Clínicas de QA**: aqui são excluídas pela lista de ambiente; o brain-api também precisa recusar clínica com
   `Tenant.is_test` (SPEC §9). Confirmar no Plano 2.
 

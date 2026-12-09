@@ -455,13 +455,19 @@ async def _promote_booking_hold(
                     session, tenant.id, held.insurance, held.professional_id
                 )
                 session.add(appointment)
-                # TASK-052: a released PAID slot's deposit moves to this booking, in this
-                # transaction (the Portal booking is born here, after the code), when REUSABLE.
+                # Flush first: the appointment needs its id for the ledger row and the carry-over.
                 await session.flush()
-                # TASK-115: the billing ledger row, in this same transaction.
+                # TASK-115: the billing ledger row, in this same transaction. This booking IS
+                # billed (the carry-over below only moves the deposit, it does not waive the
+                # charge). `_promote_booking_hold` is also reached from
+                # workers/shared/deposit_fallback.py (Pix could not be started/delivered), and
+                # the `code_gate` source label covers that booking-hold promotion too (no money
+                # effect).
                 await appointment_charges.record_pending_charge(
                     session, appointment, source=appointment_charges.SOURCE_CODE_GATE
                 )
+                # TASK-052: a released PAID slot's deposit moves to this booking, in this
+                # transaction (the Portal booking is born here, after the code), when REUSABLE.
                 carried = await release_offer.claim_carry_over(
                     session,
                     tenant_id=tenant.id,
