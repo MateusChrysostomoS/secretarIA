@@ -18,7 +18,7 @@ Suíte nova (11 arquivos de teste: `tests/test_migration_appointment_charges.py`
 `tests/test_appointment_charges_bot_paths.py`, `tests/test_appointment_charges_promotions.py`,
 `tests/test_appointment_charges_keep_replace.py`, `tests/test_appointment_charges_writers.py`,
 `tests/test_usage_delivery.py`, `tests/test_appointment_charges_decide.py`,
-`tests/test_appointment_charges_claim.py` e `tests/test_appointment_billing_cron.py`) com 118 testes, todos verdes na
+`tests/test_appointment_charges_claim.py` e `tests/test_appointment_billing_cron.py`) com 120 testes, todos verdes na
 branch. A suíte completa foi rodada à parte pelo controlador; este checkpoint não a repete.
 
 ## 2. O que entrou
