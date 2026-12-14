@@ -30,7 +30,10 @@ editar).
 **Continua só do gestor (a secretária recebe 403):** todas as rotas de `/tenants/me/payment-accounts`, os
 campos de pagamento acima (`pix_*`, `payment_provider`, `deposit_timing`, `deposit_hold_ttl_minutes`,
 `paid_notices_auto_approved`), resolver um "pagamento que precisa de decisão" (médicos e gestores), a conexão
-do WhatsApp e o `google_calendar_id` de um profissional (`ensure_may_set_calendar_id`).
+do WhatsApp e o `google_calendar_id` de um profissional (`ensure_may_set_calendar_id`) — também ao **criar**
+um profissional: `create_professional` (em `api/hub/professionals.py`) passa um valor não vazio pelo mesmo
+portão e por `check_calendar_id_free` (409 `calendar_in_use`) antes de gravar; vazio/ausente segue livre para a
+secretária (revisão independente C2, 2026-12-14, `tasks/TASK-123/REVIEW.md` no BRAIN).
 
 A regra de pagamento **de um convênio** (`custom_payment_note`) é configuração, não pagamento da clínica: a
 secretária escreve.
