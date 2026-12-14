@@ -130,10 +130,19 @@ async def test_the_manager_submits_a_source(client, world):
     assert response.status_code == 202
 
 
-@pytest.mark.parametrize("role", ["doctor", "secretary"])
+async def test_the_secretary_submits_a_source(client, world):
+    """TASK-123 (owner, 2026-12-13): the secretary edits the clinic like the manager."""
+    world["caller"]["claim"] = SubscriptionClaim(
+        tenant_id=world["a"], active=True, role="secretary"
+    )
+    response = await client.post(BASE, json={"kind": "text", "text": TEXT}, headers=HEADERS)
+    assert response.status_code == 202
+
+
+@pytest.mark.parametrize("role", ["doctor"])
 async def test_only_the_manager_submits_a_source(client, world, role):
     """TASK-091 T4: the clinic's context is the clinic's data - a doctor who is not the manager
-    (and the desk) read it but never feed it."""
+    reads it but never feeds it (the secretary feeds it since TASK-123)."""
     world["caller"]["claim"] = SubscriptionClaim(tenant_id=world["a"], active=True, role=role)
     response = await client.post(BASE, json={"kind": "text", "text": TEXT}, headers=HEADERS)
     assert response.status_code == 403

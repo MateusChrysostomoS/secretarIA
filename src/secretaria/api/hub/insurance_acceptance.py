@@ -35,8 +35,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.api.hub.deps import (
+    config_editor_only,
     get_current_tenant,
-    manager_only,
     professional_reader,
     professional_writer,
 )
@@ -567,7 +567,7 @@ async def get_clinic_matrix(
 @router.put(
     "/insurance-acceptance/clinic/units/{unit_key}",
     response_model=InsuranceMatrixRead,
-    dependencies=[Depends(manager_only)],
+    dependencies=[Depends(config_editor_only)],
 )
 async def put_clinic_matrix_slice(
     unit_key: str,
@@ -582,7 +582,7 @@ async def put_clinic_matrix_slice(
 @router.post(
     "/insurance-acceptance/clinic/copy",
     response_model=InsuranceMatrixRead,
-    dependencies=[Depends(manager_only)],
+    dependencies=[Depends(config_editor_only)],
 )
 async def post_clinic_matrix_copy(
     body: InsuranceMatrixCopy,
@@ -647,7 +647,7 @@ async def post_professional_matrix_copy(
     "/professionals/{professional_id}/insurance-acceptance/plan-order",
     # Junção 090+091: the clinic's ONE convênio order is clinic data - the manager only, even
     # through a doctor's own matrix (TASK-091 T4: a self-only doctor writes nothing of it).
-    dependencies=[Depends(manager_only)],
+    dependencies=[Depends(config_editor_only)],
 )
 async def put_professional_plan_order(
     professional_id: str,

@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from secretaria.api.hub.deps import (
     get_current_tenant,
     professional_reader,
-    require_clinic_manager,
+    require_clinic_config_editor,
 )
 from secretaria.core.database import get_session
 from secretaria.models import Tenant
@@ -50,7 +50,7 @@ class ProfessionalAgendaOut(BaseModel):
 @router.post("/agendas/sync", response_model=AgendaSyncOut)
 async def sync_agendas(
     body: AgendaSyncBody | None = None,
-    tenant: Tenant = Depends(require_clinic_manager),
+    tenant: Tenant = Depends(require_clinic_config_editor),
     session: AsyncSession = Depends(get_session),
 ) -> AgendaSyncOut:
     result = await sync_tenant_agendas(session, tenant.id)

@@ -69,12 +69,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.api.hub.deps import (
-    ensure_clinic_manager,
+    config_editor_only,
+    ensure_clinic_config_editor,
     ensure_may_set_calendar_id,
     get_current_tenant,
     get_staff_claim,
     is_self_only_doctor,
-    manager_only,
     professional_writer,
 )
 from secretaria.core.catalog_limits import CatalogLimitExceeded
@@ -222,7 +222,7 @@ async def list_professionals(
     "",
     response_model=ProfessionalRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(manager_only)],
+    dependencies=[Depends(config_editor_only)],
 )
 async def create_professional(
     body: ProfessionalCreate,
@@ -266,8 +266,9 @@ async def update_professional(
 ) -> ProfessionalRead:
     data = body.model_dump(exclude_unset=True)
     if "is_active" in data:
-        # TASK-091 T4: turning a professional on or off spends/frees a seat of the clinic's plan.
-        ensure_clinic_manager(claim)
+        # TASK-091 T4: turning a professional on or off spends/frees a seat of the clinic's plan -
+        # the manager's or the secretary's call (TASK-123), never the doctor's.
+        ensure_clinic_config_editor(claim)
     ensure_may_set_calendar_id(claim, data)
     professional = await _get_professional(session, tenant, professional_id)
     await _check_calendar_id_free(session, tenant, professional, data)
@@ -377,7 +378,7 @@ async def update_professional_config(
 @router.post(
     "/calendars",
     response_model=ProfessionalCalendarBulkResult,
-    dependencies=[Depends(manager_only)],
+    dependencies=[Depends(config_editor_only)],
 )
 async def create_professional_calendars(
     tenant: Tenant = Depends(get_current_tenant),

@@ -131,15 +131,15 @@ async def test_missing_key_is_422_and_never_clears(client: AsyncClient, db):
 
 
 async def test_only_the_clinic_manager_may_write(client: AsyncClient, db):
-    """TASK-091 T4 (was: any role of the tenant may write)."""
+    """TASK-091 T4 (was: any role of the tenant may write); the secretary too since TASK-123."""
     tenant = await _seed(db, "A")
-    allowed = [{"role": "manager"}, {"role": "doctor", "is_owner": True}]
+    allowed = [{"role": "manager"}, {"role": "doctor", "is_owner": True}, {"role": "secretary"}]
     for flags in allowed:
         response = await client.patch(
             PATCH, json={"contact_email": "gestor@example.com"}, headers=_auth(tenant, **flags)
         )
         assert response.status_code == 200, (flags, response.text)
-    for role in ("doctor", "secretary"):
+    for role in ("doctor",):
         response = await client.patch(
             PATCH, json={"contact_email": f"{role}@example.com"}, headers=_auth(tenant, role=role)
         )

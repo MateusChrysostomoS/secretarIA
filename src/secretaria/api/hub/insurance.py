@@ -29,11 +29,12 @@ switching OFF never is. A catalog line answers 422 `not_custom_plan` (OFF delete
 
 Payment rule (TASK-090 Adendo 1, contract C6): every line (catalog or "Outro", clinic or doctor)
 may carry an optional `custom_payment_note`, returned on every read. Writing it - the two PUT
-.../payment-note routes, or a note sent with a custom POST - is for a clinic MANAGER only
-(`require_clinic_manager` / `ensure_clinic_manager`), except a DOCTOR's line (contract C8, owner
-2026-11-24): the manager OR that doctor himself - the `doctor` user whose linked professional is
-the path's (`require_clinic_manager_or_own_professional` /
-`ensure_clinic_manager_or_own_professional`); secretaries and other doctors stay 403. Goes through
+.../payment-note routes, or a note sent with a custom POST - is for the clinic MANAGER or the
+SECRETARY (TASK-123: the convênio payment rule is configuration, not the clinic's own payments;
+`require_clinic_config_editor` / `ensure_clinic_config_editor`), and on a DOCTOR's line (contract
+C8, owner 2026-11-24) also for that doctor himself - the `doctor` user whose linked professional
+is the path's (`require_clinic_manager_or_own_professional` /
+`ensure_clinic_manager_or_own_professional`); other doctors stay 403. Goes through
 services/insurance_payment_note.clean_payment_note (one place) and answers 422
 `payment_note_too_long` above 1000 characters of the cleaned text (never truncated). The note is
 never logged (only whether a rule is set). Only the AI reads it (`get_insurance_payment_rule`).
@@ -59,14 +60,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.api.hub.deps import (
-    ensure_clinic_manager,
+    config_editor_only,
+    ensure_clinic_config_editor,
     ensure_clinic_manager_or_own_professional,
     get_current_tenant,
-    manager_only,
     path_professional_uuid,
     professional_reader,
     professional_writer,
-    require_clinic_manager,
+    require_clinic_config_editor,
     require_clinic_manager_or_own_professional,
 )
 from secretaria.core.catalog_limits import (
@@ -196,14 +197,14 @@ def _payment_note(raw: str | None) -> str | None:
 
 
 def _ensure_manager_writes_note(request: Request, note: str | None) -> None:
-    """A custom POST that carries a rule: only a clinic manager writes a payment rule (C6).
-    Without a rule the POST keeps the route's own gate (the manager only, TASK-091 T4)."""
+    """A custom POST that carries a rule: the manager or the secretary writes a payment rule (C6,
+    TASK-123). Without a rule the POST keeps the route's own gate."""
     if note is None:
         return
     claim: SubscriptionClaim | None = getattr(request.state, "staff_subscription_claim", None)
     if claim is None:  # fail closed: never an AttributeError -> 500
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or inactive subscription token")
-    ensure_clinic_manager(claim)
+    ensure_clinic_config_editor(claim)
 
 
 def _ensure_rule_writer_for_professional(
@@ -303,7 +304,7 @@ async def get_insurance_mode(tenant: Tenant = Depends(get_current_tenant)) -> In
 
 
 @router.put(
-    "/insurance-mode", response_model=InsuranceModeRead, dependencies=[Depends(manager_only)]
+    "/insurance-mode", response_model=InsuranceModeRead, dependencies=[Depends(config_editor_only)]
 )
 async def put_insurance_mode(
     body: InsuranceModeUpdate,
@@ -371,7 +372,7 @@ async def get_tenant_insurance_plans(
 @router.put(
     "/insurance-plans",
     response_model=list[TenantInsurancePlanRead],
-    dependencies=[Depends(manager_only)],
+    dependencies=[Depends(config_editor_only)],
 )
 async def put_tenant_insurance_plans(
     body: TenantInsurancePlansUpdate,
@@ -409,7 +410,7 @@ async def put_tenant_insurance_plans(
     "/insurance-plans/custom",
     response_model=TenantInsurancePlanRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(manager_only)],
+    dependencies=[Depends(config_editor_only)],
 )
 async def post_tenant_insurance_plan_custom(
     body: TenantInsurancePlanCustomCreate,
@@ -450,7 +451,7 @@ async def post_tenant_insurance_plan_custom(
 async def put_tenant_insurance_plan_payment_note(
     plan_id: str,
     body: PaymentNoteUpdate,
-    tenant: Tenant = Depends(require_clinic_manager),
+    tenant: Tenant = Depends(require_clinic_config_editor),
     session: AsyncSession = Depends(get_session),
 ) -> TenantInsurancePlanRead:
     """Set or clear (null/blank) the payment rule of one of the clinic's lines - catalog
@@ -482,7 +483,7 @@ async def put_tenant_insurance_plan_payment_note(
 @router.put(
     "/insurance-plans/{plan_id}/active",
     response_model=TenantInsurancePlanRead,
-    dependencies=[Depends(manager_only)],
+    dependencies=[Depends(config_editor_only)],
 )
 async def put_tenant_insurance_plan_active(
     plan_id: str,
@@ -524,7 +525,7 @@ async def put_tenant_insurance_plan_active(
 @router.put(
     "/insurance-plans/order",
     response_model=list[TenantInsurancePlanRead],
-    dependencies=[Depends(manager_only)],
+    dependencies=[Depends(config_editor_only)],
 )
 async def put_tenant_insurance_plan_order(
     body: TenantInsurancePlanOrderUpdate,

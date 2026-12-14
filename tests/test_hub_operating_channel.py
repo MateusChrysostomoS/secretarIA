@@ -109,14 +109,7 @@ async def test_requires_authentication(client: AsyncClient, db):
     assert await _stored(db, tenant.id) == "brain_message"
 
 
-@pytest.mark.parametrize(
-    "claims",
-    [
-        {"role": "secretary"},
-        {"role": "doctor"},
-        {"role": "secretary", "is_manager": True},
-    ],
-)
+@pytest.mark.parametrize("claims", [{"role": "doctor"}])
 async def test_secretary_and_plain_doctor_are_refused(
     client: AsyncClient, db, released_whatsapp, claims
 ):
@@ -144,6 +137,8 @@ async def test_token_without_role_is_refused(client: AsyncClient, db):
         {"role": "manager"},
         {"role": "doctor", "is_owner": True},
         {"role": "doctor", "is_manager": True},
+        # TASK-123 (owner, 2026-12-13): the secretary edits the clinic like the manager.
+        {"role": "secretary"},
     ],
 )
 async def test_manager_and_owner_or_manager_doctor_may_change(client: AsyncClient, db, claims):

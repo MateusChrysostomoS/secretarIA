@@ -26,7 +26,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from secretaria.api.hub.deps import get_current_tenant, manager_only
+from secretaria.api.hub.deps import config_editor_only, get_current_tenant
 from secretaria.core.database import get_session
 from secretaria.core.logging import get_logger
 from secretaria.models import Tenant
@@ -126,7 +126,7 @@ async def list_units(
     "",
     response_model=UnitRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(manager_only)],
+    dependencies=[Depends(config_editor_only)],
 )
 async def create_unit(
     body: UnitCreate,
@@ -144,7 +144,7 @@ async def create_unit(
     return _read_model(unit)
 
 
-@router.patch("/{unit_id}", response_model=UnitRead, dependencies=[Depends(manager_only)])
+@router.patch("/{unit_id}", response_model=UnitRead, dependencies=[Depends(config_editor_only)])
 async def update_unit(
     unit_id: str,
     body: UnitUpdate,

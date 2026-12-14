@@ -60,8 +60,9 @@ async def test_a_clinic_convenio_line_is_written_by_the_manager_only(world, meth
     url = path.format(plan=uuid4())
     world["as_self_only"](world["a"].id)
     assert _forbidden(await _call(world, method, url, body))
+    # TASK-123 (owner, 2026-12-13): the secretary edits the clinic configuration like the manager.
     world["as_role"]("secretary")
-    assert _forbidden(await _call(world, method, url, body))
+    assert _passed_the_gate(await _call(world, method, url, body))
     world["as_manager"]()
     assert _passed_the_gate(await _call(world, method, url, body))
 
@@ -74,8 +75,9 @@ async def test_the_clinic_convenio_order_through_a_doctors_matrix_is_the_manager
     own = f"/tenants/me/professionals/{world['a'].id}/insurance-acceptance/plan-order"
     world["as_self_only"](world["a"].id)
     assert _forbidden(await _call(world, "PUT", own, body))
+    # TASK-123 (owner, 2026-12-13): the secretary edits the clinic configuration like the manager.
     world["as_role"]("secretary")
-    assert _forbidden(await _call(world, "PUT", own, body))
+    assert _passed_the_gate(await _call(world, "PUT", own, body))
     world["as_manager"]()
     assert _passed_the_gate(await _call(world, "PUT", own, body))
 
@@ -97,8 +99,9 @@ async def test_a_doctors_own_convenio_line_is_his_or_the_managers(world, method,
     on_b = path.format(p=world["b"].id, plan=uuid4())
     world["as_self_only"](world["a"].id)  # another doctor
     assert _forbidden(await _call(world, method, on_b, body))
+    # TASK-123 (owner, 2026-12-13): the secretary edits the clinic configuration like the manager.
     world["as_role"]("secretary")
-    assert _forbidden(await _call(world, method, on_b, body))
+    assert _passed_the_gate(await _call(world, method, on_b, body))
     world["as_self_only"](world["b"].id)  # the doctor himself
     assert _passed_the_gate(await _call(world, method, on_b, body))
     world["as_manager"]()
@@ -122,11 +125,10 @@ async def test_deleting_a_service_is_the_managers_only(world):
     path = f"/tenants/me/services/{world['consulta'].id}"
     world["as_self_only"](world["a"].id)
     assert _forbidden(await _call(world, "DELETE", path))
-    world["as_role"]("secretary")
-    assert _forbidden(await _call(world, "DELETE", path))
     async with world["db"]() as session:
         assert await session.get(Service, world["consulta"].id) is not None
-    world["as_manager"]()
+    # TASK-123 (owner, 2026-12-13): the secretary edits the clinic configuration like the manager.
+    world["as_role"]("secretary")
     assert (await _call(world, "DELETE", path)).status_code == 204
 
 
@@ -161,8 +163,10 @@ async def test_units_a_doctor_reads_only_his_own_and_the_manager_links_two_witho
 
 GATES = {
     hub_deps.manager_only,
+    hub_deps.config_editor_only,
     hub_deps.professional_writer,
     hub_deps.require_clinic_manager,
+    hub_deps.require_clinic_config_editor,
     hub_deps.require_clinic_manager_or_own_professional,
     hub_deps.require_clinic_clinician,
 }
@@ -171,8 +175,9 @@ GATES = {
 # not "who configures the clinic" (the agenda by agenda scope, conversations, the simulator...).
 # A new write route must declare a gate or be listed here WITH its reason.
 DECIDED_ELSEWHERE = {
-    ("PUT", "/tenants/me/configuration"): "_require_configuration_roles: clinic half = manager, "
-    "professional half = manager or self (TASK-091 T4)",
+    ("PUT", "/tenants/me/configuration"): "_require_configuration_roles: clinic half = manager or "
+    "secretary, its payment fields = manager, professional half = manager, secretary or self "
+    "(TASK-091 T4, TASK-123)",
     ("PUT", "/tenants/me/professionals/{professional_id}/units"): "handler: "
     "ensure_clinic_manager_or_own_professional",
     ("POST", "/tenants/me/simulation/turn"): "the doctor's 'Testar': no side effect on any patient",

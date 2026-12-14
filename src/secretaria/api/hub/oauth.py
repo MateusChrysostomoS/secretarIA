@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from secretaria.api.hub.deps import get_current_tenant, manager_only, professional_writer
+from secretaria.api.hub.deps import config_editor_only, get_current_tenant, professional_writer
 from secretaria.config import get_settings
 from secretaria.core.database import get_session
 from secretaria.core.logging import get_logger
@@ -93,7 +93,7 @@ async def _enqueue_local_sync(
         )
 
 
-@router.get("/tenants/me/calendar/oauth/start", dependencies=[Depends(manager_only)])
+@router.get("/tenants/me/calendar/oauth/start", dependencies=[Depends(config_editor_only)])
 async def oauth_start(tenant: Tenant = Depends(get_current_tenant)) -> dict:
     """Return the Google consent URL (the frontend redirects the browser to it)."""
     settings = get_settings()
@@ -255,7 +255,7 @@ async def professional_calendar_disconnect(
     return {"status": "disconnected", "professional_id": str(professional.id)}
 
 
-@router.post("/tenants/me/calendar/disconnect", dependencies=[Depends(manager_only)])
+@router.post("/tenants/me/calendar/disconnect", dependencies=[Depends(config_editor_only)])
 async def calendar_disconnect(
     tenant: Tenant = Depends(get_current_tenant),
     session: AsyncSession = Depends(get_session),

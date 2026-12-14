@@ -270,13 +270,14 @@ async def test_switching_to_the_value_it_has_is_a_200_no_op(client, hub):
 
 @pytest.mark.parametrize(
     ("role", "is_owner", "is_manager"),
-    [("doctor", False, False), ("secretary", False, False)],
+    [("doctor", False, False)],
 )
 async def test_a_non_manager_neither_creates_nor_switches_the_clinics_outro(
     client, hub, role, is_owner, is_manager
 ):
     """Same gate as `POST /insurance-plans/custom`, which TASK-091 T4 closed to the manager
-    (junção 090+091: the more restrictive rule wins). Nothing changes."""
+    (junção 090+091: the more restrictive rule wins; the secretary joined it in TASK-123).
+    Nothing changes."""
     hub.claim.update(role=role, is_owner=is_owner, is_manager=is_manager)
     created = await client.post(
         "/tenants/me/insurance-plans/custom", json={"custom_name": "Saúde Caixa"}, headers=HEADERS
@@ -477,8 +478,8 @@ async def test_doctor_route_role_gate_is_the_custom_posts(client, hub):
         session.add(own)
         await session.commit()
     # Junção 090+091 (the more restrictive rule): the manager or that doctor himself (TASK-091
-    # T4) - never a secretary.
-    w.claim.update(role="secretary", is_owner=False, is_manager=False)
+    # T4) - never another doctor. The secretary may, like the manager (TASK-123).
+    w.claim.update(role="doctor", is_owner=False, is_manager=False, professional_id=uuid4())
     resp = await client.put(
         _doctor_url(doctor.id, own.id), json={"is_active": False}, headers=HEADERS
     )
@@ -486,6 +487,11 @@ async def test_doctor_route_role_gate_is_the_custom_posts(client, hub):
     w.claim.update(role="doctor", is_owner=False, is_manager=False, professional_id=doctor.id)
     resp = await client.put(
         _doctor_url(doctor.id, own.id), json={"is_active": False}, headers=HEADERS
+    )
+    assert resp.status_code == 200
+    w.claim.update(role="secretary", is_owner=False, is_manager=False, professional_id=None)
+    resp = await client.put(
+        _doctor_url(doctor.id, own.id), json={"is_active": True}, headers=HEADERS
     )
     assert resp.status_code == 200
 

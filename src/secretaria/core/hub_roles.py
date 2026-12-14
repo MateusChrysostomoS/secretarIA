@@ -8,7 +8,8 @@ role MAY do inside the hub. Same meaning of "gestor" as brain-api's own portal:
   * `doctor` with `is_owner` or `is_manager`           -> clinic manager (the solo-clinic
     owner is exactly `role=doctor, is_owner=True, is_manager=True`)
   * `doctor` without either flag                       -> clinician, NOT a manager
-  * `secretary`                                        -> neither, whatever its flags say
+  * `secretary`                                        -> neither, whatever its flags say;
+                                                          but a clinic CONFIG EDITOR (TASK-123)
   * anything else (`admin`, legacy `tenant_owner`, a differently-cased or invented string,
     an absent role)                                    -> neither. No normalisation.
 """
@@ -28,3 +29,10 @@ def is_clinic_manager(role: str | None, is_owner: bool, is_manager: bool) -> boo
 def is_clinic_clinician(role: str | None) -> bool:
     """True for `manager` and `doctor`; never for `secretary` or an unknown/absent role."""
     return role in (ROLE_MANAGER, ROLE_DOCTOR)
+
+
+def is_clinic_config_editor(role: str | None, is_owner: bool, is_manager: bool) -> bool:
+    """Who edits the clinic's configuration (TASK-123, owner 2026-12-13): the clinic manager, and
+    the `secretary` - "como o gestor, sem mexer em acessos". Payments stay the manager's, and access
+    management lives in brain-api; both are decided elsewhere, never here."""
+    return is_clinic_manager(role, is_owner, is_manager) or role == ROLE_SECRETARY

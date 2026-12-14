@@ -38,7 +38,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
-from secretaria.api.hub.deps import get_current_tenant, manager_only, require_clinic_manager
+from secretaria.api.hub.deps import (
+    config_editor_only,
+    get_current_tenant,
+    require_clinic_config_editor,
+)
 from secretaria.core.catalog_limits import (
     SERVICES_PER_CLINIC,
     SERVICES_PER_PROFESSIONAL,
@@ -199,7 +203,7 @@ async def list_services(
     "",
     response_model=ServiceCreated,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(manager_only)],
+    dependencies=[Depends(config_editor_only)],
 )
 async def create_service(
     payload: ServiceCreate,
@@ -334,7 +338,7 @@ async def create_service(
     )
 
 
-@router.put("/order", response_model=list[ServiceRead], dependencies=[Depends(manager_only)])
+@router.put("/order", response_model=list[ServiceRead], dependencies=[Depends(config_editor_only)])
 async def order_services(
     payload: ServiceOrderUpdate,
     tenant: Tenant = Depends(get_current_tenant),
@@ -366,7 +370,9 @@ async def order_services(
     return [_read_model(row, offering) for row in catalog]
 
 
-@router.patch("/{service_id}", response_model=ServiceRead, dependencies=[Depends(manager_only)])
+@router.patch(
+    "/{service_id}", response_model=ServiceRead, dependencies=[Depends(config_editor_only)]
+)
 async def update_service(
     service_id: str,
     payload: ServiceUpdate,
@@ -423,7 +429,7 @@ async def update_service(
 @router.delete("/{service_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_service(
     service_id: str,
-    tenant: Tenant = Depends(require_clinic_manager),
+    tenant: Tenant = Depends(require_clinic_config_editor),
     session: AsyncSession = Depends(get_session),
 ) -> None:
     """Delete a service for the whole clinic (TASK-090 C2). Clinic managers only (403 otherwise).

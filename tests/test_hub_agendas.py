@@ -109,7 +109,14 @@ async def test_sync_only_touches_the_callers_tenant(client, world):
     assert await _agenda_ids(world["db"], world["x_c"]) == [None]
 
 
-@pytest.mark.parametrize("role", ["secretary", "doctor"])
+async def test_the_secretary_syncs(client, world):
+    """TASK-123 (owner, 2026-12-13): the secretary edits the clinic like the manager."""
+    world["role"]["value"] = "secretary"
+    response = await client.post("/tenants/me/agendas/sync", headers=HEADERS)
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize("role", ["doctor"])
 async def test_sync_is_manager_only(client, world, role):
     world["role"]["value"] = role
     response = await client.post("/tenants/me/agendas/sync", headers=HEADERS)

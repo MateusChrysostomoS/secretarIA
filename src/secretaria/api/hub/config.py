@@ -46,13 +46,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.api.hub.deps import (
+    config_editor_only,
+    ensure_clinic_config_editor,
     ensure_clinic_manager,
     ensure_clinic_manager_or_own_professional,
     ensure_may_set_calendar_id,
     get_current_tenant,
     get_staff_claim,
-    manager_only,
-    require_clinic_manager,
+    require_clinic_config_editor,
 )
 from secretaria.core.catalog_limits import CatalogLimitExceeded
 from secretaria.core.database import get_session
@@ -90,18 +91,46 @@ async def _sweep_prices_after_commit(request: Request, tenant: Tenant, *patches:
     )
 
 
+PAYMENT_CONFIG_FIELDS: frozenset[str] = frozenset(
+    {
+        "pix_deposit_enabled",
+        "pix_deposit_percent",
+        "pix_refund_window_hours",
+        "pix_difference_refund_min_days",
+        "pix_retention_policy",
+        "pix_partial_refund_percent",
+        "pix_reschedule_limit",
+        "payment_provider",
+        "deposit_timing",
+        "deposit_hold_ttl_minutes",
+        "paid_notices_auto_approved",
+    }
+)
+
+
+def _ensure_payment_fields_writer(claim: SubscriptionClaim, data: dict) -> None:
+    """The "Pagamento do sinal" stays the manager's (TASK-123, owner 2026-12-13): the secretary
+    edits the rest of the configuration but never a payment field."""
+    if PAYMENT_CONFIG_FIELDS & data.keys():
+        ensure_clinic_manager(claim)
+
+
 def _require_configuration_roles(
     claim: SubscriptionClaim, tenant_data: dict, professional_id: str | None
 ) -> None:
     """TASK-091 T4 - who may save what in PUT /tenants/me/configuration. Runs FIRST: before any
     validation, read or mutation, and refuses the WHOLE save (never half of it).
 
-    * any field of the clinic (its data, messages, reminders, pix incl. `pix_deposit_percent`,
-      post-consult...) -> the clinic manager only;
-    * the professional half -> the manager, or the doctor himself (`claim.professional_id`).
+    * any field of the clinic (its data, messages, reminders, post-consult...) -> the clinic manager
+      or the secretary (TASK-123);
+    * a PAYMENT field of the clinic (`PAYMENT_CONFIG_FIELDS`: pix/sinal rules, provider, timing) ->
+      the clinic manager only, even inside a save that also carries other fields;
+    * the professional half -> the manager or the secretary, or the doctor himself
+      (`claim.professional_id`).
     """
     if tenant_data:
-        ensure_clinic_manager(claim)
+        ensure_clinic_config_editor(claim)
+        _ensure_payment_fields_writer(claim, tenant_data)
     if professional_id is not None:
         try:
             target = UUID(str(professional_id))
@@ -119,7 +148,7 @@ async def get_config(
 
 
 @router.patch(
-    "/contact-email", response_model=ContactEmailRead, dependencies=[Depends(manager_only)]
+    "/contact-email", response_model=ContactEmailRead, dependencies=[Depends(config_editor_only)]
 )
 async def update_contact_email(
     body: ContactEmailUpdate,
@@ -142,7 +171,7 @@ OPERATING_CHANNEL_UNAVAILABLE_MESSAGE = "Esta opção ainda não está disponív
 @router.patch("/operating-channel", response_model=OperatingChannelRead)
 async def update_operating_channel(
     body: OperatingChannelUpdate,
-    tenant: Tenant = Depends(require_clinic_manager),
+    tenant: Tenant = Depends(require_clinic_config_editor),
     session: AsyncSession = Depends(get_session),
 ) -> OperatingChannelRead:
     """Where the secretarIA serves this clinic's patients (TASK-084); the ONLY writer of it.
@@ -177,10 +206,11 @@ async def update_operating_channel(
     )
 
 
-@router.put("/config", response_model=TenantConfigRead, dependencies=[Depends(manager_only)])
+@router.put("/config", response_model=TenantConfigRead, dependencies=[Depends(config_editor_only)])
 async def update_config(
     body: TenantConfigUpdate,
     request: Request,
+    claim: SubscriptionClaim = Depends(get_staff_claim),
     tenant: Tenant = Depends(get_current_tenant),
     session: AsyncSession = Depends(get_session),
 ) -> TenantConfigRead:
@@ -193,6 +223,7 @@ async def update_config(
     # `exclude_unset` so absent fields are left untouched (partial update). The
     # dumped values are already plain dicts/lists, ready to store as JSON.
     data = body.model_dump(exclude_unset=True)
+    _ensure_payment_fields_writer(claim, data)
 
     # Before any mutation: a `service_id` this clinic does not own would not
     # fail loudly later, it would silently fall back to name matching — see

@@ -165,21 +165,26 @@ async def test_a_clinic_field_that_is_not_financial_is_the_managers_too(
     client: AsyncClient, db, legacy
 ):
     """TASK-091 T4 replaced the TASK-020 rule "a save touching no payment field needs no
-    manager": EVERY write of the clinic's data is now the manager's. A secretary or a doctor who
-    is not the manager is refused; the manager saves it."""
+    manager": EVERY write of the clinic's data is now the manager's - and, since TASK-123 (owner,
+    2026-12-13), the secretary's, who never touches the payment fields. A doctor who is not the
+    manager is refused; the secretary and the manager save it."""
     world = await _world(db)
-    for role in ("secretary", "doctor"):
-        response = await _put(
-            client, world, role, {"clinic_description": "Clínica de olhos."}, legacy=legacy
-        )
-        assert response.status_code == 403
-        assert response.json()["detail"]["code"] == "forbidden_role"
+    response = await _put(
+        client, world, "doctor", {"clinic_description": "Clínica de olhos."}, legacy=legacy
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "forbidden_role"
     assert (await _stored(db, world)).clinic_description != "Clínica de olhos."
     response = await _put(
-        client, world, "manager", {"clinic_description": "Clínica de olhos."}, legacy=legacy
+        client, world, "secretary", {"clinic_description": "Clínica de olhos."}, legacy=legacy
+    )
+    assert response.status_code == 200, response.text
+    assert (await _stored(db, world)).clinic_description == "Clínica de olhos."
+    response = await _put(
+        client, world, "manager", {"clinic_description": "Clínica de retina."}, legacy=legacy
     )
     assert response.status_code == 200
-    assert (await _stored(db, world)).clinic_description == "Clínica de olhos."
+    assert (await _stored(db, world)).clinic_description == "Clínica de retina."
 
 
 async def test_the_role_refusal_comes_before_the_payment_rules_and_brain_api(

@@ -238,8 +238,9 @@ async def test_manager_deletes_service_204(client, world):
     ("role", "is_owner", "is_manager", "expected"),
     [
         ("doctor", False, False, 403),
-        ("secretary", False, False, 403),
-        ("secretary", True, True, 403),
+        # TASK-123 (owner, 2026-12-13): the secretary edits the clinic like the manager.
+        ("secretary", False, False, 204),
+        ("secretary", True, True, 204),
         ("doctor", True, False, 204),
     ],
 )

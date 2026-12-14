@@ -466,17 +466,15 @@ async def test_put_empty_hours_means_closed_all_week_not_inherit(client, world):
 # ---------------------------------------------------------------- PUT: role matrix
 
 
-async def test_put_secretary_is_forbidden(client, world):
+async def test_put_secretary_edits_any_professional(client, world):
+    """TASK-123 (owner, 2026-12-13): the secretary edits the clinic configuration like the
+    manager - any professional's places, whatever her flags say."""
     world["claim"]["role"] = "secretary"
     response = await _put(client, world["doctor"], _link(world["centro"]))
-    assert response.status_code == 403
-    assert response.json()["detail"]["code"] == "forbidden_role"
-    assert await _db_links(world, world["doctor"]) == {}
-
-
-async def test_put_secretary_flagged_manager_is_still_forbidden(client, world):
+    assert response.status_code == 200, response.text
+    assert await _db_links(world, world["doctor"]) != {}
     world["claim"].update(role="secretary", is_manager=True, is_owner=True)
-    assert (await _put(client, world["doctor"], _link(world["centro"]))).status_code == 403
+    assert (await _put(client, world["colleague"], _link(world["centro"]))).status_code == 200
 
 
 async def test_put_doctor_can_edit_only_their_own(client, world):

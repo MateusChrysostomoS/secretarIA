@@ -261,7 +261,7 @@ async def test_custom_line_created_with_and_without_a_rule_and_edited(client, hu
 
 @pytest.mark.parametrize(
     ("role", "is_owner", "is_manager"),
-    [("doctor", False, False), ("secretary", False, False), ("secretary", True, True)],
+    [("doctor", False, False)],
 )
 async def test_only_a_manager_writes_a_rule(client, hub, role, is_owner, is_manager):
     w = hub
@@ -283,6 +283,24 @@ async def test_only_a_manager_writes_a_rule(client, hub, role, is_owner, is_mana
     )
     assert plain.status_code == 403
     assert await _stored(w, TenantInsurancePlan, w["unimed"].id) is None
+
+
+async def test_the_secretary_writes_a_rule(client, hub):
+    """TASK-123 (owner, 2026-12-13): the secretary edits the clinic like the manager - a
+    convênio's payment rule is configuration, not the clinic's own payments."""
+    w = hub
+    w["claim"].update(role="secretary", is_owner=False, is_manager=False)
+    put = await client.put(
+        _note_url(w["unimed"].id), json={"custom_payment_note": RULE}, headers=HEADERS
+    )
+    assert put.status_code == 200, put.text
+    post = await client.post(
+        "/tenants/me/insurance-plans/custom",
+        json={"custom_name": "GEAP", "custom_payment_note": RULE},
+        headers=HEADERS,
+    )
+    assert post.status_code == 201, post.text
+    assert await _stored(w, TenantInsurancePlan, w["unimed"].id) == RULE
 
 
 async def test_a_doctor_owner_flagged_manager_may_write(client, hub):

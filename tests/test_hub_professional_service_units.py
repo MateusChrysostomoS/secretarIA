@@ -408,11 +408,17 @@ async def test_put_marks_on_a_kept_inactive_link_counts_as_linked(client, world)
 async def test_put_requires_manager_or_own_professional(client, world):
     w = world
     body_marks = [_mark(w["limpeza"], w["centro"])]
-    w["claim"]["role"] = "secretary"
+    # Another doctor of the clinic: refused, nothing written.
+    w["claim"].update(role="doctor", professional_id=uuid4())
     denied = await _put(client, w["doctor"], [_link(w["centro"])], body_marks)
     assert denied.status_code == 403
     assert denied.json()["detail"]["code"] == "forbidden_role"
     assert await _db_marks(w) == {}
+
+    # TASK-123 (owner, 2026-12-13): the secretary edits the clinic configuration like the manager.
+    w["claim"].update(role="secretary", professional_id=None)
+    desk = await _put(client, w["doctor"], [_link(w["centro"])], body_marks)
+    assert desk.status_code == 200, desk.text
 
     w["claim"].update(role="doctor", professional_id=w["doctor"].id)
     own = await _put(client, w["doctor"], [_link(w["centro"])], body_marks)

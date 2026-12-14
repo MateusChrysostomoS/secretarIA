@@ -51,7 +51,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.core.database import get_session
-from secretaria.core.hub_roles import ROLE_DOCTOR, is_clinic_clinician, is_clinic_manager
+from secretaria.core.hub_roles import (
+    ROLE_DOCTOR,
+    ROLE_SECRETARY,
+    is_clinic_clinician,
+    is_clinic_config_editor,
+    is_clinic_manager,
+)
 from secretaria.core.logging import get_logger
 from secretaria.core.subscription import SubscriptionClaim, verify_subscription_token
 from secretaria.models import Professional, Tenant
@@ -66,6 +72,7 @@ FORBIDDEN_ROLE = "forbidden_role"
 _MISSING_ROLE_MESSAGE = "Sua sessão não informa o seu papel na clínica. Entre novamente."
 _MANAGER_ONLY_MESSAGE = "Somente o gestor da clínica pode fazer isto."
 _CLINICIAN_ONLY_MESSAGE = "Somente médicos e gestores da clínica podem fazer isto."
+_CONFIG_EDITOR_MESSAGE = "Somente o gestor ou a secretária da clínica podem fazer isto."
 _MANAGER_OR_SELF_MESSAGE = "Somente o gestor da clínica ou o próprio profissional pode fazer isto."
 
 
@@ -154,9 +161,18 @@ def _is_clinician(claim: SubscriptionClaim) -> bool:
     return is_clinic_clinician(claim.role)
 
 
+def _is_config_editor(claim: SubscriptionClaim) -> bool:
+    return is_clinic_config_editor(claim.role, claim.is_owner, claim.is_manager)
+
+
 def ensure_clinic_manager(claim: SubscriptionClaim) -> None:
     """Raise the 403 `require_clinic_manager` would raise; no-op for a manager."""
     _enforce(claim, _is_manager, _MANAGER_ONLY_MESSAGE)
+
+
+def ensure_clinic_config_editor(claim: SubscriptionClaim) -> None:
+    """Raise the 403 `require_clinic_config_editor` would raise; no-op for manager or secretary."""
+    _enforce(claim, _is_config_editor, _CONFIG_EDITOR_MESSAGE)
 
 
 def ensure_clinic_clinician(claim: SubscriptionClaim) -> None:
@@ -171,12 +187,14 @@ def ensure_clinic_manager_or_own_professional(
 
     For a route that edits ONE professional's own arrangement (their units): the manager may edit
     any professional of the clinic, a `doctor` only the Professional row their account is linked
-    to (`claim.professional_id`, from brain-api). A `secretary` never, whatever its flags say; a
-    token without a well-formed role fails closed with `role_claim_missing`.
+    to (`claim.professional_id`, from brain-api). The `secretary` edits any professional of her
+    clinic like the manager (TASK-123; the tenant always comes from the claim, so "her clinic" is
+    enforced by the route's own lookup). A token without a well-formed role fails closed with
+    `role_claim_missing`.
     """
     if claim.role is None:
         raise _refuse(ROLE_CLAIM_MISSING, _MISSING_ROLE_MESSAGE, claim)
-    if _is_manager(claim):
+    if _is_manager(claim) or claim.role == ROLE_SECRETARY:
         return
     # Fail closed: a doctor with no linked professional (None) matches nothing, not even an
     # unparseable path id the caller turned into None.
@@ -234,7 +252,8 @@ async def require_clinic_manager_or_own_professional(
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),
 ) -> Tenant:
-    """A clinic manager, or the doctor whose account is linked to the path's `{professional_id}`.
+    """A clinic manager or secretary, or the doctor whose account is linked to the path's
+    `{professional_id}`.
 
     Same refusal order as `require_clinic_manager`: 401 -> 403 (role, decided from the path id,
     no database read) -> 404 (tenant; the route then 404s an unknown/foreign professional). A
@@ -244,7 +263,7 @@ async def require_clinic_manager_or_own_professional(
     claim = await get_hub_claim(authorization)
     target = path_professional_uuid(professional_id)
     if target is None:
-        ensure_clinic_manager(claim)
+        ensure_clinic_config_editor(claim)
     else:
         ensure_clinic_manager_or_own_professional(claim, target)
     request.state.staff_subscription_claim = claim
@@ -283,6 +302,13 @@ async def manager_only(claim: SubscriptionClaim = Depends(get_staff_claim)) -> N
     ensure_clinic_manager(claim)
 
 
+async def config_editor_only(claim: SubscriptionClaim = Depends(get_staff_claim)) -> None:
+    """Route dependency: a write of the clinic's CONFIGURATION (catalog, units, clinic data,
+    messages, reminders, post-consult, clinic insurance, clinic Google, "Ensinar a secretária") -
+    the clinic manager or the secretary (TASK-123). Payments are never behind this gate."""
+    ensure_clinic_config_editor(claim)
+
+
 async def professional_reader(
     professional_id: str, claim: SubscriptionClaim = Depends(get_staff_claim)
 ) -> None:
@@ -293,8 +319,9 @@ async def professional_reader(
 async def professional_writer(
     professional_id: str, claim: SubscriptionClaim = Depends(get_staff_claim)
 ) -> None:
-    """Route dependency for a WRITE of `/professionals/{professional_id}/...`: the manager, or the
-    doctor himself. Runs before the body is read, so a refused caller learns nothing about it."""
+    """Route dependency for a WRITE of `/professionals/{professional_id}/...`: the manager or the
+    secretary (any professional of the clinic), or the doctor himself. Runs before the body is
+    read, so a refused caller learns nothing about it."""
     ensure_clinic_manager_or_own_professional(claim, _as_uuid(professional_id))
 
 
@@ -305,6 +332,16 @@ async def require_clinic_manager(
     """Only a clinic manager: `manager`, or a `doctor` flagged `is_owner`/`is_manager`."""
     claim = await get_hub_claim(authorization)
     ensure_clinic_manager(claim)
+    return await _tenant_for_claim(session, claim)
+
+
+async def require_clinic_config_editor(
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> Tenant:
+    """The clinic manager or the secretary (TASK-123): writes of the clinic's configuration."""
+    claim = await get_hub_claim(authorization)
+    ensure_clinic_config_editor(claim)
     return await _tenant_for_claim(session, claim)
 
 

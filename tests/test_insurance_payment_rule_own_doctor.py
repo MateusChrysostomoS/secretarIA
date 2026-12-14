@@ -170,15 +170,12 @@ async def test_a_manager_writes_any_doctors_rule(client, world):
 
 @pytest.mark.parametrize(
     "who",
-    ["other_doctor", "secretary", "secretary_linked", "doctor_without_link", "no_role"],
+    ["other_doctor", "doctor_without_link", "no_role"],
 )
 async def test_everyone_else_is_403_before_any_lookup(client, world, who):
     w = world
     claim = {
         "other_doctor": {"role": "doctor", "professional_id": w.beto.id},
-        "secretary": {"role": "secretary", "professional_id": None},
-        # A secretary whose account happens to carry the professional id is still refused.
-        "secretary_linked": {"role": "secretary", "professional_id": w.ana.id},
         "doctor_without_link": {"role": "doctor", "professional_id": None},
         "no_role": {"role": None, "professional_id": w.ana.id},
     }[who]
@@ -192,6 +189,24 @@ async def test_everyone_else_is_403_before_any_lookup(client, world, who):
         assert (await _put(client, uuid4(), UNIMED)).status_code == 403
         assert (await _put(client, "not-a-uuid", UNIMED)).status_code == 403
     assert await _note_of(w.db, ProfessionalInsurancePlan, w.own[w.ana.id].id) is None
+
+
+@pytest.mark.parametrize("linked", [None, "ana"])
+async def test_the_secretary_writes_any_doctors_rule(client, world, linked):
+    """TASK-123 (owner, 2026-12-13): the secretary edits the clinic like the manager - any
+    doctor of her clinic, even when her token happens to carry a professional id."""
+    w = world
+    w.claim.update(role="secretary", professional_id=w.ana.id if linked else None)
+    for doctor in (w.ana, w.beto):
+        resp = await _put(client, doctor.id, w.own[doctor.id].id)
+        assert resp.status_code == 200, resp.text
+        assert await _note_of(w.db, ProfessionalInsurancePlan, w.own[doctor.id].id) == RULE
+    with_rule = await client.post(
+        _custom_url(w.beto.id),
+        json={"custom_name": "Plano novo", "custom_payment_note": RULE},
+        headers=HEADERS,
+    )
+    assert with_rule.status_code == 201, with_rule.text
 
 
 async def test_own_doctor_still_gets_404_and_409_and_422(client, world):
@@ -244,15 +259,12 @@ async def test_custom_post_with_a_rule_by_the_doctor_himself(client, world):
     assert resp.json()["custom_payment_note"] == RULE
 
 
-@pytest.mark.parametrize(
-    "who", ["other_doctor", "secretary", "doctor_without_link"]
-)
+@pytest.mark.parametrize("who", ["other_doctor", "doctor_without_link"])
 async def test_custom_post_with_a_rule_by_anyone_else_is_403(client, world, who):
     w = world
     w.claim.update(
         **{
             "other_doctor": {"role": "doctor", "professional_id": w.beto.id},
-            "secretary": {"role": "secretary", "professional_id": None},
             "doctor_without_link": {"role": "doctor", "professional_id": None},
         }[who]
     )
