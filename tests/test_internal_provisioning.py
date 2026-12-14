@@ -182,6 +182,11 @@ _AUTH_CASES = [
     ("post", f"/internal/tenants/{_TENANT_ID}/professionals", {"name": "Dr. X"}),
     ("post", f"/internal/tenants/{_TENANT_ID}/activate", None),
     (
+        "put",
+        f"/internal/tenants/{_TENANT_ID}/professionals/{uuid4()}/active",
+        {"active": False},
+    ),
+    (
         "post",
         "/internal/notifications/email",
         {"to": "a@b.com", "template": "connection_success", "variables": {}},
@@ -892,3 +897,257 @@ async def test_notifications_email_queued_false_when_pool_unavailable(
     )
     assert response.status_code == 200
     assert response.json() == {"queued": False}
+
+
+# --------------------------------------------------------------------------
+# TASK-124: PUT /internal/tenants/{id}/professionals/{id}/active
+#
+# What brain-api calls when a Portal person loses access or is removed: the doctor's registration
+# is switched OFF for patients (never deleted) and, if the person comes back, ON again.
+# --------------------------------------------------------------------------
+
+
+def _active_url(tenant_id, professional_id) -> str:
+    return f"/internal/tenants/{tenant_id}/professionals/{professional_id}/active"
+
+
+async def test_deactivating_hides_the_professional_from_every_patient_listing(client, db):
+    from secretaria.services.professional_readiness import list_bookable_professionals
+    from secretaria.services.tenant_config import list_active_professionals
+
+    tenant = await _seed_tenant(db)
+    leaving = await _seed_professional(db, tenant, name="Dr. Leaving")
+    staying = await _seed_professional(db, tenant, name="Dr. Staying")
+
+    response = await client.put(
+        _active_url(tenant.id, leaving.id), headers=HEADERS, json={"active": False}
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "professional_id": str(leaving.id),
+        "is_active": False,
+        "was_active": True,
+        "changed": True,
+    }
+    async with db() as session:
+        assert [p.id for p in await list_active_professionals(session, tenant.id)] == [staying.id]
+        assert [p.id for p in await list_bookable_professionals(session, tenant.id)] == [staying.id]
+        # Hidden, never deleted: the services, hours and history stay with the row.
+        assert await session.get(Professional, leaving.id) is not None
+
+
+async def test_deactivating_is_idempotent_and_never_asks_the_plan(client, db, monkeypatch):
+    from secretaria.services import provisioning
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("switching a doctor OFF must never consult the plan")
+
+    monkeypatch.setattr(provisioning, "require_professional_capacity", boom)
+    tenant = await _seed_tenant(db)
+    professional = await _seed_professional(db, tenant)
+
+    first = await client.put(
+        _active_url(tenant.id, professional.id), headers=HEADERS, json={"active": False}
+    )
+    second = await client.put(
+        _active_url(tenant.id, professional.id), headers=HEADERS, json={"active": False}
+    )
+
+    assert first.json()["changed"] is True
+    assert second.status_code == 200
+    assert second.json() == {
+        "professional_id": str(professional.id),
+        "is_active": False,
+        "was_active": False,
+        "changed": False,
+    }
+
+
+async def test_professional_of_another_tenant_is_404_and_untouched(client, db):
+    tenant = await _seed_tenant(db)
+    other = await _seed_tenant(db)
+    foreign = await _seed_professional(db, other, name="Dr. Foreign")
+
+    response = await client.put(
+        _active_url(tenant.id, foreign.id), headers=HEADERS, json={"active": False}
+    )
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Unknown professional"}
+    async with db() as session:
+        assert (await session.get(Professional, foreign.id)).is_active is True
+
+
+async def test_unknown_professional_and_unknown_tenant_are_404(client, db):
+    tenant = await _seed_tenant(db)
+
+    unknown_professional = await client.put(
+        _active_url(tenant.id, uuid4()), headers=HEADERS, json={"active": False}
+    )
+    unknown_tenant = await client.put(
+        _active_url(uuid4(), uuid4()), headers=HEADERS, json={"active": False}
+    )
+
+    assert unknown_professional.status_code == 404
+    assert unknown_professional.json() == {"detail": "Unknown professional"}
+    assert unknown_tenant.status_code == 404
+    assert unknown_tenant.json() == {"detail": "Unknown professional"}
+
+
+async def test_body_without_active_is_rejected(client, db):
+    tenant = await _seed_tenant(db)
+    professional = await _seed_professional(db, tenant)
+
+    response = await client.put(_active_url(tenant.id, professional.id), headers=HEADERS, json={})
+
+    assert response.status_code == 422
+    async with db() as session:
+        assert (await session.get(Professional, professional.id)).is_active is True
+
+
+async def test_only_if_unconfigured_invitee_touches_only_an_unready_invitee_shell(client, db):
+    tenant = await _seed_tenant(db)
+    # (a) an invitee shell: flagged, born empty, never configured anything
+    shell = await _seed_professional(
+        db,
+        tenant,
+        name="Dr. Shell",
+        requires_self_setup=True,
+        appointment_types=[],
+        business_hours={},
+    )
+    # (b) not an invitee shell (created by the owner / before the flag existed): never touched
+    legacy = await _seed_professional(
+        db,
+        tenant,
+        name="Dr. Legacy",
+        requires_self_setup=False,
+        appointment_types=[],
+        business_hours={},
+    )
+    # (c) an invitee who DID configure services and hours: ready to be booked, never touched
+    ready = await _seed_professional(
+        db,
+        tenant,
+        name="Dr. Ready",
+        requires_self_setup=True,
+        business_hours={"monday": [{"start": "08:00", "end": "12:00"}]},
+        appointment_types=[{"name": "Consulta", "duration_min": 30, "is_active": True}],
+    )
+
+    results = {}
+    for name, professional in (("shell", shell), ("legacy", legacy), ("ready", ready)):
+        response = await client.put(
+            _active_url(tenant.id, professional.id),
+            headers=HEADERS,
+            json={"active": False, "only_if_unconfigured_invitee": True},
+        )
+        assert response.status_code == 200
+        results[name] = response.json()
+
+    assert results["shell"]["changed"] is True
+    assert results["shell"]["is_active"] is False
+    for name in ("legacy", "ready"):
+        assert results[name]["changed"] is False
+        assert results[name]["is_active"] is True
+        assert results[name]["was_active"] is True
+    async with db() as session:
+        assert (await session.get(Professional, shell.id)).is_active is False
+        assert (await session.get(Professional, legacy.id)).is_active is True
+        assert (await session.get(Professional, ready.id)).is_active is True
+
+
+async def test_activating_goes_through_the_plan_gate_only_when_inactive(client, db, monkeypatch):
+    from secretaria.services import provisioning
+
+    asked: list = []
+
+    async def gate(session, tenant, *args, **kwargs):
+        asked.append(tenant.id)
+
+    monkeypatch.setattr(provisioning, "require_professional_capacity", gate)
+    tenant = await _seed_tenant(db)
+    inactive = await _seed_professional(db, tenant, name="Dr. Back", is_active=False)
+    active = await _seed_professional(db, tenant, name="Dr. Here", is_active=True)
+
+    came_back = await client.put(
+        _active_url(tenant.id, inactive.id), headers=HEADERS, json={"active": True}
+    )
+    stayed = await client.put(
+        _active_url(tenant.id, active.id), headers=HEADERS, json={"active": True}
+    )
+
+    assert came_back.json() == {
+        "professional_id": str(inactive.id),
+        "is_active": True,
+        "was_active": False,
+        "changed": True,
+    }
+    assert stayed.json() == {
+        "professional_id": str(active.id),
+        "is_active": True,
+        "was_active": True,
+        "changed": False,
+    }
+    assert asked == [tenant.id]  # the seat is asked for once, only when one is really taken
+    async with db() as session:
+        assert (await session.get(Professional, inactive.id)).is_active is True
+
+
+@pytest.mark.parametrize(
+    "status_code,code",
+    [
+        (409, "professional_limit_reached"),
+        (403, "multi_professional_not_entitled"),
+        (503, "Could not verify entitlements right now"),
+    ],
+)
+async def test_activating_refused_by_the_plan_is_a_business_error(
+    client, db, monkeypatch, status_code, code
+):
+    from secretaria.services import provisioning
+    from secretaria.services.professional_capacity import ProfessionalCapacityError
+
+    async def refuse(*args, **kwargs):
+        raise ProfessionalCapacityError(status_code, code)
+
+    monkeypatch.setattr(provisioning, "require_professional_capacity", refuse)
+    tenant = await _seed_tenant(db)
+    professional = await _seed_professional(db, tenant, is_active=False)
+
+    response = await client.put(
+        _active_url(tenant.id, professional.id), headers=HEADERS, json={"active": True}
+    )
+
+    assert response.status_code == status_code
+    assert response.json() == {"detail": code}
+    async with db() as session:
+        assert (await session.get(Professional, professional.id)).is_active is False
+
+
+async def test_activating_prepares_the_shared_calendar_only_when_it_changed(
+    client, db, monkeypatch
+):
+    from secretaria.api import internal_provisioning
+    from secretaria.services import provisioning
+
+    prepared: list = []
+
+    async def capacity_allowed(*args, **kwargs):
+        return None
+
+    async def fake_prepare(session, tenant, professional):
+        prepared.append(professional.id)
+
+    monkeypatch.setattr(provisioning, "require_professional_capacity", capacity_allowed)
+    monkeypatch.setattr(internal_provisioning, "prepare_shared_professional_calendar", fake_prepare)
+    tenant = await _seed_tenant(db)
+    inactive = await _seed_professional(db, tenant, name="Dr. Back", is_active=False)
+    other = await _seed_professional(db, tenant, name="Dr. Other", is_active=True)
+
+    await client.put(_active_url(tenant.id, inactive.id), headers=HEADERS, json={"active": True})
+    await client.put(_active_url(tenant.id, inactive.id), headers=HEADERS, json={"active": True})
+    await client.put(_active_url(tenant.id, other.id), headers=HEADERS, json={"active": False})
+
+    assert prepared == [inactive.id]

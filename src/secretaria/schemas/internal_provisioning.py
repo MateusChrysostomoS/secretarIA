@@ -98,6 +98,25 @@ class ProfessionalAttachOut(BaseModel):
     created: bool
 
 
+class ProfessionalActiveIn(BaseModel):
+    """PUT /internal/tenants/{tenant_id}/professionals/{professional_id}/active body (TASK-124).
+
+    `only_if_unconfigured_invitee` only means something when `active` is false: the row is then
+    switched off ONLY if it is an invitee shell that never finished setting itself up (flagged
+    `requires_self_setup` and not ready to be booked); any other row is left exactly as it is.
+    """
+
+    active: bool
+    only_if_unconfigured_invitee: bool = False
+
+
+class ProfessionalActiveOut(BaseModel):
+    professional_id: UUID
+    is_active: bool
+    was_active: bool
+    changed: bool
+
+
 class ActivateOut(BaseModel):
     """POST /internal/tenants/{tenant_id}/activate response."""
 

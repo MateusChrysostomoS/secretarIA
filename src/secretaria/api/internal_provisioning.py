@@ -35,6 +35,8 @@ from secretaria.schemas.internal_provisioning import (
     ConfigStatusOut,
     NotificationEmailIn,
     NotificationEmailOut,
+    ProfessionalActiveIn,
+    ProfessionalActiveOut,
     ProfessionalAttachIn,
     ProfessionalAttachOut,
     ProfessionalStatusOut,
@@ -322,6 +324,63 @@ async def attach_professional(
     professional_id = professional.id
     await try_link_professional(session, tenant_id, professional_id)
     return ProfessionalAttachOut(professional_id=professional_id, created=created)
+
+
+@router.put(
+    "/tenants/{tenant_id}/professionals/{professional_id}/active",
+    response_model=ProfessionalActiveOut,
+    summary="Switch one professional's registration on or off for patients (internal)",
+    description=(
+        "Body `{active: bool, only_if_unconfigured_invitee: bool = false}`. OFF hides the "
+        "professional from every list a patient chooses from, deletes nothing, never "
+        "consults the plan and is idempotent. ON takes a seat again: it goes through the "
+        "plan check and answers its refusal as-is (403 `multi_professional_not_entitled`, "
+        "409 `professional_limit_reached`, 503 when entitlements cannot be verified). With "
+        "`only_if_unconfigured_invitee`, OFF leaves the row untouched unless it is an "
+        "invitee who never finished their own setup. 404 when the professional is not "
+        "this tenant's."
+    ),
+    responses={
+        **_NOT_FOUND_RESPONSES,
+        403: {"description": "Not entitled to more professionals, or no internal key configured."},
+        409: {"description": "Professional limit reached (only when switching ON)."},
+        503: {"description": "Entitlements could not be verified (only when switching ON)."},
+    },
+)
+async def internal_set_professional_active(
+    tenant_id: _TENANT_PATH,
+    professional_id: Annotated[UUID, Path(description="Professional UUID (this tenant's).")],
+    body: ProfessionalActiveIn,
+    session: AsyncSession = Depends(get_session),
+) -> ProfessionalActiveOut:
+    try:
+        result = await provisioning.set_professional_active(
+            session,
+            tenant_id=tenant_id,
+            professional_id=professional_id,
+            active=body.active,
+            only_if_unconfigured_invitee=body.only_if_unconfigured_invitee,
+        )
+    except ProfessionalCapacityError as exc:
+        raise HTTPException(exc.status, exc.code) from None
+    if result is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Unknown professional")
+    # Everything the answer needs is read BEFORE the commit and the calendar step: a failed
+    # calendar write rolls the session back and expires the row.
+    professional = result.professional
+    answer = ProfessionalActiveOut(
+        professional_id=professional.id,
+        is_active=bool(professional.is_active),
+        was_active=result.was_active,
+        changed=result.changed,
+    )
+    await session.commit()
+    if result.changed and body.active:
+        # Back on the roster: a shared-account clinic needs this doctor's secondary calendar again,
+        # prepared the same best-effort way the first registration does (existing settings kept).
+        tenant = await session.get(Tenant, tenant_id)
+        await prepare_shared_professional_calendar(session, tenant, professional)
+    return answer
 
 
 @router.post(

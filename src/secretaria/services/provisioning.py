@@ -23,6 +23,7 @@ from secretaria.core.logging import get_logger
 from secretaria.models import Professional, Tenant
 from secretaria.services.payments.asaas_connection import ConnectionResult, connect_asaas_account
 from secretaria.services.professional_capacity import require_professional_capacity
+from secretaria.services.professional_readiness import professional_readiness
 from secretaria.services.tenant_config import (
     ProfessionalCompletenessItem,
     can_activate_professional_aware,
@@ -35,12 +36,14 @@ logger = get_logger(__name__)
 __all__ = [
     "ConfigStatus",
     "ConnectOutcome",
+    "ProfessionalActiveResult",
     "activate_tenant",
     "connect_asaas",
     "connect_whatsapp",
     "create_or_attach_professional",
     "get_config_status",
     "provision_tenant",
+    "set_professional_active",
 ]
 
 
@@ -261,6 +264,77 @@ async def create_or_attach_professional(
         professional_id=str(professional.id),
     )
     return professional, True
+
+
+@dataclass(frozen=True)
+class ProfessionalActiveResult:
+    """What `set_professional_active` found and did (api/internal_provisioning.py shapes it)."""
+
+    professional: Professional
+    was_active: bool
+    changed: bool
+
+
+async def set_professional_active(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    professional_id: UUID,
+    active: bool,
+    only_if_unconfigured_invitee: bool = False,
+) -> ProfessionalActiveResult | None:
+    """Switch one professional's registration ON or OFF for the patient flow (TASK-124).
+
+    This is what brain-api calls when a Portal person loses access, gets it back, or is removed
+    from the clinic: a doctor without access must never be offered to a patient. `None` means the
+    professional is not this tenant's (the API layer 404s) - the tenant id is part of the lookup, so
+    one clinic can never touch another clinic's row.
+
+    Nothing is deleted. An inactive professional keeps their services, hours, calendar and
+    appointment history; every list that PRESENTS a choice to a patient already filters on
+    `is_active`, and a lookup by id (an existing appointment) keeps finding them.
+
+    * OFF never asks the plan anything and is idempotent (`changed=False` the second time).
+    * ON takes a seat again, so it asks `require_professional_capacity` - only when the row really
+      was inactive - and lets `ProfessionalCapacityError` propagate (the API layer maps it).
+    * `only_if_unconfigured_invitee` (OFF only) leaves the row untouched unless it is an invitee
+      shell that never finished its own setup: flagged `requires_self_setup` and not ready to be
+      booked. That is the person who was invited, never entered, and has nothing of their own to
+      lose; every other row (the owner, a long-time doctor, a ready invitee) is not ours to hide
+      on the strength of "never entered".
+
+    Does not commit (the API layer does, like every function here).
+    """
+    professional = await session.scalar(
+        select(Professional).where(
+            Professional.id == professional_id, Professional.tenant_id == tenant_id
+        )
+    )
+    if professional is None:
+        return None
+    was_active = bool(professional.is_active)
+    if active == was_active:
+        return ProfessionalActiveResult(professional, was_active=was_active, changed=False)
+
+    tenant = await session.get(Tenant, tenant_id)
+    if tenant is None:
+        return None
+    if active:
+        await require_professional_capacity(session, tenant)
+    elif only_if_unconfigured_invitee:
+        readiness = await professional_readiness(session, tenant, professional)
+        if not (professional.requires_self_setup and not readiness.ready):
+            return ProfessionalActiveResult(professional, was_active=was_active, changed=False)
+
+    professional.is_active = active
+    await session.flush()
+    logger.info(
+        "provisioning_professional_active_changed",
+        tenant_id=str(tenant_id),
+        professional_id=str(professional.id),
+        active=active,
+    )
+    return ProfessionalActiveResult(professional, was_active=was_active, changed=True)
 
 
 async def activate_tenant(session: AsyncSession, tenant: Tenant) -> tuple[bool, list[str]]:
