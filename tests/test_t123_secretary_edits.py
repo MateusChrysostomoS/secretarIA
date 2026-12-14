@@ -20,6 +20,7 @@ from typing import get_args  # noqa: E402
 from uuid import uuid4  # noqa: E402
 
 import pytest  # noqa: E402
+from sqlalchemy import select  # noqa: E402
 
 from secretaria.api.hub.config import PAYMENT_CONFIG_FIELDS  # noqa: E402
 from secretaria.core.hub_roles import is_clinic_config_editor  # noqa: E402
@@ -209,3 +210,71 @@ def test_payment_provider_values_are_known():
     """The bodies above send real values; a renamed provider would turn the 403 checks into 422s."""
     annotation = TenantConfigUpdate.model_fields["payment_provider"].annotation
     assert "mercadopago" in get_args(get_args(annotation)[0])
+
+
+# --- review C2: creating a professional never binds a calendar behind the manager's back -------
+
+_CREATE = "/tenants/me/professionals"
+
+
+async def _professional_names(world) -> set[str]:
+    async with world["db"]() as session:
+        rows = await session.scalars(
+            select(Professional.name).where(Professional.tenant_id == world["tenant"].id)
+        )
+        return set(rows)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"name": "Dra. Nova", "is_active": False},
+        {"name": "Dra. Nova", "is_active": False, "google_calendar_id": None},
+        {"name": "Dra. Nova", "is_active": False, "google_calendar_id": "  "},
+    ],
+)
+async def test_secretary_creates_a_professional_without_a_calendar(world, body):
+    world["as_role"]("secretary")
+    response = await world["client"].post(_CREATE, headers=HEADERS, json=body)
+    assert response.status_code == 201, response.text
+    assert "Dra. Nova" in await _professional_names(world)
+
+
+async def test_secretary_cannot_create_a_professional_bound_to_a_calendar(world):
+    world["as_role"]("secretary")
+    response = await world["client"].post(
+        _CREATE,
+        headers=HEADERS,
+        json={"name": "Dra. Agenda", "is_active": False, "google_calendar_id": "x@group.calendar"},
+    )
+    assert _forbidden(response), response.text
+    assert "Dra. Agenda" not in await _professional_names(world)
+
+
+async def test_a_new_professional_never_takes_a_calendar_already_in_use(world):
+    async with world["db"]() as session:
+        (await session.get(Professional, world["b"].id)).google_calendar_id = "agenda-b@group.cal"
+        await session.commit()
+    world["as_manager"]()
+    taken = await world["client"].post(
+        _CREATE,
+        headers=HEADERS,
+        json={
+            "name": "Dra. Copia",
+            "is_active": False,
+            "google_calendar_id": " Agenda-B@group.cal ",
+        },
+    )
+    assert taken.status_code == 409, taken.text
+    assert taken.json()["detail"]["code"] == "calendar_in_use"
+    assert "Dra. Copia" not in await _professional_names(world)
+    own = await world["client"].post(
+        _CREATE,
+        headers=HEADERS,
+        json={
+            "name": "Dra. Propria",
+            "is_active": False,
+            "google_calendar_id": "propria@group.cal",
+        },
+    )
+    assert own.status_code == 201, own.text

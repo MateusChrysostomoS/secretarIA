@@ -62,7 +62,7 @@ fresh — `redis=None` — since this path is not hot):
 """
 
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import func, select
@@ -227,12 +227,27 @@ async def list_professionals(
 async def create_professional(
     body: ProfessionalCreate,
     tenant: Tenant = Depends(get_current_tenant),
+    claim: SubscriptionClaim = Depends(get_staff_claim),
     session: AsyncSession = Depends(get_session),
 ) -> ProfessionalRead:
+    # TASK-123 review C2: creating opened to the secretary, so the calendar binding gets the same
+    # two checks as the updates - only the manager names a calendar by hand, and never one that
+    # another professional of the clinic already uses. A blank value binds nothing.
+    calendar = (
+        {"google_calendar_id": body.google_calendar_id}
+        if (body.google_calendar_id or "").strip()
+        else {}
+    )
+    ensure_may_set_calendar_id(claim, calendar)
+    professional_id = uuid4()
+    await _check_calendar_id_free(
+        session, tenant, Professional(id=professional_id, tenant_id=tenant.id), calendar
+    )
     if body.is_active:
         await _require_entitled_within_limit(session, tenant)
 
     professional = Professional(
+        id=professional_id,
         tenant_id=tenant.id,
         name=body.name,
         google_calendar_id=body.google_calendar_id,
