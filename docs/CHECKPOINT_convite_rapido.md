@@ -1,6 +1,6 @@
 # CHECKPOINT — Convite da Equipe mais rápido: agenda e ligação depois da resposta (TASK-125, secretarIA)
 
-Estado em 2026-12-15: **LOCAL** — branch `task/TASK-125-convite-rapido` (a partir de `bcf8767`), sem push, sem deploy. Registro da tarefa: `tasks/TASK-125/TASK.md` (workspace BRAIN). Lado do brain-api: `docs/CHECKPOINT_convite_rapido.md` do brain-api.
+Estado em 2026-12-15: **no `main`** (commit `c660730`, a partir de `bcf8767`; enviado a pedido do dono), **sem deploy** — o deploy é do dono. Registro da tarefa: `tasks/TASK-125/TASK.md` (workspace BRAIN). Lado do brain-api: `docs/CHECKPOINT_convite_rapido.md` do brain-api.
 
 ## Ordem de deploy (só com autorização do dono)
 
