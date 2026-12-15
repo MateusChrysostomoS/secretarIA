@@ -91,6 +91,9 @@ class ProfessionalAttachIn(BaseModel):
     specialty: str | None = Field(default=None, max_length=255)
     about: str | None = None
     interactive: bool = False
+    # TASK-125: answer as soon as the registration is committed; the best-effort follow-ups (the
+    # shared-account Google calendar, the link to the person's agenda) run after the answer.
+    defer_followups: bool = False
 
 
 class ProfessionalAttachOut(BaseModel):

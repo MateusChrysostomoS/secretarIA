@@ -1,5 +1,7 @@
 # TASK-054 — Boas-vindas cifradas e profissionais
 
+> **TASK-125 (2026-12-15, LOCAL):** `ProfessionalAttachIn.defer_followups` — o convite de médico da Equipe responde logo depois do commit e a agenda do Google + a ligação rodam depois — ver `CHECKPOINT_convite_rapido.md`.
+
 Integra??o e push para `origin/main` autorizados pelo usu?rio em 2026-10-12. Implementa??o validada nos worktrees TASK-054; deploy e migra??o remota ficam a cargo do usu?rio e n?o foram executados pelo agente.
 
 Leitura interna `/internal/tenants/{tenant_id}/professionals` inclui inativos, sem mudar a completude dos ativos. `ProfessionalAttachIn.interactive` é aditivo, default false. `services/professional_capacity.py` centraliza o gate usado pelo hub e criações interativas; bootstrap mantém seu contrato. As exceções de domínio são traduzidas na camada HTTP.

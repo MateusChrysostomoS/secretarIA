@@ -710,6 +710,184 @@ async def test_internal_attach_recovers_calendar_after_google_failure(client, db
 
 
 # --------------------------------------------------------------------------
+# TASK-125: `defer_followups` - answer first; shared calendar and agenda link after
+# --------------------------------------------------------------------------
+
+
+class _Followups:
+    """Records the two best-effort steps that follow a committed registration."""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+
+@pytest.fixture
+def followups(monkeypatch):
+    from secretaria.api import internal_provisioning
+    from secretaria.services import professional_followups
+
+    spy = _Followups()
+
+    async def calendar(session, tenant, professional):
+        spy.events.append("calendar")
+
+    async def link(session, tenant_id, professional_id):
+        spy.events.append("link")
+
+    # The inline path looks the steps up in the route module, the deferred job in its own.
+    for module in (internal_provisioning, professional_followups):
+        monkeypatch.setattr(module, "prepare_shared_professional_calendar", calendar)
+        monkeypatch.setattr(module, "try_link_professional", link)
+    return spy
+
+
+async def _attach(db, tenant, background, **body):
+    from secretaria.api.internal_provisioning import attach_professional
+    from secretaria.schemas.internal_provisioning import ProfessionalAttachIn
+
+    async with db() as session:
+        return await attach_professional(
+            tenant.id, ProfessionalAttachIn(name="Dr. New", **body), background, session
+        )
+
+
+async def test_deferred_attach_answers_first_and_runs_the_followups_after(db, followups):
+    from fastapi import BackgroundTasks
+
+    tenant = await _seed_tenant(db)
+    background = BackgroundTasks()
+    out = await _attach(db, tenant, background, defer_followups=True)
+    assert out.created is True
+    assert followups.events == []  # nothing happened before the answer
+    assert len(background.tasks) == 1
+    # What the server runs once the answer is sent (the request's own session is closed by then).
+    await background()
+    assert followups.events == ["calendar", "link"]
+    async with db() as session:
+        assert (await session.get(Professional, out.professional_id)).name == "Dr. New"
+
+
+async def test_attach_without_the_flag_still_does_the_followups_before_answering(db, followups):
+    from fastapi import BackgroundTasks
+
+    tenant = await _seed_tenant(db)
+    background = BackgroundTasks()
+    await _attach(db, tenant, background)
+    assert followups.events == ["calendar", "link"]
+    assert background.tasks == []
+
+
+async def test_deferred_attach_over_http_still_prepares_shared_calendar(client, db, monkeypatch):
+    from secretaria.services import tenant_config
+
+    tenant = await _seed_tenant(db, google_calendar_mode="shared_account")
+    async with db() as session:
+        await set_google_refresh_token(session, tenant.id, "clinic-test-token")
+        await session.commit()
+
+    class GoogleCalendar:
+        async def create_secondary_calendar(self, summary):
+            return {"id": "deferred@group.calendar.google.com"}
+
+    monkeypatch.setattr(
+        tenant_config.CalendarService, "from_tenant_config", lambda config: GoogleCalendar()
+    )
+    response = await client.post(
+        f"/internal/tenants/{tenant.id}/professionals",
+        headers=HEADERS,
+        json={"name": "Dr. New", "defer_followups": True},
+    )
+    assert response.status_code == 200
+    assert response.json()["created"] is True
+    async with db() as session:
+        professional = await session.get(Professional, UUID(response.json()["professional_id"]))
+        assert professional.google_calendar_id == "deferred@group.calendar.google.com"
+
+
+async def test_deferred_attach_keeps_the_registration_when_google_fails(client, db, monkeypatch):
+    from secretaria.services import tenant_config
+    from secretaria.services.calendar import CalendarUnavailableError
+
+    tenant = await _seed_tenant(db, google_calendar_mode="shared_account")
+    async with db() as session:
+        await set_google_refresh_token(session, tenant.id, "clinic-test-token")
+        await session.commit()
+
+    class GoogleCalendar:
+        async def create_secondary_calendar(self, summary):
+            raise CalendarUnavailableError("test outage")
+
+    monkeypatch.setattr(
+        tenant_config.CalendarService, "from_tenant_config", lambda config: GoogleCalendar()
+    )
+    response = await client.post(
+        f"/internal/tenants/{tenant.id}/professionals",
+        headers=HEADERS,
+        json={"name": "Dr. New", "defer_followups": True},
+    )
+    assert response.status_code == 200  # a failing follow-up never reaches the answer
+    async with db() as session:
+        professional = await session.get(Professional, UUID(response.json()["professional_id"]))
+        assert professional.name == "Dr. New"
+        assert professional.google_calendar_id is None
+
+
+async def test_followups_do_nothing_for_an_unknown_or_foreign_professional(db, followups):
+    from secretaria.services.professional_followups import finish_professional_registration
+
+    tenant = await _seed_tenant(db)
+    other = await _seed_tenant(db)
+    foreign = await _seed_professional(db, other)
+    await finish_professional_registration(db, tenant.id, uuid4())  # no such professional
+    await finish_professional_registration(db, tenant.id, foreign.id)  # another clinic's
+    await finish_professional_registration(db, uuid4(), foreign.id)  # no such clinic
+    assert followups.events == []
+
+
+async def test_followups_still_link_when_the_calendar_step_blows_up(db, followups, monkeypatch):
+    from secretaria.services import professional_followups
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(professional_followups, "prepare_shared_professional_calendar", broken)
+    tenant = await _seed_tenant(db)
+    professional = await _seed_professional(db, tenant)
+    await professional_followups.finish_professional_registration(db, tenant.id, professional.id)
+    assert followups.events == ["link"]
+
+
+async def test_followups_never_raise(db, followups, monkeypatch):
+    from secretaria.services import professional_followups
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    tenant = await _seed_tenant(db)
+    professional = await _seed_professional(db, tenant)
+    monkeypatch.setattr(professional_followups, "try_link_professional", broken)
+    await professional_followups.finish_professional_registration(db, tenant.id, professional.id)
+
+    def no_database():
+        raise ConnectionError("database is down")
+
+    await professional_followups.finish_professional_registration(
+        no_database, tenant.id, professional.id
+    )
+
+
+async def test_session_factory_of_gives_sessions_on_the_same_database(db):
+    from secretaria.core.database import session_factory_of
+
+    async with db() as session:
+        derived = session_factory_of(session)
+        async with derived() as other:
+            assert other is not session
+            assert other.bind is session.bind
+            assert other.sync_session.expire_on_commit is False
+
+
+# --------------------------------------------------------------------------
 # Endpoint 5: POST /internal/tenants/{id}/activate
 # --------------------------------------------------------------------------
 

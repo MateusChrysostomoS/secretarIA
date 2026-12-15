@@ -18,13 +18,13 @@ parses/validates input, calls the service, and shapes the response.
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.api.internal import require_internal_api_key
 from secretaria.core.crypto import EncryptionError
-from secretaria.core.database import get_session
+from secretaria.core.database import get_session, session_factory_of
 from secretaria.core.logging import get_logger
 from secretaria.models import Professional, Tenant
 from secretaria.schemas.contact_email import ContactEmailRead, ContactEmailUpdate
@@ -52,6 +52,7 @@ from secretaria.services.email import is_known_template
 from secretaria.services.hub_configuration import professional_list_item
 from secretaria.services.professional_calendar_setup import prepare_shared_professional_calendar
 from secretaria.services.professional_capacity import ProfessionalCapacityError
+from secretaria.services.professional_followups import finish_professional_registration
 from secretaria.services.staff_welcome import seal_staff_welcome
 
 logger = get_logger(__name__)
@@ -293,13 +294,15 @@ async def config_status(
         "Case-insensitive match on an existing ACTIVE professional of this tenant -> "
         "returns it (created=false). Otherwise creates a new one. After registration, "
         "shared-account clinics prepare a missing secondary calendar without overwriting "
-        "existing professional settings."
+        "existing professional settings. With `defer_followups` the answer leaves as soon as "
+        "the registration is committed and the calendar and agenda link follow it."
     ),
     responses=_NOT_FOUND_RESPONSES,
 )
 async def attach_professional(
     tenant_id: _TENANT_PATH,
     body: ProfessionalAttachIn,
+    background: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
 ) -> ProfessionalAttachOut:
     try:
@@ -317,6 +320,18 @@ async def attach_professional(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Unknown tenant")
     professional, created = result
     await session.commit()
+    if body.defer_followups:
+        # TASK-125: the invitation waits on this answer. The two best-effort steps below (Google
+        # calendar, agenda link) take seconds; they run once the answer is sent, in sessions of
+        # their own, and are repaired by the retry paths and the agenda cron if they never do.
+        professional_id = professional.id
+        background.add_task(
+            finish_professional_registration,
+            session_factory_of(session),
+            tenant_id,
+            professional_id,
+        )
+        return ProfessionalAttachOut(professional_id=professional_id, created=created)
     tenant = await session.get(Tenant, professional.tenant_id)
     await prepare_shared_professional_calendar(session, tenant, professional)
     # TASK-083: best-effort link to the person's shared agenda; never changes this answer. The id
