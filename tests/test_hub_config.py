@@ -545,3 +545,42 @@ async def test_config_update_accepts_and_ignores_collect_insurance(
             insurance_mode=stored.insurance_mode, insurances=stored.insurances
         )
     assert _insurance_step_skip_reason(snapshot) is None
+
+
+# ---------------------------------------------------------------------------
+# TASK-126: the clinic's own presentation line (`greeting_intro`)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_greeting_intro_defaults_and_template(client):
+    body = (await client.get(CONFIG)).json()
+    assert body["greeting_intro"] is None
+    assert body["greeting_intro_default"].startswith("Sou a SecretarIA, assistente virtual")
+    assert body["greeting_intro_max"] > 0
+    assert body["greeting_intro_template"].count("{{apresentacao}}") == 1
+    # The default sentence is gone from the frame; the older preview field is untouched.
+    assert body["greeting_intro_default"] not in body["greeting_intro_template"]
+    assert PREVIEW_PLACEHOLDER in body["greeting_preview_template"]
+
+
+@pytest.mark.asyncio
+async def test_greeting_intro_saves_trims_and_blank_returns_to_default(client):
+    saved = await client.put(CONFIG, json={"greeting_intro": "  Oi, sou a Bia da clínica.  "})
+    assert saved.status_code == 200
+    assert saved.json()["greeting_intro"] == "Oi, sou a Bia da clínica."
+    # A save that does not mention the line keeps it.
+    kept = await client.put(CONFIG, json={"clinic_description": "Oftalmologia."})
+    assert kept.json()["greeting_intro"] == "Oi, sou a Bia da clínica."
+    cleared = await client.put(CONFIG, json={"greeting_intro": "   "})
+    assert cleared.json()["greeting_intro"] is None
+
+
+@pytest.mark.asyncio
+async def test_greeting_intro_over_budget_is_refused_and_not_stored(client):
+    budget = (await client.get(CONFIG)).json()["greeting_intro_max"]
+    over = await client.put(CONFIG, json={"greeting_intro": "x" * (budget + 1)})
+    assert over.status_code == 422
+    assert (await client.get(CONFIG)).json()["greeting_intro"] is None
+    fits = await client.put(CONFIG, json={"greeting_intro": "x" * budget})
+    assert fits.status_code == 200

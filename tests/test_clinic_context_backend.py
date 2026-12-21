@@ -221,6 +221,12 @@ def test_a_fully_filled_clinic_scores_one_hundred_with_no_hints() -> None:
     assert all(item.status == "done" and item.hint is None for item in result.items)
 
 
+def test_an_own_presentation_line_counts_as_the_greeting_text() -> None:
+    """TASK-126: the Portal then has no description field left to fill."""
+    result = compute_completeness(_tenant(greeting_intro="Oi! Sou a Bia."), [])
+    assert _status(result)["clinic_description"] == "done"
+
+
 def test_either_parking_or_how_to_arrive_satisfies_the_arrival_item() -> None:
     result = compute_completeness(_tenant(clinic_facts={"how_to_arrive": "Metrô"}), [])
     assert _status(result)["parking_or_arrival"] == "done"

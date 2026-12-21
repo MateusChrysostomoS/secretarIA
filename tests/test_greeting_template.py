@@ -536,3 +536,19 @@ def test_budget_accounts_for_longest_state_name(place: str, preposition: str, na
         len(render_greeting(name, description + "d", city=place, preposition=preposition))
         > MAX_INTERACTIVE_BODY_CHARS
     )
+
+
+def test_own_intro_replaces_the_default_line_and_keeps_the_frame():
+    """TASK-126: the clinic writes its presentation; the obligations around it stay."""
+    from secretaria.services.greeting_template import greeting_intro_budget
+
+    default = render_greeting("Clínica Sol", "Cardiologia.", patient_name="Ana")
+    own = render_greeting("Clínica Sol", "Cardiologia.", patient_name="Ana", intro=" Oi! ")
+    assert "Oi!" in own
+    assert "Sou a SecretarIA, assistente virtual" not in own
+    line = next(x for x in default.splitlines() if x.startswith("Sou a SecretarIA"))
+    assert own == default.replace(line, "Oi!")
+    # Blank is the default, never an empty line.
+    assert render_greeting("Clínica Sol", "Cardiologia.", patient_name="Ana", intro="  ") == default
+    longest = render_greeting("Clínica Sol", None, intro="x" * greeting_intro_budget("Clínica Sol"))
+    assert len(longest) == 1024

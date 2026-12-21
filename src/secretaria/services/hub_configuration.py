@@ -53,9 +53,13 @@ from secretaria.services import (
     reminder_schedule,
     tenant_config as cfg,
 )
+from secretaria.services.booking_scope import sole_active_professional
 from secretaria.services.clinic_region import load_clinic_region
 from secretaria.services.greeting_template import (
     clinic_description_budget,
+    default_intro,
+    greeting_intro_budget,
+    greeting_intro_template,
     greeting_preview_template,
 )
 from secretaria.services.operating_channel import available_operating_channels
@@ -186,6 +190,7 @@ TENANT_SCALAR_FIELDS: tuple[str, ...] = (
     # first-contact greeting is product copy now, and the clinic writes only
     # the description slot below. The column still exists but nothing writes it.
     "clinic_description",
+    "greeting_intro",
     "returning_greeting_message",
     "persona_notes",
     "post_consult_message",
@@ -469,6 +474,17 @@ async def apply_tenant_config(session: AsyncSession, tenant: Tenant, data: dict)
                 "do limite de 1024 caracteres com o texto padrão."
             )
 
+    if "greeting_intro" in data:
+        # Blank is "use the default", stored as NULL so the line keeps following the roster.
+        tenant.greeting_intro = (tenant.greeting_intro or "").strip() or None
+        budget = greeting_intro_budget(tenant.clinic_name)
+        typed = len(tenant.greeting_intro or "")
+        if typed > budget:
+            raise ClinicDescriptionTooLong(
+                f"A apresentação da secretarIA precisa ter no máximo {budget} caracteres "
+                f"(tem {typed})."
+            )
+
     # Gate reads the patched tenant. Deactivation is never gated.
     await check_tenant_activation(session, tenant, data)
 
@@ -561,6 +577,9 @@ async def tenant_read_model(session: AsyncSession, tenant: Tenant) -> TenantConf
     preposition = region.preposition if region else "em"
     connected = await cfg.has_google_refresh_token(session, tenant.id)
     asaas_connected = await cfg.has_asaas_api_key(session, tenant.id)
+    # The same "one active doctor" rule the first contact uses (booking_scope).
+    sole = sole_active_professional(await cfg.list_active_professionals(session, tenant.id))
+    sole_pair = (sole.name, sole.specialty) if sole and (sole.name or "").strip() else None
     return TenantConfigRead(
         clinic_name=tenant.clinic_name,
         contact_email=tenant.contact_email,
@@ -577,6 +596,12 @@ async def tenant_read_model(session: AsyncSession, tenant: Tenant) -> TenantConf
         clinic_description_max=clinic_description_budget(
             tenant.clinic_name, place, None, preposition
         ),
+        greeting_intro=tenant.greeting_intro,
+        greeting_intro_default=default_intro(
+            tenant.clinic_name, tenant.clinic_description, place, sole_pair, preposition
+        ),
+        greeting_intro_max=greeting_intro_budget(tenant.clinic_name),
+        greeting_intro_template=greeting_intro_template(tenant.clinic_name),
         returning_greeting_message=tenant.returning_greeting_message,
         persona_notes=tenant.persona_notes,
         post_consult_message=tenant.post_consult_message,

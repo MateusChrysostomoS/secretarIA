@@ -180,6 +180,9 @@ class TenantConfigUpdate(BaseModel):
     # expressed on the field: it is enforced in services/tenant_config.py,
     # the layer that actually has the tenant row.
     clinic_description: str | None = Field(default=None, max_length=4000)
+    # TASK-126: the whole presentation line; null/blank = the default. Coarse cap only, the real
+    # one is per clinic (services/hub_configuration.py).
+    greeting_intro: str | None = Field(default=None, max_length=4000)
     returning_greeting_message: str | None = Field(default=None, max_length=4000)
     persona_notes: str | None = Field(default=None, max_length=4000)
     post_consult_message: str | None = Field(default=None, max_length=4000)
@@ -392,6 +395,12 @@ class TenantConfigRead(BaseModel):
     clinic_description: str | None
     greeting_preview_template: str
     clinic_description_max: int
+    # TASK-126: the clinic's presentation line (null = default), what the default says now, how
+    # long the line may be, and the frame with `{{apresentacao}}` where the line goes.
+    greeting_intro: str | None = None
+    greeting_intro_default: str = ""
+    greeting_intro_max: int = 0
+    greeting_intro_template: str = ""
     returning_greeting_message: str | None
     persona_notes: str | None
     post_consult_message: str | None

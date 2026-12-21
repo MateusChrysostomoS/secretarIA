@@ -248,7 +248,9 @@ def compute_completeness(
             "clinic_description",
             "Descrição da clínica (aparece na saudação)",
             RECOMMENDED_WEIGHT,
-            _filled(getattr(tenant, "clinic_description", None)),
+            # TASK-126: a clinic that wrote its own presentation line has no description field.
+            _filled(getattr(tenant, "greeting_intro", None))
+            or _filled(getattr(tenant, "clinic_description", None)),
             "Uma frase sobre a clínica melhora a saudação.",
             "messages",
         ),

@@ -36,6 +36,7 @@ from secretaria.workers.shared.dispatch import (
 )
 from secretaria.workers.shared.greeting import (
     _fit_clinic_description,
+    _fit_greeting_intro,
     greeting_place,
 )
 from secretaria.workers.shared.sender import (
@@ -266,6 +267,7 @@ async def _handle_remove_context_command(
                     _fit_clinic_description(tenant, None, region),
                     city=place,
                     preposition=preposition,
+                    intro=_fit_greeting_intro(tenant),
                 )
                 waba_token = await get_waba_token(session, tenant.id)
         except IntegrityError:

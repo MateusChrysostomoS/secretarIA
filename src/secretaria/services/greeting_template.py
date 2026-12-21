@@ -105,7 +105,7 @@ CONSENT_EVENT_KIND = "terms_accepted"
 GREETING_FRAME = """\
 👋 Olá{patient_suffix}! Bem-vindo(a) {welcome_target}!
 
-Sou a SecretarIA, assistente virtual {identification}
+{intro_line}
 
 🤖 Importante: você conversa com um *assistente virtual automatizado*, que usa \
 inteligência artificial para organizar o seu atendimento. Nenhuma orientação \
@@ -299,6 +299,29 @@ def _identification(
     return f"{base}, " + ", ".join(parts) + (punct or ".")
 
 
+def default_intro(
+    clinic_name: str | None,
+    clinic_description: str | None,
+    city: str | None = None,
+    sole_professional: tuple[str, str | None] | None = None,
+    preposition: str = "em",
+) -> str:
+    """The presentation line the product writes when the clinic did not write its own."""
+    pro_name, pro_specialty = ("", "")
+    if sole_professional:
+        pro_name = (sole_professional[0] or "").strip()
+        pro_specialty = (sole_professional[1] or "").strip()
+    tail = _identification(
+        (clinic_name or "").strip(),
+        (clinic_description or "").strip(),
+        (city or "").strip(),
+        pro_name,
+        pro_specialty,
+        preposition,
+    )
+    return f"Sou a SecretarIA, assistente virtual {tail}"
+
+
 def render_greeting(
     clinic_name: str | None,
     clinic_description: str | None,
@@ -306,8 +329,12 @@ def render_greeting(
     city: str | None = None,
     sole_professional: tuple[str, str | None] | None = None,
     preposition: str = "em",
+    intro: str | None = None,
 ) -> str:
     """Render the frame for one tenant. Pure; never raises on missing input.
+
+    `intro` is the clinic's own presentation line (`Tenant.greeting_intro`, TASK-126): when it
+    has text it replaces the whole default sentence, description and city included.
 
     `sole_professional` is `(name, specialty)` of the clinic's ONE active
     professional, or None for any other roster; it swaps the clinic name in the
@@ -327,23 +354,12 @@ def render_greeting(
     WhatsApp (the only channel with the 1024-char cap) always sends.
     """
     name = (clinic_name or "").strip()
-    description = (clinic_description or "").strip()
     patient = (patient_name or "").strip()
-    pro_name, pro_specialty = ("", "")
-    if sole_professional:
-        pro_name = (sole_professional[0] or "").strip()
-        pro_specialty = (sole_professional[1] or "").strip()
     rendered = GREETING_FRAME.format(
         welcome_target=_welcome_target(name),
         patient_suffix=f", {patient}" if patient else "",
-        identification=_identification(
-            name,
-            description,
-            (city or "").strip(),
-            pro_name,
-            pro_specialty,
-            preposition,
-        ),
+        intro_line=(intro or "").strip()
+        or default_intro(name, clinic_description, city, sole_professional, preposition),
     )
     # Defensive: never leave trailing spaces at the end of a line.
     rendered = re.sub(r"[ \t]+\n", "\n", rendered)
@@ -402,6 +418,24 @@ def clinic_description_budget(
     )
     frame_cost = len(probe) - len(_BUDGET_PROBE)
     return max(0, MAX_INTERACTIVE_BODY_CHARS - frame_cost)
+
+
+def greeting_intro_budget(clinic_name: str | None) -> int:
+    """How long the clinic's own presentation line may be. Never negative.
+
+    The line replaces description, city and professional, so only the clinic's name counts.
+    """
+    probe = render_greeting(clinic_name, None, intro=_BUDGET_PROBE)
+    return max(0, MAX_INTERACTIVE_BODY_CHARS - (len(probe) - len(_BUDGET_PROBE)))
+
+
+# Marks the WHOLE presentation line in `greeting_intro_template` (TASK-126).
+INTRO_PLACEHOLDER = "{{apresentacao}}"
+
+
+def greeting_intro_template(clinic_name: str | None) -> str:
+    """The frame for this clinic with `INTRO_PLACEHOLDER` where the presentation line goes."""
+    return render_greeting(clinic_name, None, intro=INTRO_PLACEHOLDER)
 
 
 # The token the hub's live preview splits on. The frontend must show the clinic

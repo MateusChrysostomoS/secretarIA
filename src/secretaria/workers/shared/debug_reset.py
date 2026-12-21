@@ -44,7 +44,11 @@ from secretaria.models import (
 from secretaria.services.clinic_region import Region
 from secretaria.services.greeting_template import render_greeting
 from secretaria.workers.shared.context import _ReplyContext
-from secretaria.workers.shared.greeting import _fit_clinic_description, greeting_place
+from secretaria.workers.shared.greeting import (
+    _fit_clinic_description,
+    _fit_greeting_intro,
+    greeting_place,
+)
 
 DEBUG_RESET_COMMAND = "/menu3"
 
@@ -152,6 +156,7 @@ def debug_reset_reply(
             _fit_clinic_description(tenant, None, region),
             city=place,
             preposition=preposition,
+            intro=_fit_greeting_intro(tenant),
         ),
         greeting_buttons=[],
         debug_reset=True,

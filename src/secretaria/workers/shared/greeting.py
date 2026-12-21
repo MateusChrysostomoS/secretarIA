@@ -37,6 +37,7 @@ from secretaria.services.flow_router import (
 )
 from secretaria.services.greeting_template import (
     clinic_description_budget,
+    greeting_intro_budget,
     render_greeting,
     tenant_city,
 )
@@ -178,6 +179,7 @@ def _first_contact_reply(
             city=place,
             sole_professional=sole_professional,
             preposition=preposition,
+            intro=_fit_greeting_intro(tenant),
         ),
         greeting_buttons=[],
         send_consent_notice=not ask_name,
@@ -222,6 +224,7 @@ def _select_greeting(
         city=place,
         sole_professional=sole_professional,
         preposition=preposition,
+        intro=_fit_greeting_intro(tenant),
     )
 
 
@@ -240,6 +243,12 @@ async def _load_sole_professional(
     if professional is None or not (professional.name or "").strip():
         return None
     return professional.name, professional.specialty
+
+
+def _fit_greeting_intro(tenant: Tenant) -> str | None:
+    """The clinic's own presentation line, cut to what fits after a rename; None = default."""
+    intro = (getattr(tenant, "greeting_intro", None) or "").strip()
+    return truncate_plain(intro, greeting_intro_budget(tenant.clinic_name)) or None
 
 
 def _fit_clinic_description(

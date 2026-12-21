@@ -93,6 +93,11 @@ class Tenant(Base):
     # clinic_name grows) and enforced in services/tenant_config.py, which is
     # where the tenant row - and therefore the name - is actually available.
     clinic_description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The clinic's own presentation line, replacing the whole "Sou a SecretarIA, assistente
+    # virtual ..." sentence of the greeting (TASK-126). NULL = the default line, which keeps
+    # following the doctor's name, specialty and city. The frame around it (automated-assistant
+    # disclosure, emergency escape) is never editable.
+    greeting_intro: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Greeting sent to a patient who has contacted the clinic before (a known
     # patient starting a fresh conversation). Supports a `{{name}}` placeholder
     # substituted with the patient's stored name (or "" when unknown). NULL =
