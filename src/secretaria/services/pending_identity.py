@@ -74,14 +74,12 @@ either: it is a fragment of the same address, and a log line only ever
 records whether one arrived (`has_email_mask`), never its characters.
 """
 
-import json
 import re
 from dataclasses import dataclass
 from enum import StrEnum
 from uuid import UUID
 
 import httpx
-from cryptography.fernet import Fernet, InvalidToken
 
 from secretaria.config import get_settings
 from secretaria.core.logging import get_logger
@@ -938,45 +936,6 @@ async def request_code(tenant_id: UUID, external_id: str) -> RequestCodeResult:
         has_email_mask=masked is not None,
     )
     return RequestCodeResult(RequestCodeOutcome.SENT, email_masked=masked)
-
-
-async def read_pending_address_for_help(tenant_id: UUID, external_id: str) -> str | None:
-    """Retrieve an address only to build the protected recipient view of the help card."""
-    settings = get_settings()
-    key = settings.PORTAL_OTP_PRESENTATION_KEY
-    if not (key and settings.BRAIN_API_BASE_URL and settings.INTERNAL_API_KEY):
-        return None
-    try:
-        visit = UUID(external_id)
-    except ValueError:
-        return None
-    scope = {"tenant_id": str(tenant_id), "external_id": str(visit)}
-    try:
-        async with httpx.AsyncClient(
-            base_url=settings.BRAIN_API_BASE_URL,
-            headers={"X-Internal-Api-Key": settings.INTERNAL_API_KEY},
-            timeout=settings.BRAIN_API_TIMEOUT_SECONDS,
-        ) as client:
-            response = await client.get("/internal/brain-message/pending-otp/address", params=scope)
-        if response.status_code == 404:  # brain-api from before the endpoint
-            return None
-        response.raise_for_status()
-        payload = response.json()
-        token = payload.get("email_encrypted") if isinstance(payload, dict) else None
-        if not isinstance(token, str):
-            return None
-        fernet = Fernet(key.get_secret_value().encode("ascii"))
-        recipient = json.loads(fernet.decrypt(token.encode("ascii"), ttl=60))
-        if isinstance(recipient, dict) and all(recipient.get(k) == v for k, v in scope.items()):
-            address = recipient.get("email")
-            return parse_email(address) if isinstance(address, str) else None
-    except (httpx.HTTPError, InvalidToken, ValueError) as exc:
-        logger.warning(
-            "pending_help_address_unavailable",
-            tenant_id=str(tenant_id),
-            error_type=type(exc).__name__,
-        )
-    return None
 
 
 async def cancel_pending_code(tenant_id: UUID, external_id: str) -> bool:

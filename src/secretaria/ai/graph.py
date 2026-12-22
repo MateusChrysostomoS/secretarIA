@@ -88,7 +88,7 @@ from secretaria.services.booking_scope import (
     BOOKING_TOPOLOGY_UNKNOWN,
 )
 from secretaria.services.calendar import CalendarService, CalendarUnavailableError
-from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE, CHANNEL_WHATSAPP
+from secretaria.services.channel_sender import CHANNEL_WHATSAPP
 from secretaria.services.patient_name import NAME_ANSWER_LLM_PLACEHOLDER, is_name_question
 from secretaria.services.pii_pseudonymization import (
     _pseudonymizer_ctx,
@@ -896,9 +896,7 @@ async def _run_agent_turn(
         # history is the ONLY patient-authored material in the request (the
         # system prompt is tenant/professional config — ai/prompts.py — and
         # tool results are masked at the boundary by the wrapper).
-        history = scrub_messages(
-            history, pseudonymizer, portal_history=channel == CHANNEL_BRAIN_MESSAGE
-        )
+        history = scrub_messages(history, pseudonymizer)
         settings = get_settings()
         logger.info(
             "llm_turn_started",

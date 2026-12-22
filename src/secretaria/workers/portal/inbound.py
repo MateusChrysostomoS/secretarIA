@@ -12,7 +12,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.config import Settings, get_settings
 from secretaria.core.attachments import attachment_body
-from secretaria.core.crypto import EncryptionError
 from secretaria.core.database import async_session_factory
 from secretaria.core.logging import get_logger
 from secretaria.models import (
@@ -43,7 +42,7 @@ from secretaria.services.channel_sender import (
 from secretaria.services.flow_router import calendar_day_row_id, calendar_slot_row_id
 from secretaria.services.payments.service_change import CHOICE_ACTIONS, REFUND_ACTIONS
 from secretaria.services.pending_identity import IdentityState, probe_identity
-from secretaria.services.portal_otp import OtpConversation, open_queue_text, scrub_address_text
+from secretaria.services.portal_otp import OtpConversation
 from secretaria.services.release_offer import RELEASE_OFFER_ACTIONS
 from secretaria.services.reminder_text import REMINDER_ROW_ACTIONS
 from secretaria.services.revision_offer import REVISION_ACTIONS
@@ -684,7 +683,6 @@ async def process_brain_message_inbound(
     dedupe_id: str | None = None,
     interactive_reply_id: str | None = None,
     attachment: dict | None = None,
-    encrypted_text: str | None = None,
 ) -> None:
     """arq job: run one Brain-Message turn end to end.
 
@@ -729,20 +727,12 @@ async def process_brain_message_inbound(
             # The attachment's budget is charged at upload time.
             if attachment is None and not await _admit_portal_message(redis, tenant, external_id):
                 return
-            if encrypted_text is not None:
-                try:
-                    text = open_queue_text(encrypted_text)
-                except EncryptionError:
-                    # A stale ciphertext after rotation is an unusable answer,
-                    # never a reason to log/deliver the ciphertext as patient text.
-                    logger.warning("portal_otp_queue_text_unavailable")
-                    text = None
             try:
                 reply = await _persist_brain_message_inbound(
                     tenant_id=tenant,
                     external_id=external_id,
                     text=text,
-                    patient_name=scrub_address_text(patient_name) if patient_name else None,
+                    patient_name=patient_name,
                     dedupe_id=dedupe_id,
                     interactive_reply_id=interactive_reply_id,
                     attachment=attachment,

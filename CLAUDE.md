@@ -607,4 +607,4 @@ TASK-082: listas longas — Portal com rolagem + busca (ponteiro do cartão, rot
 
 TASK-112: "Nova consulta" da clínica (paciente cadastrado, serviço do profissional, unidade, convênio), pergunta da revisão no Instituto Gicovate, cartão de confirmação para na 1ª resposta em TODAS as clínicas e `is_slot_free` no fuso da clínica: `docs/CHECKPOINT_nova_consulta_e_revisao.md`. Local, não deployado; sem migração; API + worker juntos, depois da brain-api.
 
-TASK-109 (local): ajuda de entrega, pausa por conversa e proteção do endereço do paciente no Portal. [Checkpoint](docs/CHECKPOINT_TASK109_ajuda_codigo_portal.md).
+TASK-109 (local): ajuda de entrega e pausa por conversa no Portal; o e-mail digitado continua visível para a clínica (dono, 2026-12-22). [Checkpoint](docs/CHECKPOINT_TASK109_ajuda_codigo_portal.md).

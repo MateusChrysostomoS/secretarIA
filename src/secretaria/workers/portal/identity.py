@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from secretaria.core.database import async_session_factory
 from secretaria.core.logging import get_logger
@@ -21,7 +21,6 @@ from secretaria.services.booking_hold import (
     live_hold_in,
     refresh_code_hold,
 )
-from secretaria.services.channel_sender import RECORDED_MESSAGE_ID, BrainMessageSender
 from secretaria.services.patient_name import (
     NAME_REQUEST_AFTER_EMAIL_MESSAGE,
     NAME_REQUEST_MESSAGE,
@@ -47,12 +46,10 @@ from secretaria.services.pending_identity import (
     code_notice_body,
     existing_account_code_body,
     probe_identity,
-    read_pending_address_for_help,
     request_code,
     unbooked_code_notice_body,
 )
 from secretaria.services.portal_otp import (
-    HELP_ADDRESS_MARKER,
     OtpAction,
     OtpConversation,
     help_body,
@@ -380,30 +377,46 @@ async def _finish_account_code_before_consent(
         return
     await _send_consent_notice(reply, tenant=tenant, waba_token=waba_token)
 
+async def _typed_address(conversation_id: UUID | None) -> str | None:
+    """The address this visit gave, as the clinic's patient record keeps it."""
+    if conversation_id is None:
+        return None
+    async with async_session_factory() as session:
+        return await session.scalar(
+            select(Patient.email)
+            .join(Conversation, Conversation.patient_id == Patient.id)
+            .where(Conversation.id == conversation_id)
+        )
+
+
 async def _send_otp_help(
     reply: _ReplyContext,
-    otp: OtpConversation,
     result: RequestCodeResult,
+    *,
+    tenant: Tenant | None,
+    waba_token: str | None,
 ) -> None:
-    """Persist a masked card; only the patient's read route can show the address."""
-    if reply.conversation_id is None:
-        return
-    sent = result.outcome is RequestCodeOutcome.SENT
-    address = await otp.read_email()
-    if address is None and reply.tenant_id is not None:
-        address = await read_pending_address_for_help(reply.tenant_id, reply.patient_ref)
-    # A constant cannot accidentally equal a patient's real inbox.
-    body = help_body(HELP_ADDRESS_MARKER, sent=sent)
-    sender = BrainMessageSender(
-        conversation_id=reply.conversation_id, session_factory=async_session_factory
+    """Name the address so a typo is visible, and point at the spam folder."""
+    address = await _typed_address(reply.conversation_id) or result.email_masked
+    await _send_buttons_reply(
+        reply,
+        tenant=tenant,
+        waba_token=waba_token,
+        body=help_body(
+            address or "que você digitou", sent=result.outcome is RequestCodeOutcome.SENT
+        ),
+        buttons=list(CODE_NOTICE_BUTTONS),
+        event="pending_code_help",
     )
-    delivery = await sender.send_buttons(reply.patient_ref, body, list(CODE_NOTICE_BUTTONS))
-    if address is not None:
-        await otp.remember_card(UUID(delivery[RECORDED_MESSAGE_ID]), address)
 
 
 async def _handle_invalid_otp(
-    reply: _ReplyContext, *, redis, pre_consent: bool
+    reply: _ReplyContext,
+    *,
+    tenant: Tenant | None,
+    waba_token: str | None,
+    redis,
+    pre_consent: bool,
 ) -> bool:
     """Keep the current attempt semantics; offer help at the chat's third failure."""
     if reply.tenant_id is None:
@@ -415,7 +428,7 @@ async def _handle_invalid_otp(
         if result.outcome is RequestCodeOutcome.SENT and not pre_consent:
             if reply.conversation_id is not None:
                 await refresh_code_hold(reply.conversation_id)
-        await _send_otp_help(reply, otp, result)
+        await _send_otp_help(reply, result, tenant=tenant, waba_token=waba_token)
     return action is not OtpAction.ALLOW
 
 
@@ -439,12 +452,10 @@ async def _send_email_question_after_code(
     *,
     tenant: Tenant | None,
     waba_token: str | None,
-    redis,
     event: str,
 ) -> None:
     """Ask for the address after moving back to AWAITING_EMAIL."""
     if reply.tenant_id is not None:
-        await OtpConversation(redis, reply.tenant_id, reply.patient_ref).forget_email()
         # The old challenge must not keep the Portal input locked to six digits.
         await cancel_pending_code(reply.tenant_id, reply.patient_ref)
     await _send_plain_reply(
@@ -494,7 +505,6 @@ async def _handle_identity_card_action(
             reply,
             tenant=tenant,
             waba_token=waba_token,
-            redis=redis,
             event="pending_email_change_requested",
         )
         return
@@ -518,7 +528,6 @@ async def _handle_identity_card_action(
                 reply,
                 tenant=tenant,
                 waba_token=waba_token,
-                redis=redis,
                 event="pending_email_expired_reasked",
             )
             return
@@ -528,7 +537,7 @@ async def _handle_identity_card_action(
             if result.outcome is RequestCodeOutcome.SENT:
                 if not pre_consent and reply.conversation_id is not None:
                     await refresh_code_hold(reply.conversation_id)
-            await _send_otp_help(reply, otp, result)
+            await _send_otp_help(reply, result, tenant=tenant, waba_token=waba_token)
             return
     if result.outcome is RequestCodeOutcome.SENT:
         # Re-asserted rather than assumed: the state is already

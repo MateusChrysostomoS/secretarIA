@@ -44,7 +44,7 @@ from uuid import uuid4  # noqa: E402
 import httpx  # noqa: E402
 import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
-from sqlalchemy import select, text  # noqa: E402
+from sqlalchemy import select, text, update as sa_update  # noqa: E402
 from sqlalchemy.ext.asyncio import (  # noqa: E402
     AsyncSession,
     async_sessionmaker,
@@ -796,15 +796,17 @@ async def test_the_right_code_activates_the_account_and_ends_the_wait(db, calls)
     assert (await _inbound(db, tenant))[-1] == CODE_MASK
 
 
-async def test_the_claimed_email_is_absent_from_the_patient_and_chat_history(db, calls) -> None:
+async def test_the_claimed_email_is_saved_on_the_patient_for_the_console(db, calls) -> None:
+    """The clinic's patient context shows the address as soon as it is saved (owner, 2026-10-30)."""
     tenant = await _seed_tenant(db)
     await _bm_turn(tenant, "oi")
     await _bm_turn(tenant, EMAIL)
 
     async with db() as session:
         patient = await session.scalar(select(Patient).where(Patient.tenant_id == tenant.id))
-    assert patient is not None and patient.email is None
-    assert not any(EMAIL in row for row in await _inbound(db, tenant))
+    assert patient is not None and patient.email == EMAIL
+    # And the conversation keeps what the visitor typed (owner, 2026-12-22).
+    assert EMAIL in await _inbound(db, tenant)
 
 
 async def test_a_wrong_code_reprompts_and_keeps_the_patient_able_to_retry(db, calls) -> None:
@@ -1733,8 +1735,8 @@ async def test_whatsapp_never_sees_a_code_card(db, calls) -> None:
     assert calls.verified == []
 
 
-async def test_missing_code_is_private_through_queue_db_and_model(db, calls, monkeypatch):
-    """Exercise the real wire, worker and model prompt with a synthetic inbox."""
+async def test_missing_code_help_pause_and_what_the_clinic_reads(db, calls, monkeypatch):
+    """The real wire, worker and model prompt: the clinic reads the address, the model does not."""
     from fakeredis.aioredis import FakeRedis
     from fastapi import FastAPI
     from langchain_core.messages import AIMessage
@@ -1760,10 +1762,8 @@ async def test_missing_code_is_private_through_queue_db_and_model(db, calls, mon
     async with FakeRedis() as redis:
         jobs = []
 
-        async def enqueue(name, *args, _expires=None, **kwargs):
+        async def enqueue(name, *args, **kwargs):
             jobs.append((name, args, kwargs))
-            if kwargs.get("encrypted_text"):
-                assert _expires > 0
 
         redis.enqueue_job = enqueue
         app.state.arq_pool = redis
@@ -1781,7 +1781,6 @@ async def test_missing_code_is_private_through_queue_db_and_model(db, calls, mon
                 if response.json() == {"status": "paused"}:
                     assert not jobs
                     return
-                assert EMAIL not in repr(jobs)
                 name, args, kwargs = jobs.pop()
                 assert name == "process_brain_message_inbound"
                 await tasks.process_brain_message_inbound({"redis": redis}, *args, **kwargs)
@@ -1803,7 +1802,6 @@ async def test_missing_code_is_private_through_queue_db_and_model(db, calls, mon
                 assert calls.code_requests == [EXTERNAL_ID, EXTERNAL_ID]
 
                 thread = await get_thread()
-                assert thread.headers["cache-control"] == "no-store"
                 last = next(
                     row for row in thread.json()["data"]
                     if row["interactive"] and row["interactive"]["body"].startswith("📧 Confirme")
@@ -1822,13 +1820,13 @@ async def test_missing_code_is_private_through_queue_db_and_model(db, calls, mon
                             select(Message).where(Message.conversation_id == conversation_id)
                         )
                     ).all()
-                    assert patient.email is None
-                    assert all(EMAIL not in repr((row.body, row.interactive)) for row in messages)
+                    assert patient.email == EMAIL
+                    assert any(row.body == EMAIL for row in messages)
                     assert any(EMAIL_MASKED in (row.body or "") for row in messages)
                     saved_help = next(
                         row.body for row in messages if (row.body or "").startswith("📧 Confirme")
                     )
-                    assert "[e-mail oculto]" in saved_help and "@" not in saved_help
+                    assert saved_help.startswith(help_body(EMAIL, sent=True))
 
                 prompts = []
 
@@ -1847,12 +1845,6 @@ async def test_missing_code_is_private_through_queue_db_and_model(db, calls, mon
                     channel=CHANNEL_BRAIN_MESSAGE,
                 )
                 assert prompts and EMAIL not in repr(prompts)
-                # Redis stores the address as ciphertext and never in a key.
-                for key in await redis.keys("*"):
-                    assert EMAIL.encode() not in key
-                    if await redis.type(key) == b"string":
-                        assert EMAIL.encode() not in await redis.get(key)
-
                 for _ in range(3):
                     await turn("Reenviar código", IDENTITY_RESEND_ACTION)
                 assert len(calls.code_requests) == 4
@@ -1906,7 +1898,6 @@ async def test_three_mixed_failures_guide_and_verification_clears_the_wait(
     from fakeredis.aioredis import FakeRedis
 
     from secretaria.services.portal_otp import (
-        HELP_ADDRESS_MARKER,
         OtpAction,
         OtpConversation,
         help_body,
@@ -1939,7 +1930,7 @@ async def test_three_mixed_failures_guide_and_verification_clears_the_wait(
         assert await _flow_state(db, tenant) == FlowState.AWAITING_EMAIL_CODE
         await _bm_turn(tenant, "333333", redis=redis)
         assert (await _last_card(db, tenant))["body"] == help_body(
-            HELP_ADDRESS_MARKER, sent=not transient_resend
+            EMAIL, sent=not transient_resend
         )
         assert len(calls.code_requests) == 3
 
@@ -1951,49 +1942,31 @@ async def test_three_mixed_failures_guide_and_verification_clears_the_wait(
         assert await otp.record_failure() is OtpAction.SHOW_HELP
 
 
-@pytest.mark.parametrize("delivered", [True, False])
-async def test_help_recovers_an_address_missing_from_the_local_copy(
-    db, calls, monkeypatch, delivered
-):
+@pytest.mark.parametrize("mask", [EMAIL_MASKED, None])
+async def test_help_without_the_address_on_the_record_still_guides(db, calls, monkeypatch, mask):
     from fakeredis.aioredis import FakeRedis
 
-    from secretaria.services.portal_otp import (
-        HELP_ADDRESS_MARKER,
-        HELP_PREFIX,
-        OtpConversation,
-        help_body,
-    )
-    from secretaria.workers.portal import identity
+    from secretaria.services.portal_otp import help_body
 
     tenant = await _seed_tenant(db)
     await _card_state(db, tenant)
-
-    async def fetch_address(tenant_id, external_id):
-        assert (tenant_id, external_id) == (tenant.id, EXTERNAL_ID)
-        return EMAIL
+    async with db() as session, session.begin():
+        await session.execute(
+            sa_update(Patient).where(Patient.tenant_id == tenant.id).values(email=None)
+        )
 
     async def resend(tenant_id, external_id):
-        outcome = RequestCodeOutcome.SENT if delivered else RequestCodeOutcome.UNAVAILABLE
-        return RequestCodeResult(outcome)
+        return RequestCodeResult(RequestCodeOutcome.SENT, email_masked=mask)
 
-    monkeypatch.setattr(identity, "read_pending_address_for_help", fetch_address)
     monkeypatch.setattr(workers_ns, "request_code", resend)
     async with FakeRedis() as redis:
-        otp = OtpConversation(redis, tenant.id, EXTERNAL_ID)
-        assert await otp.read_email() is None
         await tasks.process_brain_message_inbound(
             {"redis": redis}, str(tenant.id), EXTERNAL_ID,
             text="Não recebi o código", interactive_reply_id=IDENTITY_MISSING_CODE_ACTION,
         )
-        assert (await _last_card(db, tenant))["body"] == help_body(
-            HELP_ADDRESS_MARKER, sent=delivered
-        )
-        async with db() as session:
-            message = await session.scalar(
-                select(Message).where(Message.body.startswith(HELP_PREFIX))
-            )
-        assert await otp.read_card(message.id) == EMAIL
-        assert EMAIL not in repr((message.body, message.interactive))
+    assert (await _last_card(db, tenant))["body"] == help_body(
+        mask or "que você digitou", sent=True
+    )
 
 
 async def test_post_help_resends_without_mail_still_end_in_silence(db, calls, monkeypatch):

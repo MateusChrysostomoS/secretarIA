@@ -4,7 +4,7 @@ import json
 from functools import lru_cache
 from uuid import UUID
 
-from pydantic import AliasChoices, Field, PositiveInt, SecretStr
+from pydantic import AliasChoices, Field, PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -298,8 +298,6 @@ class Settings(BaseSettings):
     PORTAL_OTP_STATE_TTL_SECONDS: int = Field(default=3600, ge=1)
     PORTAL_OTP_RECURRENCE_TTL_SECONDS: int = Field(default=86400, ge=1)
     PORTAL_OTP_PAUSE_SECONDS: tuple[PositiveInt, PositiveInt, PositiveInt] = (900, 3600, 21600)
-    PORTAL_OTP_EMAIL_TTL_SECONDS: int = Field(default=900, ge=1)
-    PORTAL_OTP_PRESENTATION_KEY: SecretStr | None = None
 
     # --- Admin endpoint ---
     # Shared secret required on the X-Admin-Token header for POST /admin/reset.

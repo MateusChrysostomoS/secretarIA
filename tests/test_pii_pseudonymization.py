@@ -484,50 +484,6 @@ async def test_scoped_help_without_a_conversation_id_masks_and_saves_nothing(
         assert (await session.get(ConversationPiiTokenMap, uuid4())) is None
 
 
-@pytest.mark.parametrize("scoped", [False, True])
-async def test_legacy_portal_addresses_do_not_reach_either_model(db, monkeypatch, scoped):
-    from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
-
-    address = "legacy***@example.test"
-    conversation = await _seed(db, body=f"{address} Quero agendar uma consulta.")
-    async with db() as session:
-        patient = await session.get(Patient, conversation.patient_id)
-        patient.channel = CHANNEL_BRAIN_MESSAGE
-        await session.commit()
-    seen: list = []
-
-    if scoped:
-        class Model:
-            async def ainvoke(self, messages):
-                seen.extend(messages)
-                return scoped_help._ScopedHelpDecision(action="escalate")
-
-        monkeypatch.setattr(scoped_help, "_get_decision_model", Model)
-        monkeypatch.setattr(scoped_help, "async_session_factory", db)
-        await scoped_help.run_professional_help(
-            conversation_id=conversation.id,
-            professionals=[type("P", (), {"name": "Dra. Ana"})()],
-            patient_message="Quero agendar uma consulta.",
-            final_round=False,
-        )
-    else:
-        async def invoke(messages):
-            seen.extend(messages)
-            return "ok"
-
-        monkeypatch.setattr(graph, "async_session_factory", db)
-        monkeypatch.setattr(graph, "invoke_agent", invoke)
-        await graph.run_agent(
-            "Quero agendar uma consulta.",
-            context={"conversation_id": str(conversation.id)},
-            channel=CHANNEL_BRAIN_MESSAGE,
-        )
-
-    assert seen
-    assert address not in repr([message.content for message in seen])
-    assert "Quero agendar uma consulta." in seen[-1].content
-
-
 # --------------------------------------------------------------------------
 # check_availability: agenda compartilhada, título alheio não passa
 # --------------------------------------------------------------------------
