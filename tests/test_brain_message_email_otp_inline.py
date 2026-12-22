@@ -94,6 +94,7 @@ from secretaria.services.pending_identity import (  # noqa: E402
     CODE_GIVE_UP_MESSAGE,
     CODE_GIVE_UP_UNCONFIRMED_MESSAGE,
     CODE_INVALID_MESSAGE,
+    CODE_LATER_MESSAGE,
     CODE_NOTICE_BUTTONS,
     CODE_NOTICE_MESSAGE,
     EMAIL_CLAIM_RETRY_MESSAGE,
@@ -2022,3 +2023,35 @@ async def test_help_copy_is_the_same_before_and_after_the_booking(db, calls, mon
                 text="Não recebi o código", interactive_reply_id=IDENTITY_MISSING_CODE_ACTION,
             )
         assert (await _last_card(db, known)) == (await _last_card(db, new))
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_a_known_account_past_the_code_limit_keeps_waiting(db, calls, monkeypatch, resumed):
+    """TASK-130: brain-api's 429 is a wait, not a dead end - also before consent."""
+    tenant = await _seed_tenant(db)
+
+    async def known(tenant_id, external_id, email):
+        return ClaimResult(ClaimOutcome.CLAIMED, account_exists=True)
+
+    async def limited(tenant_id, external_id):
+        return RequestCodeResult(RequestCodeOutcome.RETRYABLE)
+
+    monkeypatch.setattr(workers_ns, "claim_email", known)
+    await _bm_turn(tenant, "oi")
+    with monkeypatch.context() as limit:
+        if resumed:
+            await _bm_turn(tenant, EMAIL)
+            await _age_conversation(db, hours=5)
+            await _bm_turn(tenant, "voltei")
+            limit.setattr(workers_ns, "request_code", limited)
+            await _bm_turn(tenant, "Sim")
+        else:
+            limit.setattr(workers_ns, "request_code", limited)
+            await _bm_turn(tenant, EMAIL)
+        assert await _flow_state(db, tenant) == FlowState.AWAITING_EMAIL_CODE
+        card = await _last_card(db, tenant)
+        assert card["body"] == CODE_LATER_MESSAGE
+        assert IDENTITY_RESEND_ACTION in [option["id"] for option in card["options"]]
+    await _bm_tap(tenant, dict(CODE_NOTICE_BUTTONS)[IDENTITY_RESEND_ACTION], IDENTITY_RESEND_ACTION)
+    await _bm_turn(tenant, "123456")
+    assert calls.verified == ["123456"]

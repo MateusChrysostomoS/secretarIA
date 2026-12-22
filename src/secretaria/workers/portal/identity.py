@@ -28,6 +28,7 @@ from secretaria.services.patient_name import (
 from secretaria.services.pending_identity import (
     ACCOUNT_CODE_GIVE_UP_MESSAGE,
     CODE_ACCEPTED_MESSAGE,
+    CODE_LATER_MESSAGE,
     CODE_NOTICE_BUTTONS,
     EMAIL_CHANGED_CODE_LATER_MESSAGE,
     EMAIL_REQUEST_MESSAGE,
@@ -174,6 +175,29 @@ async def _email_can_change(reply: _ReplyContext) -> bool:
     return not (await probe_identity(reply.tenant_id, reply.patient_ref)).is_verified
 
 
+async def _wait_for_a_later_code(
+    reply: _ReplyContext,
+    *,
+    tenant: Tenant | None,
+    waba_token: str | None,
+    event: str,
+    body: str = CODE_LATER_MESSAGE,
+) -> None:
+    """The per-minute limit, or a mailer hiccup (TASK-130): the address and any chosen slot stay,
+    and the same card sends the code in a moment."""
+    await _write_flow_state(reply.conversation_id, FlowState.AWAITING_EMAIL_CODE)
+    if reply.conversation_id is not None:
+        await refresh_code_hold(reply.conversation_id)
+    await _send_buttons_reply(
+        reply,
+        tenant=tenant,
+        waba_token=waba_token,
+        body=body,
+        buttons=list(CODE_NOTICE_BUTTONS),
+        event=event,
+    )
+
+
 async def _continue_after_email_claim(
     reply: _ReplyContext,
     claim: ClaimResult,
@@ -213,6 +237,14 @@ async def _continue_after_email_claim(
                 email_masked=claim.email_masked or result.email_masked,
                 event="existing_account_code_requested",
                 pre_consent=True,
+            )
+            return
+        if result.outcome is RequestCodeOutcome.RETRYABLE:
+            await _wait_for_a_later_code(
+                reply,
+                tenant=tenant,
+                waba_token=waba_token,
+                event="existing_account_code_retryable",
             )
             return
         logger.warning(
@@ -271,17 +303,11 @@ async def _continue_after_email_change(
         )
         return
     if result.outcome is RequestCodeOutcome.RETRYABLE:
-        # The per-minute limit, or a mailer hiccup: the address and the chosen slot stay, and
-        # the same card sends the code in a moment (TASK-130).
-        await _write_flow_state(reply.conversation_id, FlowState.AWAITING_EMAIL_CODE)
-        if reply.conversation_id is not None:
-            await refresh_code_hold(reply.conversation_id)
-        await _send_buttons_reply(
+        await _wait_for_a_later_code(
             reply,
             tenant=tenant,
             waba_token=waba_token,
             body=EMAIL_CHANGED_CODE_LATER_MESSAGE,
-            buttons=list(CODE_NOTICE_BUTTONS),
             event="pending_email_changed_code_retryable",
         )
         return

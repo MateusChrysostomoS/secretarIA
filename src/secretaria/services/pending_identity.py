@@ -189,11 +189,10 @@ def identity_action_or_none(reply_id: str | None) -> str | None:
 # then the whole domain. A one-character local part becomes `a***@dominio`.
 #
 # This is checked HERE, on the way in, and that check is a safety property and
-# not tidiness: `email_masked` is the only field of this contract whose value
-# ends up verbatim in the patient's transcript, and the transcript is exactly
-# where a raw address must never appear. A brain-api that one day sends the
-# full address — a bug, a rollback, a mis-merge — must not be able to write it
-# into `messages` through us. Anything that is not visibly masked is dropped
+# not tidiness: brain-api may be masking the address of an ACCOUNT, and a bug
+# there must not write it into `messages` through us. (The address the visitor
+# typed is another matter: it stays in the conversation, and the help card
+# repeats it from the patient record.) Anything that is not visibly masked is dropped
 # and the fallback wording is used instead.
 _MASKED_EMAIL_RE = re.compile(r"^[^@\s]*\*\*\*[^@\s]*@[^@\s]+$")
 
@@ -462,6 +461,12 @@ CODE_GIVE_UP_MESSAGE = (
 # failed). The wait goes on: "Reenviar código" on this same card sends it.
 EMAIL_CHANGED_CODE_LATER_MESSAGE = (
     "Anotei o novo e-mail, mas ainda não consegui enviar o código para ele. "
+    "Espere um pouco e toque em *Reenviar código*."
+)
+
+# The same wait where no address was just changed: a known account's first code, or a resumed wait.
+CODE_LATER_MESSAGE = (
+    "Ainda não consegui enviar o código para o seu e-mail. "
     "Espere um pouco e toque em *Reenviar código*."
 )
 

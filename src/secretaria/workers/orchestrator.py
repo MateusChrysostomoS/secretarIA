@@ -147,6 +147,7 @@ from secretaria.workers.portal.identity import (
     _handle_pre_consent_identity,
     _send_code_notice,
     _send_email_question_after_code,
+    _wait_for_a_later_code,
 )
 from secretaria.workers.shared.actions import (
     _handle_action_button,
@@ -887,6 +888,14 @@ async def _send_bot_reply_inner(reply: _ReplyContext, redis=None) -> None:
                 email_masked=result.email_masked,
                 event="pending_code_reactivation_resolved",
                 pre_consent=patient_owes_consent,
+            )
+            return
+        if result.outcome is RequestCodeOutcome.RETRYABLE:
+            await _wait_for_a_later_code(
+                reply,
+                tenant=tenant,
+                waba_token=waba_token,
+                event="pending_code_reactivation_retryable",
             )
             return
         if patient_owes_consent:
