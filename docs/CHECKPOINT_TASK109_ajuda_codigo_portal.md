@@ -47,3 +47,5 @@ Limites conhecidos: e-mail mal digitado na etapa do código ou solto em outra co
 ## TASK-130: rejunção com o main de 2026-12-22
 
 As TASK-109 e TASK-111 foram reaplicadas sobre o main atual. A primeira entrada de um paciente cadastrado saúda dentro do próprio turno (`workers/portal/open.py`, `_greet_visitor`), porque chamar o job de abertura esperaria pelo bloqueio que ela mesma segura.
+
+O brain-api aceita três códigos por minuto por visita. Acima disso (429), a conversa continua esperando o código e o horário escolhido permanece, tanto em Reenviar código quanto depois de Mudar e-mail (`_continue_after_email_change`). Testes em `tests/test_booking_code_gate.py`.

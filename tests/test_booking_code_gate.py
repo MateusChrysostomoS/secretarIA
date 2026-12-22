@@ -41,8 +41,10 @@ from types import SimpleNamespace  # noqa: E402
 from uuid import uuid4  # noqa: E402
 from zoneinfo import ZoneInfo  # noqa: E402
 
+import httpx  # noqa: E402
 import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
+from fakeredis.aioredis import FakeRedis  # noqa: E402
 from sqlalchemy import select, text  # noqa: E402
 from sqlalchemy.ext.asyncio import (  # noqa: E402
     AsyncSession,
@@ -68,6 +70,7 @@ from secretaria.models import (  # noqa: E402
 from secretaria.services import (
     booking_hold as holds,  # noqa: E402
     flow_router as fr,  # noqa: E402
+    pending_identity,  # noqa: E402
     reminder_hooks,  # noqa: E402
 )
 from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE  # noqa: E402
@@ -82,6 +85,7 @@ from secretaria.services.pending_identity import (  # noqa: E402
     BOOKING_GATE_SENTENCE,
     CODE_GIVE_UP_UNCONFIRMED_MESSAGE,
     CODE_NOTICE_BUTTONS,
+    EMAIL_CHANGED_CODE_LATER_MESSAGE,
     IDENTITY_CHANGE_EMAIL_ACTION,
     IDENTITY_RESEND_ACTION,
     ClaimOutcome,
@@ -1371,3 +1375,91 @@ async def test_resuming_a_code_wait_after_a_long_silence_renews_the_carried_choi
     card = (await _outbound(db, tenant))[-1]
     assert BOOKING_GATE_SENTENCE in card
     assert "05/01/2099 às 10:00" in card
+
+
+def _wire_minute_limit(monkeypatch, calls, *, sends):
+    """brain-api's real wire for the code request: `sends` deliveries, then 429 (3 per minute)."""
+
+    async def _post(path, body, *, tenant_id, event):
+        calls.code_requests.append(body["external_id"])
+        if len(calls.code_requests) > sends:
+            return httpx.Response(429, json={"detail": "Too many requests"})
+        return httpx.Response(200, json={"status": "sent", "email_masked": EMAIL_MASKED})
+
+    monkeypatch.setattr(pending_identity, "_post", _post)
+    monkeypatch.setattr(workers_ns, "request_code", pending_identity.request_code)
+    monkeypatch.setattr(
+        workers_ns, "_appointment_calendar", lambda *a, **k: _async(_FakeCalendar(calls))
+    )
+
+
+async def _held_card(db, tenant):
+    patient, conversation = await _seed_conversation(
+        db, tenant, flow_state=FlowState.AWAITING_EMAIL_CODE
+    )
+    held = await _place(db, tenant, conversation, HELD_START, patient=patient)
+    await tasks._send_booking_gate_notice(
+        _reply(conversation),
+        {"email_masked": EMAIL_MASKED, "when": "05/01/2099 às 10:00"},
+        tenant=tenant,
+        waba_token=None,
+    )
+    return conversation, held
+
+
+@pytest.mark.asyncio
+async def test_four_resends_in_a_minute_keep_the_chosen_slot(db, calls, monkeypatch):
+    """TASK-130: brain-api answers 429 past three codes a minute. The chat used to give up
+    ("não foi confirmada"), dropping the slot the patient had chosen."""
+    tenant = await _seed_tenant(db)
+    conversation, held = await _held_card(db, tenant)
+    # The booking itself already spent the first of the three codes of the minute.
+    _wire_minute_limit(monkeypatch, calls, sends=2)
+    async with FakeRedis() as redis:
+
+        async def turn(text_, reply_id=None):
+            reply = await tasks._persist_brain_message_inbound(
+                tenant_id=tenant.id,
+                external_id=EXTERNAL_ID,
+                text=text_,
+                interactive_reply_id=reply_id,
+            )
+            await tasks._send_bot_reply(reply, redis=redis)
+
+        for _ in range(4):
+            await turn("↩️ Reenviar código", IDENTITY_RESEND_ACTION)
+            assert await _state(db, conversation) is FlowState.AWAITING_EMAIL_CODE
+            assert [row.id for row in await _hold_rows(db, tenant)] == [held.id]
+        assert len(calls.code_requests) == 4
+        assert CODE_GIVE_UP_UNCONFIRMED_MESSAGE not in await _outbound(db, tenant)
+
+        await turn("123456")
+
+    [appointment] = await _appointments(db, tenant)
+    assert holds._aware(appointment.start_at) == HELD_START
+
+
+@pytest.mark.asyncio
+async def test_changing_the_email_past_the_minute_limit_keeps_the_chosen_slot(
+    db, calls, monkeypatch
+):
+    """The same limit met by "Mudar e-mail": the new address waits a minute, the slot stays."""
+    _wire_email_change(monkeypatch, calls)
+    tenant = await _seed_tenant(db)
+    conversation, held = await _held_card(db, tenant)
+    _wire_minute_limit(monkeypatch, calls, sends=0)
+
+    await _portal_turn(tenant, "📩 Mudar e-mail", IDENTITY_CHANGE_EMAIL_ACTION)
+    await _portal_turn(tenant, "ivo.novo@gmail.com")
+
+    assert (await _outbound(db, tenant))[-1].startswith(EMAIL_CHANGED_CODE_LATER_MESSAGE)
+    assert await _state(db, conversation) is FlowState.AWAITING_EMAIL_CODE
+    assert [row.id for row in await _hold_rows(db, tenant)] == [held.id]
+
+    # A minute later the same card sends the code, and the right one books the slot.
+    calls.code_requests.clear()
+    _wire_minute_limit(monkeypatch, calls, sends=1)
+    await _portal_turn(tenant, "↩️ Reenviar código", IDENTITY_RESEND_ACTION)
+    await _portal_turn(tenant, "123456")
+    [appointment] = await _appointments(db, tenant)
+    assert holds._aware(appointment.start_at) == HELD_START

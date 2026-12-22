@@ -30,6 +30,7 @@ from secretaria.services.pending_identity import (
     ACCOUNT_CODE_GIVE_UP_MESSAGE,
     CODE_ACCEPTED_MESSAGE,
     CODE_NOTICE_BUTTONS,
+    EMAIL_CHANGED_CODE_LATER_MESSAGE,
     EMAIL_REQUEST_MESSAGE,
     EXISTING_ACCOUNT_CODE_BUTTONS,
     IDENTITY_BACK_ACTION,
@@ -270,6 +271,21 @@ async def _continue_after_email_change(
             waba_token=waba_token,
             email_masked=result.email_masked or claim.email_masked,
             event="pending_email_changed_code_sent",
+        )
+        return
+    if result.outcome is RequestCodeOutcome.RETRYABLE:
+        # The per-minute limit, or a mailer hiccup: the address and the chosen slot stay, and
+        # the same card sends the code in a moment (TASK-130).
+        await _write_flow_state(reply.conversation_id, FlowState.AWAITING_EMAIL_CODE)
+        if reply.conversation_id is not None:
+            await refresh_code_hold(reply.conversation_id)
+        await _send_buttons_reply(
+            reply,
+            tenant=tenant,
+            waba_token=waba_token,
+            body=EMAIL_CHANGED_CODE_LATER_MESSAGE,
+            buttons=list(CODE_NOTICE_BUTTONS),
+            event="pending_email_changed_code_retryable",
         )
         return
     logger.warning(
