@@ -460,11 +460,11 @@ CODE_GIVE_UP_MESSAGE = (
     "isso da próxima vez que você voltar por aqui."
 )
 
-# The new address was accepted, but the code for it hit the per-minute limit (or the mailer
+# The new address was accepted, but the code for it hit a send limit (or the mailer
 # failed). The wait goes on: "Reenviar código" on this same card sends it.
 EMAIL_CHANGED_CODE_LATER_MESSAGE = (
     "Anotei o novo e-mail, mas ainda não consegui enviar o código para ele. "
-    "Espere 1 minuto e toque em *Reenviar código*."
+    "Espere um pouco e toque em *Reenviar código*."
 )
 
 # The same dead end when NO appointment stands: the slot was only held, and an
