@@ -243,7 +243,8 @@ class BrainMessageAck(BaseModel):
     same one-field envelope: `queued` (202, a greeting is on its way) and
     `exists` (200, this conversation had already started and NOTHING was sent).
     The status CODE is what a caller should branch on; the string says the same
-    thing in a form that survives a proxy.
+    thing in a form that survives a proxy. A paused visit's inbound request
+    returns `paused` (202) without queueing a reply.
     """
 
     status: str
@@ -300,6 +301,11 @@ class BrainMessageMessageList(BaseModel):
     typing: bool = False
     typing_by: Literal["automation", "staff"] | None = None
     accepts_typing: bool = False
+    paused: bool = False
+
+
+class BrainMessageOtpSilence(BaseModel):
+    paused: bool
 
 
 class BrainMessageOptionsQuery(BaseModel):

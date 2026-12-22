@@ -74,12 +74,14 @@ either: it is a fragment of the same address, and a log line only ever
 records whether one arrived (`has_email_mask`), never its characters.
 """
 
+import json
 import re
 from dataclasses import dataclass
 from enum import StrEnum
 from uuid import UUID
 
 import httpx
+from cryptography.fernet import Fernet, InvalidToken
 
 from secretaria.config import get_settings
 from secretaria.core.logging import get_logger
@@ -160,34 +162,18 @@ _CODE_NOTICE_MASKED_MESSAGE = (
 IDENTITY_BACK_ACTION = "identity_back"
 IDENTITY_RESEND_ACTION = "identity_resend"
 IDENTITY_CHANGE_EMAIL_ACTION = "identity_change_email"
+IDENTITY_MISSING_CODE_ACTION = "identity_missing_code"
 
-# Titles fit the 20-character reply-button cap `truncate_button_label` applies
-# (via `interactive_buttons_record`, so the portal's card and a WhatsApp card
-# cannot drift). Measured in the unit the code actually counts in — Python code
-# points, i.e. `len()`: "⬅️ Voltar" 9, "↩️ Reenviar código" 18, "📩 Mudar
-# e-mail" 14. The arrows are two code points each (the invisible U+FE0F
-# variation selector), which is the part that is free to forget; 📩 is one code
-# point here although it is two UTF-16 units. A test pins the ceiling.
 CODE_NOTICE_BUTTONS: tuple[tuple[str, str], ...] = (
-    (IDENTITY_BACK_ACTION, "⬅️ Voltar"),
-    (IDENTITY_RESEND_ACTION, "↩️ Reenviar código"),
     (IDENTITY_CHANGE_EMAIL_ACTION, "📩 Mudar e-mail"),
-)
-
-# The pre-consent twin of the card above, for a KNOWN address (`account_exists`,
-# asked before consent — see `workers/tasks.py::_send_code_notice`). "Voltar"
-# is dropped here on purpose (owner, 2026-09-25): its only destination for this
-# card was the LGPD notice — i.e. forward, into the same consent step the
-# patient would reach anyway — which reads to the patient as the button doing
-# nothing. `identity_back` stays a valid id (`_IDENTITY_ACTIONS` below still
-# includes it) because the post-consent/post-booking card still offers it with
-# a real destination (the menu); only THIS card stops offering it.
-EXISTING_ACCOUNT_CODE_BUTTONS: tuple[tuple[str, str], ...] = (
     (IDENTITY_RESEND_ACTION, "↩️ Reenviar código"),
-    (IDENTITY_CHANGE_EMAIL_ACTION, "📩 Mudar e-mail"),
+    # Fits the shared 20-character button-label limit.
+    (IDENTITY_MISSING_CODE_ACTION, "Não recebi o código"),
 )
+EXISTING_ACCOUNT_CODE_BUTTONS = CODE_NOTICE_BUTTONS
 
-_IDENTITY_ACTIONS = frozenset(action for action, _ in CODE_NOTICE_BUTTONS)
+# Older cards still in the transcript keep their back action.
+_IDENTITY_ACTIONS = frozenset(action for action, _ in CODE_NOTICE_BUTTONS) | {IDENTITY_BACK_ACTION}
 
 
 def identity_action_or_none(reply_id: str | None) -> str | None:
@@ -599,6 +585,7 @@ class RequestCodeOutcome(StrEnum):
     # The visit never captured an address (409 pending_email_missing).
     NO_EMAIL = "no_email"
     NOT_PENDING = "not_pending"
+    RETRYABLE = "retryable"
     UNAVAILABLE = "unavailable"
 
 
@@ -719,7 +706,7 @@ async def _post(path: str, body: dict, *, tenant_id: UUID, event: str) -> httpx.
             f"{event}_failed",
             reason="network_error",
             tenant_id=str(tenant_id),
-            error=str(exc),
+            error_type=type(exc).__name__,
         )
         return None
 
@@ -919,6 +906,15 @@ async def request_code(tenant_id: UUID, external_id: str) -> RequestCodeResult:
         return RequestCodeResult(RequestCodeOutcome.NOT_PENDING)
     if response.status_code == 409:
         return RequestCodeResult(RequestCodeOutcome.NO_EMAIL)
+    if response.status_code == 429:
+        return RequestCodeResult(RequestCodeOutcome.RETRYABLE)
+    if response.status_code == 503:
+        try:
+            refusal = response.json()
+        except ValueError:
+            refusal = None
+        if isinstance(refusal, dict) and refusal.get("detail") == "notification_unavailable":
+            return RequestCodeResult(RequestCodeOutcome.RETRYABLE)
     if response.status_code != 200:
         logger.warning(
             "pending_code_request_failed",
@@ -935,6 +931,45 @@ async def request_code(tenant_id: UUID, external_id: str) -> RequestCodeResult:
         has_email_mask=masked is not None,
     )
     return RequestCodeResult(RequestCodeOutcome.SENT, email_masked=masked)
+
+
+async def read_pending_address_for_help(tenant_id: UUID, external_id: str) -> str | None:
+    """Retrieve an address only to build the protected recipient view of the help card."""
+    settings = get_settings()
+    key = settings.PORTAL_OTP_PRESENTATION_KEY
+    if not (key and settings.BRAIN_API_BASE_URL and settings.INTERNAL_API_KEY):
+        return None
+    try:
+        visit = UUID(external_id)
+    except ValueError:
+        return None
+    scope = {"tenant_id": str(tenant_id), "external_id": str(visit)}
+    try:
+        async with httpx.AsyncClient(
+            base_url=settings.BRAIN_API_BASE_URL,
+            headers={"X-Internal-Api-Key": settings.INTERNAL_API_KEY},
+            timeout=settings.BRAIN_API_TIMEOUT_SECONDS,
+        ) as client:
+            response = await client.get("/internal/brain-message/pending-otp/address", params=scope)
+        if response.status_code == 404:  # brain-api from before the endpoint
+            return None
+        response.raise_for_status()
+        payload = response.json()
+        token = payload.get("email_encrypted") if isinstance(payload, dict) else None
+        if not isinstance(token, str):
+            return None
+        fernet = Fernet(key.get_secret_value().encode("ascii"))
+        recipient = json.loads(fernet.decrypt(token.encode("ascii"), ttl=60))
+        if isinstance(recipient, dict) and all(recipient.get(k) == v for k, v in scope.items()):
+            address = recipient.get("email")
+            return parse_email(address) if isinstance(address, str) else None
+    except (httpx.HTTPError, InvalidToken, ValueError) as exc:
+        logger.warning(
+            "pending_help_address_unavailable",
+            tenant_id=str(tenant_id),
+            error_type=type(exc).__name__,
+        )
+    return None
 
 
 async def cancel_pending_code(tenant_id: UUID, external_id: str) -> bool:

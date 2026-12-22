@@ -167,6 +167,9 @@ class _FakeArqPool:
     def __init__(self) -> None:
         self.jobs: list[tuple] = []
 
+    async def exists(self, *_keys) -> int:
+        return 0
+
     async def enqueue_job(self, name, *args, **kwargs):
         self.jobs.append((name, args, kwargs))
 
@@ -360,6 +363,9 @@ async def test_a_queue_that_exists_but_refuses_is_also_503(api, db) -> None:
     tenant = await _seed_tenant(db)
 
     class _BrokenPool:
+        async def exists(self, *_keys) -> int:
+            return 0
+
         async def enqueue_job(self, *args, **kwargs):
             raise RuntimeError("redis is gone")
 

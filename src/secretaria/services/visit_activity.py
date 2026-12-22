@@ -71,9 +71,10 @@ UNREADABLE_CEILING_SECONDS = MERGE_WAIT_CEILING_SECONDS
 STARTING_TTL_SECONDS = 60
 # A visit job that finds the STARTING mark retries this soon (its message is not written yet).
 VISIT_JOB_RETRY_SECONDS = 2
-# The three visit jobs may meet a STARTING mark left by a dead merge for its whole life: enough
-# tries to outlast it (60 s / 2 s) so a message is never lost to arq's default of 5.
-VISIT_JOB_MAX_TRIES = 40
+# The visit jobs may meet a STARTING mark left by a dead merge for its whole life, or wait for
+# another turn of the same conversation (`OtpConversation.turn_lock`), which can run as long as
+# the worker's 300 s job timeout: enough tries to outlast both, so a message is never lost.
+VISIT_JOB_MAX_TRIES = 160
 # A push (merge-state route, sweep) is not repeated inside this window: duplicates are harmless
 # (the row's lock serialises the job) but wasteful at one poll every 4 s per waiting visit.
 PUSH_LOCK_SECONDS = 5

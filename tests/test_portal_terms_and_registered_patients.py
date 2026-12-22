@@ -214,6 +214,27 @@ async def test_the_route_needs_the_key_and_the_exact_body(api, db) -> None:  # n
 # --- The terms are pending until somebody accepts ----------------------------------------------
 
 
+async def test_the_first_entry_greets_while_it_holds_the_conversation_turn(
+    api, db, state  # noqa: F811
+) -> None:
+    """TASK-130: the entry job holds the visit's turn lock (TASK-109). The greeting has to run
+    inside it; queueing behind its own lock would retry forever and greet nobody."""
+    from fakeredis.aioredis import FakeRedis
+
+    client, _ = api
+    state.answer = IdentityState.VERIFIED_TERMS_PENDING
+    tenant = await _seed_tenant(db)
+    assert (await _register(client, tenant)).status_code == 200
+
+    async with FakeRedis() as redis:
+        await tasks.process_brain_message_enter({"redis": redis}, str(tenant.id), EXTERNAL_ID)
+        assert not [key for key in await redis.keys("*") if key.endswith(b":turn")]
+
+    greeting, terms = await _sent(db, tenant)
+    assert greeting == render_greeting(tenant.clinic_name, tenant.clinic_description)
+    assert _is_terms(terms)
+
+
 async def test_a_registered_patient_is_greeted_and_then_asked_for_the_terms(
     api, db, state  # noqa: F811
 ) -> None:

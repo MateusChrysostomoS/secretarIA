@@ -3,12 +3,15 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
+from sqlalchemy import update
+
 from secretaria.core.database import async_session_factory
 from secretaria.core.logging import get_logger
 from secretaria.models import (
     ConsentEvent,
     Conversation,
     FlowState,
+    Message,
     Patient,
     Tenant,
 )
@@ -18,6 +21,7 @@ from secretaria.services.booking_hold import (
     live_hold_in,
     refresh_code_hold,
 )
+from secretaria.services.channel_sender import RECORDED_MESSAGE_ID, BrainMessageSender
 from secretaria.services.patient_name import (
     NAME_REQUEST_AFTER_EMAIL_MESSAGE,
     NAME_REQUEST_MESSAGE,
@@ -30,6 +34,7 @@ from secretaria.services.pending_identity import (
     EXISTING_ACCOUNT_CODE_BUTTONS,
     IDENTITY_BACK_ACTION,
     IDENTITY_CHANGE_EMAIL_ACTION,
+    IDENTITY_MISSING_CODE_ACTION,
     IDENTITY_RESEND_ACTION,
     ClaimResult,
     IdentityState,
@@ -41,8 +46,15 @@ from secretaria.services.pending_identity import (
     code_notice_body,
     existing_account_code_body,
     probe_identity,
+    read_pending_address_for_help,
     request_code,
     unbooked_code_notice_body,
+)
+from secretaria.services.portal_otp import (
+    HELP_ADDRESS_MARKER,
+    OtpAction,
+    OtpConversation,
+    help_body,
 )
 from secretaria.workers.shared.booking_hold import (
     _hold_when,
@@ -79,27 +91,10 @@ async def _send_code_notice(
     event: str,
     pre_consent: bool = False,
 ) -> None:
-    """The code notice, as the button card, naming the masked inbox.
+    """Show the right stage's code notice with the same three actions.
 
-    `pre_consent` picks the KNOWN-ADDRESS wording
-    (`existing_account_code_body`): a code asked before consent, for an
-    e-mail that already had an account, with no appointment to mention. It
-    also picks the two-button card (`EXISTING_ACCOUNT_CODE_BUTTONS`, owner,
-    2026-09-25): "Voltar" on this card only led forward to the LGPD notice,
-    which reads as the button doing nothing — the three-button card
-    (`CODE_NOTICE_BUTTONS`) is for the post-consent/post-booking notice,
-    where "Voltar" has a real destination (the menu).
-
-    One spelling for the two places `_send_bot_reply` emits it (a resumed wait
-    and a resend); `plugins/pending_identity.py` emits the third, the one that
-    follows a booking, through `BrainMessageSender` directly because it has no
-    `_ReplyContext` to hand. All three build the body and the buttons from
-    `services/pending_identity.py`, so the card cannot drift between them.
-
-    Post-consent, the body follows what the code confirms TODAY (live test,
-    2026-10-05): "já está confirmada" only when an appointment stands, the
-    gate notice while the slot is still held, and the account-only card once
-    the hold ran out — never a booking that does not exist.
+    Post-consent wording must reflect whether a booking stands, is on hold
+    or can no longer be claimed.
     """
     if pre_consent:
         body = existing_account_code_body(email_masked)
@@ -369,6 +364,78 @@ async def _finish_account_code_before_consent(
         return
     await _send_consent_notice(reply, tenant=tenant, waba_token=waba_token)
 
+async def _send_otp_help(
+    reply: _ReplyContext,
+    otp: OtpConversation,
+    result: RequestCodeResult,
+) -> None:
+    """Persist a masked card; only the patient's read route can show the address."""
+    if reply.conversation_id is None:
+        return
+    sent = result.outcome is RequestCodeOutcome.SENT
+    address = await otp.read_email()
+    if address is None and reply.tenant_id is not None:
+        address = await read_pending_address_for_help(reply.tenant_id, reply.patient_ref)
+    # A constant cannot accidentally equal a patient's real inbox.
+    body = help_body(HELP_ADDRESS_MARKER, sent=sent)
+    sender = BrainMessageSender(
+        conversation_id=reply.conversation_id, session_factory=async_session_factory
+    )
+    delivery = await sender.send_buttons(reply.patient_ref, body, list(CODE_NOTICE_BUTTONS))
+    if address is not None:
+        await otp.remember_card(UUID(delivery[RECORDED_MESSAGE_ID]), address)
+
+
+async def _handle_invalid_otp(
+    reply: _ReplyContext, *, redis, pre_consent: bool
+) -> bool:
+    """Keep the current attempt semantics; offer help at the chat's third failure."""
+    if reply.tenant_id is None:
+        return False
+    otp = OtpConversation(redis, reply.tenant_id, reply.patient_ref)
+    action = await otp.record_failure()
+    if action is OtpAction.SHOW_HELP:
+        result = await request_code(reply.tenant_id, reply.patient_ref)
+        if result.outcome is RequestCodeOutcome.SENT and not pre_consent:
+            if reply.conversation_id is not None:
+                await refresh_code_hold(reply.conversation_id)
+        await _send_otp_help(reply, otp, result)
+    return action is not OtpAction.ALLOW
+
+
+async def _leave_otp_card_available(reply: _ReplyContext) -> None:
+    """The ignored tap stays in the transcript without resolving its old card."""
+    if reply.identity_tap_message_id is None:
+        return
+    async with async_session_factory() as session, session.begin():
+        await session.execute(
+            update(Message)
+            .where(
+                Message.id == reply.identity_tap_message_id,
+                Message.conversation_id == reply.conversation_id,
+            )
+            .values(interactive_reply_id=None)
+        )
+
+
+async def _send_email_question_after_code(
+    reply: _ReplyContext,
+    *,
+    tenant: Tenant | None,
+    waba_token: str | None,
+    redis,
+    event: str,
+) -> None:
+    """Ask for the address after moving back to AWAITING_EMAIL."""
+    if reply.tenant_id is not None:
+        await OtpConversation(redis, reply.tenant_id, reply.patient_ref).forget_email()
+        # The old challenge must not keep the Portal input locked to six digits.
+        await cancel_pending_code(reply.tenant_id, reply.patient_ref)
+    await _send_plain_reply(
+        reply, tenant=tenant, waba_token=waba_token, body=EMAIL_REQUEST_MESSAGE, event=event
+    )
+
+
 async def _handle_identity_card_action(
     reply: _ReplyContext,
     *,
@@ -379,24 +446,7 @@ async def _handle_identity_card_action(
     redis,
     pre_consent: bool = False,
 ) -> None:
-    """Own the whole turn for a tap on the code notice's card.
-
-    `pre_consent`: the card was the KNOWN-ADDRESS one (asked before consent),
-    which does not offer "Voltar" at all (owner, 2026-09-25 —
-    `services/pending_identity.py::EXISTING_ACCOUNT_CODE_BUTTONS`); a resend
-    re-sends that same wording.
-
-    Three exits from `AWAITING_EMAIL_CODE` that do not require the patient to
-    have the code in front of them — which is the point of the card. The flow
-    state for two of them was already written inside the inbound transaction
-    (`_route_inbound_turn`); only `identity_resend` waits on brain-api and
-    therefore writes its state here.
-
-    Fails the same way the rest of this leg does: a dead end says what is true
-    of the booking (`code_give_up_message`) and leaves the conversation
-    usable, never parked in a state whose only exit is a code that was never
-    mailed.
-    """
+    """Handle a validated tap on the Portal's OTP card."""
     if tenant is None:
         logger.warning(
             "pending_identity_card_action_without_tenant",
@@ -423,43 +473,47 @@ async def _handle_identity_card_action(
         return
 
     if reply.identity_action == IDENTITY_CHANGE_EMAIL_ACTION:
-        # Back to the address question. The state is already AWAITING_EMAIL,
-        # so the next syntactically valid address is claimed exactly as a
-        # first one would be — brain-api overwrites the claim on the same
-        # visit (`services/pending_identity.py::claim_email`), which is what
-        # makes "I typed it wrong" recoverable without a new visit.
-        #
-        # The OLD address's code wait is cancelled first (best-effort, never
-        # blocks the message below): otherwise the Portal composer keeps
-        # reading brain-api's `/pending/status` as `otp_sent` and locks the
-        # field to 6 digits while this very message is asking for an e-mail
-        # (owner, 2026-09-25, reported live).
-        if reply.tenant_id is not None:
-            await cancel_pending_code(reply.tenant_id, reply.patient_ref)
-        await _send_plain_reply(
+        # The router already moved this visit back to the address question.
+        await _send_email_question_after_code(
             reply,
             tenant=tenant,
             waba_token=waba_token,
-            body=EMAIL_REQUEST_MESSAGE,
+            redis=redis,
             event="pending_email_change_requested",
         )
         return
 
-    if reply.identity_action != IDENTITY_RESEND_ACTION:
-        # A fourth button added to the card without a branch here. Say so
-        # rather than silently treating it as a resend, which would mail the
-        # patient a code they did not ask for.
-        logger.warning(
-            "pending_identity_card_action_unhandled",
-            action=reply.identity_action,
-            conversation_id=str(reply.conversation_id),
-        )
+    if reply.identity_action not in {IDENTITY_RESEND_ACTION, IDENTITY_MISSING_CODE_ACTION}:
         return
 
-    # identity_resend: a NEW challenge, then the same card again.
     result = RequestCodeResult(RequestCodeOutcome.UNAVAILABLE)
     if reply.tenant_id is not None:
+        otp = OtpConversation(redis, reply.tenant_id, reply.patient_ref)
+        action = await otp.before_resend(
+            help_requested=reply.identity_action == IDENTITY_MISSING_CODE_ACTION
+        )
+        if action is OtpAction.PAUSED:
+            await _leave_otp_card_available(reply)
+            return
         result = await request_code(reply.tenant_id, reply.patient_ref)
+        if result.outcome is RequestCodeOutcome.NO_EMAIL:
+            await _write_flow_state(reply.conversation_id, FlowState.AWAITING_EMAIL)
+            await _send_email_question_after_code(
+                reply,
+                tenant=tenant,
+                waba_token=waba_token,
+                redis=redis,
+                event="pending_email_expired_reasked",
+            )
+            return
+        if action is OtpAction.SHOW_HELP or (
+            action is OtpAction.RESEND_AFTER_HELP and result.outcome is not RequestCodeOutcome.SENT
+        ):
+            if result.outcome is RequestCodeOutcome.SENT:
+                if not pre_consent and reply.conversation_id is not None:
+                    await refresh_code_hold(reply.conversation_id)
+            await _send_otp_help(reply, otp, result)
+            return
     if result.outcome is RequestCodeOutcome.SENT:
         # Re-asserted rather than assumed: the state is already
         # AWAITING_EMAIL_CODE on the happy path, and writing it again costs
@@ -478,12 +532,22 @@ async def _handle_identity_card_action(
             pre_consent=pre_consent,
         )
         return
+    if result.outcome is RequestCodeOutcome.RETRYABLE:
+        await _send_buttons_reply(
+            reply,
+            tenant=tenant,
+            waba_token=waba_token,
+            body="Não consegui reenviar o código agora. Se já recebeu um código, tente digitá-lo.",
+            buttons=list(CODE_NOTICE_BUTTONS),
+            event="pending_code_resend_retryable",
+        )
+        return
     if pre_consent:
         await _account_code_dead_end(
             reply, tenant=tenant, waba_token=waba_token, event="pending_code_resend_unavailable"
         )
         return
-    # NOT_PENDING / NO_EMAIL / UNAVAILABLE. Leave the wait: the patient just
+    # NOT_PENDING / UNAVAILABLE. Leave the wait: the patient just
     # asked for a code that is not coming, so keeping them in a state that
     # only reads six digits would strand them until the silence floor.
     await _write_flow_state(reply.conversation_id, FlowState.IDLE)

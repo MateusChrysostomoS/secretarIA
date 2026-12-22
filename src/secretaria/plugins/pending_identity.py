@@ -87,6 +87,7 @@ from secretaria.services.pending_identity import (
     code_notice_body,
     request_code,
 )
+from secretaria.services.portal_otp import OtpConversation
 
 logger = get_logger(__name__)
 
@@ -127,7 +128,7 @@ async def _release(appointment_id: UUID) -> None:
         logger.warning(
             "pending_identity_release_failed",
             appointment_id=str(appointment_id),
-            error=str(exc),
+            error_type=type(exc).__name__,
         )
 
 
@@ -189,6 +190,10 @@ async def _post_booking(ctx: PostBookingContext) -> None:
         _skip(ctx, "no_external_id")
         return
 
+    if await OtpConversation(ctx.redis, ctx.tenant.id, external_id).is_paused():
+        _skip(ctx, "portal_otp_pause")
+        return
+
     conversation_id = await _conversation_id(ctx.tenant.id, ctx.patient.id)
     if conversation_id is None:
         _skip(ctx, "no_conversation")
@@ -207,7 +212,7 @@ async def _post_booking(ctx: PostBookingContext) -> None:
         logger.warning(
             "pending_identity_post_booking_failed",
             reason="request_raised",
-            error=str(exc),
+            error_type=type(exc).__name__,
             tenant_id=str(ctx.tenant.id),
             appointment_id=str(ctx.appointment.id),
         )

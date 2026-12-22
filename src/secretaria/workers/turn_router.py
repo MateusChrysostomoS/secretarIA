@@ -22,7 +22,7 @@ from secretaria.schemas.webhook import (
     inbound_routing_text,
 )
 from secretaria.services import deposit_wait
-from secretaria.services.answer_masks import CODE_MASK
+from secretaria.services.answer_masks import CODE_MASK, EMAIL_ANSWER_MASK
 from secretaria.services.clinic_region import load_clinic_region
 from secretaria.services.flow_router import (
     LABEL_CONFIRM,
@@ -52,6 +52,7 @@ from secretaria.services.pending_identity import (
     identity_action_or_none,
     parse_code,
 )
+from secretaria.services.portal_otp import scrub_address_text
 from secretaria.services.reminder_opening import (
     OPEN,
     SKIP_NO_PATIENT,
@@ -122,6 +123,7 @@ async def _route_inbound_turn(
     interactive_reply_id: str | None = None,
     attachment: dict | None = None,
     attachment_lost: bool = False,
+    inbound_message_id: UUID | None = None,
     tap_rejected: bool = False,
 ) -> _ReplyContext | None:
     """Decide what the bot should answer, for an ALREADY-RESOLVED turn.
@@ -216,15 +218,44 @@ async def _route_inbound_turn(
             region=await load_clinic_region(session, tenant),
         )
 
-    # Capture a self-introduced name ("meu nome é ...") when we don't
-    # have one yet, so future returning greetings can use {{name}}.
-    if not patient.name:
-        extracted = extract_patient_name(body)
+    conversation = await _get_or_create_conversation(session, tenant, patient)
+    policy = policy_for(channel)
+    redacted_body = scrub_address_text(stored_body) if policy.has_inline_identity else stored_body
+
+    # Retain the actual text only for the deterministic address capture steps.
+    payer_answer = payer_data.should_redact_inbound(
+        conversation.flow_state, conversation.flow_step, stored_body
+    )
+    if redacted_body != stored_body and not (
+        conversation.flow_state == FlowState.AWAITING_EMAIL or payer_answer
+    ):
+        body = redacted_body
+
+    # Whatever is TYPED in answer to "qual é o seu e-mail?" is private, accepted or refused
+    # (TASK-111): a badly typed address ("joao@gmailcom") is not recognised by any filter, so
+    # the STATE decides, never the shape. Read before the identity gate moves it. `body` keeps
+    # the real text for this turn's `parse_email`. A tap, and the Sim / Não that answers the
+    # "quer continuar?" offer, are not an address.
+    email_answer = (
+        policy.has_inline_identity
+        and interactive_reply_id is None
+        and attachment is None
+        and bool(stored_body)
+        and (
+            conversation.flow_state == FlowState.AWAITING_EMAIL
+            or (
+                conversation.reactivation_origin == FlowState.AWAITING_EMAIL.value
+                and classify_yes_no(body, tenant) == "other"
+            )
+        )
+    )
+
+    # Never turn an address into a display name or include it in a prompt.
+    if not patient.name and not (email_answer or payer_answer):
+        extracted = extract_patient_name(redacted_body if redacted_body != stored_body else body)
         if extracted:
             patient.name = extracted
             logger.info("worker_patient_name_captured", patient_id=str(patient.id))
-
-    conversation = await _get_or_create_conversation(session, tenant, patient)
 
     # First contact = no prior message on this conversation. Counted
     # BEFORE the inbound below is added so a brand-new conversation
@@ -260,17 +291,16 @@ async def _route_inbound_turn(
     # (services/answer_masks.py). This check is deliberately state- and
     # channel-bound so an ordinary six-digit message elsewhere keeps its
     # original meaning and display.
-    policy = policy_for(channel)
-    persisted_body = stored_body
-    if (
+    persisted_body = redacted_body
+    if email_answer:
+        persisted_body = EMAIL_ANSWER_MASK
+    elif (
         policy.redacts_email_code
         and conversation.flow_state == FlowState.AWAITING_EMAIL_CODE
         and parse_code(body) is not None
     ):
         persisted_body = CODE_MASK
-    elif payer_data.should_redact_inbound(
-        conversation.flow_state, conversation.flow_step, stored_body
-    ):
+    elif payer_answer:
         # Decision D7: the answer to "qual é o CPF / e-mail?" (typed, a transcribed voice
         # note, a repeat of it) is personal data that must never become a `messages` row, so the
         # staff console, the patient transcript and the LLM history never hold it. The value
@@ -279,6 +309,7 @@ async def _route_inbound_turn(
 
     session.add(
         Message(
+            id=inbound_message_id,
             conversation_id=conversation.id,
             direction=MessageDirection.INBOUND,
             sender=MessageSender.PATIENT,

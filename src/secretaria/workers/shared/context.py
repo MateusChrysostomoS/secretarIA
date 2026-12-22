@@ -39,7 +39,7 @@ class _ReplyContext:
     # a data-carrying list row it still carries the row's payload - "Dra. Ana
     # (<uuid>)" - because the flow router and the agent resolve the tap from
     # it. Never store or display it: the stored `Message.body` is the title.
-    inbound_body: str
+    inbound_body: str = field(repr=False)
     # Which surface this turn arrived on, and therefore which one the reply
     # leaves by. `_reply_sender` is the only reader; every send site downstream
     # stays channel-blind. Defaults to WhatsApp so every `_ReplyContext` built
@@ -157,13 +157,13 @@ class _ReplyContext:
     # `_send_bot_reply` claims it against brain-api and then sends the LGPD
     # notice — in that order, so a patient never consents before we have
     # somewhere to send their confirmations.
-    pending_email_claim: str | None = None
+    pending_email_claim: str | None = field(default=None, repr=False)
     # The visitor answered the e-mail question with something that is not an
     # address. The re-ask is the WHOLE turn.
     pending_email_invalid: bool = False
     # A 6-digit code the visitor typed while the conversation was waiting for
     # one. `_send_bot_reply` spends it against brain-api.
-    pending_code: str | None = None
+    pending_code: str | None = field(default=None, repr=False)
     # The visitor TAPPED one of the three buttons on the code-notice card
     # instead of typing a code (`services/pending_identity.py`:
     # identity_back / identity_resend / identity_change_email). Carries the
@@ -174,6 +174,8 @@ class _ReplyContext:
     # they are one card and `_handle_identity_card_action` owns the whole
     # turn for every one of them.
     identity_action: str | None = None
+    # The click that enters silence must not consume the current card.
+    identity_tap_message_id: UUID | None = None
     # --- The name question (services/patient_name.py), BOTH channels ------
     # WhatsApp first contact: the greeting goes out and the name question
     # follows it in the slot the LGPD notice used to take. The state was

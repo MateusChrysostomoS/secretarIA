@@ -120,7 +120,7 @@ recuo NUNCA segura um empurrão (rota `merge-state`, pedido do navegador): só l
 ## Trabalho da visita (inbound/open/enter)
 
 Marcam "ocupada" e, se a marca "junção começando" existe, soltam a própria marca e fazem `Retry(defer=2)` antes de
-gravar qualquer coisa (`VISIT_JOB_MAX_TRIES` = 40 tentativas). Onde hoje CRIAM a ficha da visita
+gravar qualquer coisa (`VISIT_JOB_MAX_TRIES` = 160 tentativas). Onde hoje CRIAM a ficha da visita
 (`_persist_brain_message_inbound`, `_open_brain_message_conversation`) consultam a linha: V `merged` em A → a entrada é
 mensagem da conta A / open e enter não fazem nada. Falha de chave estrangeira no meio da gravação → `Retry`
 (`VisitRecordGone`), não "duplicada". A marca Redis `visit_merged` é só atalho.

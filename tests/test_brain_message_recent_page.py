@@ -189,6 +189,7 @@ async def test_empty_conversation_is_empty_not_an_error(client, db) -> None:
         "typing": False,
         "typing_by": None,
         "accepts_typing": False,
+        "paused": False,
     }
 
 
@@ -225,6 +226,7 @@ async def test_a_whatsapp_patient_with_the_same_string_is_unreachable(client, db
         "typing": False,
         "typing_by": None,
         "accepts_typing": False,
+        "paused": False,
     }
 
 

@@ -38,6 +38,7 @@ from secretaria.plugins.registry import run_post_booking
 from secretaria.services import visit_activity
 from secretaria.services.channel_sender import CHANNEL_BRAIN_MESSAGE
 from secretaria.services.entitlements_client import get_entitlements
+from secretaria.services.portal_otp import OtpConversation
 from secretaria.services.tenant_config import get_waba_token
 
 logger = get_logger(__name__)
@@ -138,10 +139,16 @@ async def run_post_booking_hooks(
             )
             logger.info("post_booking_merge_starting_retry", tenant_id=tenant_id)
             raise Retry(defer=visit_activity.VISIT_JOB_RETRY_SECONDS)
+    retrying = False
     try:
         await _run_post_booking_hooks(ctx, tenant_id, appointment_id, source)
+    except Retry:
+        # A live chat turn still owns this visit. The queued hooks must stay
+        # visible to the merge while waiting for the next attempt.
+        retrying = True
+        raise
     finally:
-        if portal_ref is not None and busy_member is not None:
+        if not retrying and portal_ref is not None and busy_member is not None:
             await visit_activity.clear_busy(
                 ctx.get("redis"), UUID(tenant_id), portal_ref, busy_member
             )
@@ -182,18 +189,25 @@ async def _run_post_booking_hooks(
         logger.info("post_booking_skipped_unresolvable_entitlements", tenant_id=tenant_id)
         return
 
-    await run_post_booking(
-        summary,
-        PostBookingContext(
-            tenant=tenant,
-            patient=patient,
-            appointment=appointment,
-            waba_token=waba_token,
-            source=source,  # type: ignore[arg-type]
-            # Handed down so a hook can enqueue its OWN follow-up job — see
-            # PostBookingContext.redis. `registry.run_post_booking` swallows
-            # hook exceptions on purpose, so this pool is the only way a hook
-            # can ask for another attempt at anything.
-            redis=redis,
-        ),
+    context = PostBookingContext(
+        tenant=tenant,
+        patient=patient,
+        appointment=appointment,
+        waba_token=waba_token,
+        source=source,  # type: ignore[arg-type]
+        redis=redis,
     )
+    portal_ref = (
+        portal_ref_for(patient.channel, patient.external_id) if patient is not None else None
+    )
+    if portal_ref is None:
+        await run_post_booking(summary, context)
+        return
+
+    # The pending-identity hook checks for silence and requests the code as
+    # one operation relative to the inbound turn that can begin that silence.
+    # Hooks are queued, so the originating booking turn can finish first.
+    async with OtpConversation(redis, tenant.id, portal_ref).turn_lock() as acquired:
+        if not acquired:
+            raise Retry(defer=visit_activity.VISIT_JOB_RETRY_SECONDS)
+        await run_post_booking(summary, context)
