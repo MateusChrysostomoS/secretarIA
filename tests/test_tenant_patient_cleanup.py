@@ -219,3 +219,26 @@ async def test_cleanup_also_removes_the_clinics_portal_merge_queue_rows(session)
     session.expire_all()
     remaining = list(await session.scalars(select(PortalVisitMerge.tenant_id)))
     assert remaining == [other_id]
+
+async def test_a_typed_contact_without_a_patient_is_erased_too(session):
+    """TASK-133: the name and e-mail live on the consultation itself, with no patient behind."""
+    from secretaria.models import Appointment
+    from secretaria.schemas.tenant_patient_cleanup import CleanupRequest
+    from secretaria.services.tenant_patient_cleanup import cleanup_patients
+
+    tenant, *_ = await seed(session, "Target")
+    other, *_ = await seed(session, "Other")
+    rows = [
+        Appointment(tenant_id=t.id, google_event_id="e", contact_name="Test Typed",
+                    contact_email="typed@example.test")
+        for t in (tenant, other)
+    ]
+    session.add_all(rows)
+    await session.commit()
+    ids = [row.id for row in rows]
+    await cleanup_patients(
+        session, tenant.id, payload=CleanupRequest(confirm=True, clinic_name="Target"))
+    session.expire_all()
+    mine, theirs = [await session.get(Appointment, i) for i in ids]
+    assert mine.contact_name is mine.contact_email is None
+    assert theirs.contact_name == "Test Typed"

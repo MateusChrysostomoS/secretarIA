@@ -96,6 +96,9 @@ NEW_EVENT_KEYS = {"status", "confirmation_count", "display_state", "attention", 
     # TASK-071 Plan 3 (task 6): booked without the deposit after a technical failure.
     "deposit_waived_reason",
     "deposit_waived_text",
+    # TASK-133: a consultation without a linked patient carries the name (and e-mail) typed.
+    "contact_name",
+    "contact_email",
     # TASK-083 (frozen hub contract): where the consultation happens.
     "unit_id",
     "unit_name",

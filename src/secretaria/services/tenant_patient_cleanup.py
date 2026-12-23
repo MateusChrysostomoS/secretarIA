@@ -82,6 +82,8 @@ async def cleanup_patients(
         Appointment.conversation_id.is_not(None),
         Appointment.phone.is_not(None),
         Appointment.attendee_name.is_not(None),
+        Appointment.contact_name.is_not(None),
+        Appointment.contact_email.is_not(None),
     )
     scopes = {
         Patient: Patient.tenant_id == tenant_id,
@@ -166,6 +168,8 @@ async def cleanup_patients(
                 conversation_id=None,
                 phone=None,
                 attendee_name=None,
+                contact_name=None,
+                contact_email=None,
             )
         )
         # Explicit order also works with SQLite and without database cascades.

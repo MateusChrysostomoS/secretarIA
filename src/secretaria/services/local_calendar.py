@@ -726,6 +726,25 @@ class LocalCalendarService(CalendarService):
             event_id, start, end, exclusive=exclusive, details=(summary, description)
         )
 
+    async def rename_event(self, event_id: str, summary: str) -> dict:
+        """Change the title only; the time and the description stay (TASK-133)."""
+        async with async_session_factory() as session, session.begin():
+            row = await session.scalar(
+                select(CalendarEvent)
+                .where(CalendarEvent.tenant_id == self._tenant_id, CalendarEvent.id == event_id)
+                .with_for_update()
+            )
+            if (
+                row is None
+                or row.status != EVENT_STATUS_CONFIRMED
+                or row.google_event_id is not None
+            ):
+                raise CalendarEventNotFoundError(event_id)
+            row.summary, row.updated_at = summary, _now()
+            event = self._resource(row)
+        logger.info("local_calendar_event_renamed", event_id=event_id, **self._log_ids())
+        return event
+
     async def _patch(
         self,
         event_id: str,

@@ -1478,6 +1478,15 @@ class CalendarService:
             )
         return await self._patch_event(event_id, body)
 
+    async def rename_event(self, event_id: str, summary: str) -> dict:
+        """Change the title only. The time is never sent: whoever just moved the event keeps
+        their move (TASK-133)."""
+        if self._handles_local_ids(event_id):
+            event_id, local = await self._local_event_target(event_id)
+            if local is not None:
+                return await local.rename_event(event_id, summary)
+        return await self._patch_event(event_id, {"summary": summary})
+
     def _window_body(self, start: datetime, end: datetime) -> dict:
         tz_name = str(self._tz)
         return {

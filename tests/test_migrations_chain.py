@@ -21,7 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # TASK-107 (2026-12-01): `d3a7e1c5b9f2` (the Portal visit merge queue) sits on top of it.
 # TASK-115 (2026-12-07): `e5c1a9d7b3f8` (the appointment_charges billing ledger) sits on top of it.
 # TASK-126 (2026-12-21): `a7c3e9f1b5d2` (tenants.greeting_intro) sits on top of that one.
-HEAD = "a7c3e9f1b5d2"
+# TASK-133 (2026-12-23): `c5e8a2f4d7b1` (appointments.contact_name/contact_email) on top.
+HEAD = "c5e8a2f4d7b1"
 DELETED_DROP = "b4d0f6e8a2c5"
 ADDED_BY = "d4f8a2c6e913"
 

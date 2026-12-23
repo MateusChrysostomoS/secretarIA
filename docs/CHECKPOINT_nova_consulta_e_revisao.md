@@ -99,6 +99,17 @@ agenda e marca a linha como cancelada, sem avisar ninguém. Antes de tocar em qu
 clínica ou fora da visão de quem pede, 404; de consulta, 409 `not_a_block`. Não é tudo ou nada: cada agenda liberada fica
 liberada, a resposta (502 `block_remove_failed`) diz de quem falhou e repetir o pedido só mexe no que sobrou.
 
+### Consulta sem paciente vinculado (TASK-133)
+
+`appointments.contact_name` / `contact_email` (migração `c5e8a2f4d7b1`), só com `patient_id` nulo. `POST` de criação aceita
+`patient_ref` ou `contact_name`, nunca os dois. `services/unlinked_consultation.py`: `GET /consultations/unlinked`,
+`PUT /consultations/{id}/contact`, `POST /consultations/{id}/link`. O vínculo só aceita paciente cadastrado na clínica
+(conferido na brain-api), apaga os dois campos e então planeja os lembretes. As três rotas ignoram de propósito a visão
+restrita do médico (pedido do dono). O e-mail guardado não é verificado: não usar para enviar nada. A exclusão de dados do
+paciente apaga também os contatos com o e-mail dele. No vínculo, o nome da brain-api vale em todos os
+lugares (paciente, agenda e título do evento), acima do digitado e de um nome antigo daqui: a clínica nunca renomeia o
+paciente. Só quem não tem nome na Brain fica com o que a clínica deu. Testes em `tests/test_unlinked_consultation.py`.
+
 ## 7. Pendências
 
 - Entre o deploy da brain-api e o do worker, um aceite pode não ser repassado e ser pedido de novo em outra clínica: manter

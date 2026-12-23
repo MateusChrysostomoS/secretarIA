@@ -553,7 +553,11 @@ async def test_foreign_event_returns_only_the_interval(db, monkeypatch) -> None:
 
 
 async def test_the_patients_own_event_keeps_its_summary(db, monkeypatch) -> None:
-    """A consulta do próprio paciente continua citável — esse é o caso legítimo."""
+    """A consulta do próprio paciente continua citável — esse é o caso legítimo.
+
+    TASK-133: o título vem do nosso registro, não da agenda, que pode guardar um nome digitado
+    pela clínica e desconhecido do pseudonimizador.
+    """
     from secretaria.core import database as core_database
     from secretaria.models import Appointment, AppointmentStatus
 
@@ -592,7 +596,7 @@ async def test_the_patients_own_event_keeps_its_summary(db, monkeypatch) -> None
     )
 
     assert busy[0]["do_paciente"] is True
-    assert busy[0]["summary"] == f"Consulta - {PATIENT_NAME}"
+    assert busy[0]["summary"] == "Consulta"
     assert busy[0]["id"] == "evt-do-proprio"
 
 

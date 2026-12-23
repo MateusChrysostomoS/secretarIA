@@ -976,6 +976,8 @@ async def list_events(
                 Appointment.unit_id,
                 # TASK-101: "em aberto" (the event is listed; only the read says it is open).
                 Appointment.open_until,
+                Appointment.contact_name,
+                Appointment.contact_email,
                 Patient.channel.label("patient_channel"),
                 Patient.name.label("patient_name"),
             )
@@ -1125,6 +1127,8 @@ async def list_events(
                 patient_name=row.patient_name if row is not None else None,
                 phone=row.phone if row is not None else None,
                 patient_channel=row.patient_channel if row is not None else None,
+                contact_name=row.contact_name if row is not None else None,
+                contact_email=row.contact_email if row is not None else None,
                 calendar_backend=e.get("calendar_backend"),
                 unit_id=str(unit_id) if unit is not None else None,
                 unit_name=unit[0] if unit is not None else None,

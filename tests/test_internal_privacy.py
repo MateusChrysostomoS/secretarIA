@@ -320,3 +320,40 @@ async def test_export_missing_key_is_unauthorized(client: AsyncClient):
 async def test_erase_missing_key_is_unauthorized(client: AsyncClient):
     response = await client.delete(f"/internal/privacy/tenants/{uuid4()}/subjects/5511900000000")
     assert response.status_code == 401
+
+
+async def test_erase_also_clears_the_email_kept_on_an_unlinked_consultation(
+    client: AsyncClient, db
+):
+    """TASK-133: the clinic may have typed this person's e-mail on a consultation nobody linked."""
+    tenant_id, other_id, wa_id = uuid4(), uuid4(), "5511900000077"
+    _, patient, _, _ = await _seed_full_subject(db, tenant_id=tenant_id, wa_id=wa_id)
+    async with db() as session:
+        session.add(Tenant(id=other_id, clinic_name="Outra", phone_number_id=str(uuid4())))
+        await session.flush()
+        (await session.get(Patient, patient.id)).email = "Alvo@Example.test"
+        rows = [
+            Appointment(
+                tenant_id=t,
+                google_event_id=str(uuid4()),
+                contact_name="Nome",
+                contact_email=e,
+                phone="550000000000",
+            )
+            for t, e in (
+                (tenant_id, "alvo@example.test"),
+                (tenant_id, "outro@example.test"),
+                (other_id, "alvo@example.test"),
+            )
+        ]
+        session.add_all(rows)
+        await session.commit()
+        ids = [row.id for row in rows]
+    response = await client.delete(
+        f"/internal/privacy/tenants/{tenant_id}/subjects/{wa_id}", headers=_headers()
+    )
+    assert response.json()["erased"]["appointments"] == 2
+    async with db() as session:
+        kept = [await session.get(Appointment, i) for i in ids]
+    assert [row.contact_name for row in kept] == [None, "Nome", "Nome"]
+    assert [row.phone for row in kept] == [None, "550000000000", "550000000000"]

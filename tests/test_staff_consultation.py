@@ -335,14 +335,14 @@ async def test_two_clicks_at_once_book_one_consultation(client, db, acting, brai
     """Both passed the first check before either wrote: the one under the patient's lock decides."""
     world = await _world(db, acting)
     ref = _person(brain)
-    real, calls = staff_consultation._refuse_if_already_booked, []
+    real, calls = staff_consultation.refuse_if_already_booked, []
 
     async def _blind_at_first(session, *args):
         calls.append(session.in_transaction())
         if len(calls) != 3:  # 1-2: the first click; 3: the second one's early check sees nothing
             await real(session, *args)
 
-    monkeypatch.setattr(staff_consultation, "_refuse_if_already_booked", _blind_at_first)
+    monkeypatch.setattr(staff_consultation, "refuse_if_already_booked", _blind_at_first)
     assert (await _post(client, world, ref)).status_code == 201
     again = await _post(client, world, ref, allow_overlap=True)
     assert (again.status_code, again.json()["detail"]["code"]) == (409, "already_booked")

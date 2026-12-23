@@ -5,7 +5,8 @@ convênio. That consultation never reached the patient's history and nothing cou
 it as a "Primeira Consulta". Here every part is resolved against what the clinic configured:
 
 * patient - someone REGISTERED at this clinic; brain-api, the identity authority, confirms it on
-  every booking, because the handle came from a browser;
+  every booking, because the handle came from a browser. Or nobody yet (TASK-133): only the name the
+  clinic typed, linked later (services/unlinked_consultation.py);
 * service - one the chosen professional offers, with THAT professional's own duration and price
   (and the unit's exception, services/service_terms.py);
 * unit - one where that professional does that service;
@@ -98,6 +99,14 @@ class ConsultationTerms:
     @property
     def unit_required(self) -> bool:
         return bool(self.units) and self.unit is None
+
+
+@dataclass(frozen=True)
+class Contact:
+    """Who the clinic says a consultation is for when no registered patient was chosen."""
+
+    name: str
+    email: str | None = None
 
 
 @dataclass(frozen=True)
@@ -235,7 +244,7 @@ def _insurance(terms: ConsultationTerms, wanted: str | None) -> str | None:
     return str(matched["name"])
 
 
-async def _registered(tenant: Tenant, patient_ref: UUID) -> brain_patients.RegisteredPatient:
+async def registered_patient(tenant: Tenant, patient_ref: UUID) -> brain_patients.RegisteredPatient:
     result = await brain_patients.fetch_registered_patient(tenant.id, patient_ref)
     if not result.available:
         raise _refused(
@@ -250,7 +259,7 @@ async def _registered(tenant: Tenant, patient_ref: UUID) -> brain_patients.Regis
     return result.patient
 
 
-async def _refuse_if_already_booked(
+async def refuse_if_already_booked(
     session: AsyncSession,
     tenant: Tenant,
     patient: Patient | None,
@@ -277,6 +286,34 @@ async def _refuse_if_already_booked(
         raise _refused(
             "already_booked",
             "Este paciente já tem uma consulta com este profissional neste horário.",
+            409,
+        )
+
+
+async def _refuse_same_contact(
+    session: AsyncSession,
+    tenant: Tenant,
+    contact: Contact,
+    professional_id: UUID | None,
+    start: datetime,
+) -> None:
+    """The unlinked twin of `refuse_if_already_booked`: same name, professional and time."""
+    names = await session.scalars(
+        select(Appointment.contact_name).where(
+            Appointment.tenant_id == tenant.id,
+            Appointment.patient_id.is_(None),
+            Appointment.contact_name.is_not(None),
+            Appointment.start_at == start,
+            Appointment.professional_id == professional_id
+            if professional_id is not None
+            else Appointment.professional_id.is_(None),
+            Appointment.status.in_(LIVE_APPOINTMENT_STATUSES),
+        )
+    )
+    if contact.name.casefold() in {str(name).casefold() for name in names}:
+        raise _refused(
+            "already_booked",
+            "Já existe uma consulta com este nome, com este profissional, neste horário.",
             409,
         )
 
@@ -323,7 +360,7 @@ async def book_consultation(
     session: AsyncSession,
     tenant: Tenant,
     *,
-    patient_ref: UUID,
+    patient_ref: UUID | None,
     professional_id: UUID | None,
     calendar: Any,
     terms: ConsultationTerms,
@@ -331,8 +368,10 @@ async def book_consultation(
     insurance: str | None,
     notes: str | None,
     allow_overlap: bool,
+    contact: Contact | None = None,
 ) -> BookedConsultation:
-    """Write the consultation. `calendar` is the agenda that owns it; `terms` from
+    """Write the consultation, for a registered patient (`patient_ref`) or for a typed name
+    (`contact`): exactly one of the two. `calendar` is the agenda that owns it; `terms` from
     `consultation_terms`. Commits. Raises `StaffEditError` with nothing written."""
     if terms.unit_required:
         raise _refused("unit_required", "Escolha a unidade da consulta.")
@@ -340,9 +379,17 @@ async def book_consultation(
     end = end_of(start, terms)
     plan_name = _insurance(terms, insurance)
     service = str(terms.entry.get("name") or "").strip()
-    registered = await _registered(tenant, patient_ref)
-    known = await known_patient(session, tenant.id, str(registered.external_id))
-    await _refuse_if_already_booked(session, tenant, known, professional_id, start)
+    registered: brain_patients.RegisteredPatient | None = None
+    if contact is not None:
+        await _refuse_same_contact(session, tenant, contact, professional_id, start)
+        name = contact.name
+    elif patient_ref is not None:
+        registered = await registered_patient(tenant, patient_ref)
+        name = registered.name
+        known = await known_patient(session, tenant.id, str(registered.external_id))
+        await refuse_if_already_booked(session, tenant, known, professional_id, start)
+    else:
+        raise ValueError("a consultation needs a patient or a contact")
 
     professional = await _professional(session, tenant, professional_id)
     description = with_notes(
@@ -359,33 +406,45 @@ async def book_consultation(
         agenda,
         start,
         end,
-        _summary(service, None, registered.name),
+        _summary(service, None, name),
         description,
         allow_overlap=allow_overlap,
     )
     event_id = str(event.get("id") or "")
     try:
-        patient = await link_registered_patient(
-            session,
-            tenant,
-            external_id=str(registered.external_id),
-            name=registered.name,
-            email=registered.email,
-        )
-        # Two clicks at once both passed the check above; here the second waits for the first.
-        # key_share: rows that only point at the patient (a message arriving) are never held up.
-        await session.execute(
-            select(Patient.id).where(Patient.id == patient.id).with_for_update(key_share=True)
-        )
-        await _refuse_if_already_booked(session, tenant, patient, professional_id, start)
-        conversation = await patient_conversation(session, tenant, patient)
+        patient_id = conversation_id = None
+        if registered is not None:
+            patient = await link_registered_patient(
+                session,
+                tenant,
+                external_id=str(registered.external_id),
+                name=registered.name,
+                email=registered.email,
+            )
+            # Two clicks at once both passed the check above; here the second waits for the first.
+            # key_share: rows that only point at the patient (a message arriving) are never held up.
+            await session.execute(
+                select(Patient.id).where(Patient.id == patient.id).with_for_update(key_share=True)
+            )
+            await refuse_if_already_booked(session, tenant, patient, professional_id, start)
+            conversation = await patient_conversation(session, tenant, patient)
+            patient_id, conversation_id = patient.id, conversation.id
+        elif contact is not None:
+            # The same second look for a typed name. There is no patient row to queue on, so the
+            # clinic's own row is held for these few statements (key_share: inserts pass).
+            await session.execute(
+                select(Tenant.id).where(Tenant.id == tenant.id).with_for_update(key_share=True)
+            )
+            await _refuse_same_contact(session, tenant, contact, professional_id, start)
         plan_id, professional_plan_id = await resolve_booking_plan_ids(
             session, tenant.id, plan_name, professional_id
         )
         appointment = Appointment(
             tenant_id=tenant.id,
-            patient_id=patient.id,
-            conversation_id=conversation.id,
+            patient_id=patient_id,
+            conversation_id=conversation_id,
+            contact_name=contact.name if contact is not None else None,
+            contact_email=contact.email if contact is not None else None,
             professional_id=professional_id,
             google_calendar_source=(
                 CALENDAR_SOURCE_PROFESSIONAL
@@ -418,6 +477,7 @@ async def book_consultation(
         "staff_consultation_created",
         appointment_id=str(appointment.id),
         professional_id=str(professional_id) if professional_id else None,
+        linked=patient_id is not None,
         overlap=allow_overlap,
     )
     return BookedConsultation(appointment=appointment, conflicts_other_agenda=conflicts)

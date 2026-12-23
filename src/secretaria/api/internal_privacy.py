@@ -44,7 +44,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Request
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.api.internal import require_internal_api_key
@@ -227,6 +227,18 @@ async def erase_subject(
         .values(patient_id=None, phone=None)
     )
     counts["appointments"] = appt_result.rowcount or 0
+    if patient.email:
+        # TASK-133: a consultation nobody linked yet may still carry this person's e-mail and name.
+        contact_result = await session.execute(
+            update(Appointment)
+            .where(
+                Appointment.tenant_id == tenant_id,
+                Appointment.patient_id.is_(None),
+                func.lower(Appointment.contact_email) == patient.email.strip().lower(),
+            )
+            .values(contact_name=None, contact_email=None, phone=None, attendee_name=None)
+        )
+        counts["appointments"] += contact_result.rowcount or 0
 
     # Payments: read the provider-side customer ids FIRST (the mapping rows go with the
     # patient), anonymise the deposits and attention items (the money rows are an accounting

@@ -186,6 +186,12 @@ class Appointment(Base):
     # before this column existed and every "é pra mim" booking after. Same
     # informational shape as `insurance`. PII: see load_pseudonymizer.
     attendee_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    # TASK-133: what the clinic typed when it booked without linking a registered patient. Set
+    # only while `patient_id` is NULL; linking clears both. A guess, never an identity: nothing is
+    # sent to this e-mail and no patient is found by it. PII - staff screens only, never the AI.
+    # Rules: services/unlinked_consultation.py.
+    contact_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    contact_email: Mapped[str | None] = mapped_column(String(254), nullable=True)
     # TASK-071 Plan 3 (task 6): the booking was confirmed WITHOUT the deposit because the Pix
     # failed for a technical reason. Holds a closed `FailureReason` value only (never provider
     # text); the agenda derives the plain sentence (`failure_reason.user_text`) when it reads

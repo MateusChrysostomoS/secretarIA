@@ -64,7 +64,7 @@ from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secretaria.core.logging import get_logger
@@ -723,6 +723,20 @@ async def _move_event(
         raise unavailable from exc
 
 
+async def _current_name(
+    session: AsyncSession, tenant_id: UUID, appointment_id: UUID
+) -> str | None:
+    """Who the committed row is for: the linked patient, or the name the clinic typed."""
+    return await session.scalar(
+        select(func.coalesce(Patient.name, Appointment.contact_name))
+        .select_from(Appointment)
+        .outerjoin(
+            Patient, and_(Patient.id == Appointment.patient_id, Patient.tenant_id == tenant_id)
+        )
+        .where(Appointment.id == appointment_id, Appointment.tenant_id == tenant_id)
+    )
+
+
 async def _undo_move(
     appointment_id: UUID,
     moved: _Moved | None,
@@ -775,7 +789,7 @@ async def apply_staff_edit(
     another patient is paying for (D4)."""
     now = now or datetime.now(UTC)
     appointment_id, tenant_id = appointment.id, tenant.id
-    if appointment.patient_id is None and not appointment.phone:
+    if appointment.patient_id is None and not (appointment.phone or appointment.contact_name):
         raise StaffEditError(
             422, "not_a_patient_appointment", "Este horário não pertence a um paciente."
         )
@@ -806,7 +820,8 @@ async def apply_staff_edit(
     changes = _changes(tz, before, target, names, appointment.phone)
     if not changes:
         raise StaffEditError(422, "nothing_changed", "Nada foi alterado.")
-    patient_name = None
+    # TASK-133: without a linked patient, the name the clinic typed keeps titling the event.
+    patient_name = appointment.contact_name
     if appointment.patient_id is not None:
         patient_name = await session.scalar(
             select(Patient.name).where(
@@ -814,6 +829,7 @@ async def apply_staff_edit(
             )
         )
     phone_before = appointment.phone
+    who_before = (appointment.patient_id, appointment.contact_name)
     doctor_changed = target.professional_id != before.professional_id
 
     # TASK-085 R (contrato §3.4/§3.9): a change of a MONEY field - service, unit, doctor,
@@ -911,6 +927,8 @@ async def apply_staff_edit(
             or locked.insurance != before.insurance
             or locked.attendee_name != before.attendee_name
             or locked.phone != phone_before
+            # TASK-133: linked (or renamed) meanwhile - the title here carries the old name.
+            or (locked.patient_id, locked.contact_name) != who_before
         ):
             raise StaffEditError(
                 409,
@@ -1048,6 +1066,9 @@ async def apply_staff_edit(
             if moved is not None
             else {}
         )
+        if moved is not None and who_before[0] is None:
+            # TASK-133: linked or renamed while we worked - never put the old name back.
+            patient_name = await _current_name(session, tenant_id, appointment_id)
         await _undo_move(appointment_id, moved, restore, patient_name, restore_where)
         raise
 

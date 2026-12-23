@@ -203,6 +203,10 @@ class CalendarEventRead(BaseModel):
     patient_name: str | None = None
     phone: str | None = None
     patient_channel: str | None = None
+    # TASK-133: a consultation booked without linking a registered patient - the name the clinic
+    # typed and the e-mail it thinks is theirs. `contact_name` set = still unlinked. Additive.
+    contact_name: str | None = None
+    contact_email: str | None = None
     # Native agenda (2026-10-20): which agenda holds the event - "google" (a connected
     # Google Calendar) or "local" (the secretarIA's own, services/local_calendar.py).
     # Every write route acts on both the same way; the console may label it. None only

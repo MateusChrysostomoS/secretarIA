@@ -1422,6 +1422,41 @@ async def _own_google_event_ids(event_ids: list[str]) -> set[str]:
         return set()
 
 
+async def _own_event_titles(event_ids: set[str]) -> dict[str, str]:
+    """O título de cada consulta do paciente, montado do NOSSO registro.
+
+    O título na agenda pode ainda trazer o nome que a clínica digitou antes de vincular o
+    paciente (TASK-133): um nome que o pseudonimizador não conhece. Falhou, fica sem título.
+    """
+    tenant_id = _tenant_id_ctx.get()
+    if not event_ids or tenant_id is None:
+        return {}
+    from sqlalchemy import select
+
+    from secretaria.core.database import async_session_factory
+    from secretaria.models import Appointment
+
+    try:
+        async with async_session_factory() as session:
+            rows = await session.execute(
+                select(
+                    Appointment.google_event_id,
+                    Appointment.appointment_type,
+                    Appointment.attendee_name,
+                ).where(
+                    Appointment.tenant_id == tenant_id,
+                    Appointment.google_event_id.in_(event_ids),
+                )
+            )
+            return {
+                event_id: " - ".join(part for part in (service or "Consulta", attendee) if part)
+                for event_id, service, attendee in rows
+            }
+    except Exception as exc:
+        logger.warning("tool_own_event_titles_failed", error_type=type(exc).__name__)
+        return {}
+
+
 async def _busy_without_foreign_details(busy: list[dict]) -> list[dict]:
     """Deixa passar o evento do próprio paciente; o resto vira só o intervalo.
 
@@ -1438,10 +1473,14 @@ async def _busy_without_foreign_details(busy: list[dict]) -> list[dict]:
     if not busy:
         return []
     own = await _own_google_event_ids([str(e.get("id") or "") for e in busy])
+    titles = await _own_event_titles(own)
     out: list[dict] = []
     for event in busy:
-        if str(event.get("id") or "") in own:
-            out.append({**event, "do_paciente": True})
+        event_id = str(event.get("id") or "")
+        if event_id in own:
+            out.append(
+                {**event, "summary": titles.get(event_id, "Consulta"), "do_paciente": True}
+            )
         else:
             out.append({"start": event.get("start"), "end": event.get("end"), "do_paciente": False})
     return out
