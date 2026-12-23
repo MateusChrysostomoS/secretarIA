@@ -1,0 +1,123 @@
+# Documentação da secretarIA
+
+O que não estiver nesta lista é histórico de tarefa já executada.
+
+## Valem hoje
+- [ASAAS_MEDICOES.md](ASAAS_MEDICOES.md): Medições do Asaas real (TASK-071, Plano 4)
+- [CHECKPOINT_ambiente_secretaria.md](CHECKPOINT_ambiente_secretaria.md): CHECKPOINT — Ambiente da secretarIA (Portal Brain × WhatsApp) — TASK-084
+- [CHECKPOINT_cobranca_por_consulta.md](CHECKPOINT_cobranca_por_consulta.md): CHECKPOINT — cobrança por consulta marcada pela secretária (TASK-115 Plano 3, secretarIA)
+- [CHECKPOINT_cors_json_array_hub.md](CHECKPOINT_cors_json_array_hub.md): CHECKPOINT — CORS em formato JSON derrubou todo o portal do médico
+- [CHECKPOINT_ia_prompt_v2.md](CHECKPOINT_ia_prompt_v2.md): CHECKPOINT — IA v2: prompt e regras (TASK-030 P5)
+- [CHECKPOINT_juncao_visita_conta.md](CHECKPOINT_juncao_visita_conta.md): Portal: junção da visita na conta — fila durável, adoção e "nada desviado antes do commit" — TASK-107 (S1)
+- [CHECKPOINT_ordem_agendar_servico_primeiro.md](CHECKPOINT_ordem_agendar_servico_primeiro.md): CHECKPOINT — Nova ordem do Agendar: serviço → médico → unidade → convênio → dia (TASK-088)
+- [CHECKPOINT_pix_provider_core.md](CHECKPOINT_pix_provider_core.md): CHECKPOINT — Núcleo de provedores de pagamento (TASK-016, fase F1 da TASK F)
+- [CHECKPOINT_plugins.md](CHECKPOINT_plugins.md): CHECKPOINT — Plugin architecture (entitlement-gated capabilities)
+- [CHECKPOINT_portal_limite_turnos.md](CHECKPOINT_portal_limite_turnos.md): Limite de mensagens do Portal — TASK-099
+- [CHECKPOINT_precheck_handoff_post_booking.md](CHECKPOINT_precheck_handoff_post_booking.md): CHECKPOINT — PreCheck oferecido automaticamente logo depois do agendamento
+- [CHECKPOINT_pseudonimizacao.md](CHECKPOINT_pseudonimizacao.md): CHECKPOINT — Pseudonimização de PII antes do modelo de IA
+- [CHECKPOINT_secretaria_arq_log_secret_leak.md](CHECKPOINT_secretaria_arq_log_secret_leak.md): CHECKPOINT — OTP / reset link leaking through arq's native job log
+- [CHECKPOINT_sinal_padrao.md](CHECKPOINT_sinal_padrao.md): CHECKPOINT — Sinal (Pix) é recurso padrão da SecretarIA, não add-on
+- [CHECKPOINT_task072_horario_sem_reserva.md](CHECKPOINT_task072_horario_sem_reserva.md): CHECKPOINT — TASK-072: nenhum horário fica guardado; troca de e-mail mantém o agendamento
+- [CHECKPOINT_tenant_patient_cleanup.md](CHECKPOINT_tenant_patient_cleanup.md): Limpeza administrativa de pacientes — TASK-029
+- [CHECKPOINT_urls_publicas.md](CHECKPOINT_urls_publicas.md): TASK-055 — Base pública única do Brain-Message
+- [CHECKPOINT_whatsapp_backend.md](CHECKPOINT_whatsapp_backend.md): CHECKPOINT — Conexão do WhatsApp só no backend (TASK-093, Plano 3, etapa a)
+- [CHECKPOINT_whatsapp_text_limits.md](CHECKPOINT_whatsapp_text_limits.md): CHECKPOINT — Limites de texto do WhatsApp (constante única + corte marcado + trava no hub)
+- [CHECKPOINT_workers_split.md](CHECKPOINT_workers_split.md): CHECKPOINT — divisão de `workers/tasks.py` (TASK-023)
+- [LEMBRETES_MODELOS_META.md](LEMBRETES_MODELOS_META.md): Modelos do WhatsApp para os lembretes (TASK-032 R2)
+
+## Referência
+Mostram como e por que algo foi feito. O estado que declaram pode estar velho: confira no código.
+- [CHECKPOINT_abertura_pergunta_nome.md](CHECKPOINT_abertura_pergunta_nome.md): CHECKPOINT — pergunta de nome na abertura (WhatsApp + Portal) e ramo "e-mail já cadastrado" (2026-09-21)
+- [CHECKPOINT_agenda_multi_unidades.md](CHECKPOINT_agenda_multi_unidades.md): CHECKPOINT — Multi-unidades + agenda compartilhada por pessoa (TASK-083)
+- [CHECKPOINT_agendar_para_terceiro.md](CHECKPOINT_agendar_para_terceiro.md): CHECKPOINT — Agendar para outra pessoa ("Essa consulta é pra você?")
+- [CHECKPOINT_appointment_status_taxonomy.md](CHECKPOINT_appointment_status_taxonomy.md): CHECKPOINT — `RESCHEDULED` é status VIVO (taxonomia unificada)
+- [CHECKPOINT_audio_transcricao.md](CHECKPOINT_audio_transcricao.md): CHECKPOINT — Inbound WhatsApp audio transcription
+- [CHECKPOINT_aviso_neutro_pagamento.md](CHECKPOINT_aviso_neutro_pagamento.md): CHECKPOINT — aviso neutro ao paciente quando a clínica está sem pagamento (TASK-093, Plano 2)
+- [CHECKPOINT_booking_ownership.md](CHECKPOINT_booking_ownership.md): CHECKPOINT — Dono do agendamento, serviço canônico e escopo de tools do agente
+- [CHECKPOINT_brain_message_anexos_secretaria.md](CHECKPOINT_brain_message_anexos_secretaria.md): CHECKPOINT — Anexos no Portal (Brain-Message), parte 2: secretarIA (armazenamento, envio e recebimento)
+- [CHECKPOINT_brain_message_e2e_qa.md](CHECKPOINT_brain_message_e2e_qa.md): CHECKPOINT — QA ao vivo do canal Brain-Message em produção (2026-09-09)
+- [CHECKPOINT_brain_message_pipeline.md](CHECKPOINT_brain_message_pipeline.md): Pipeline channel-neutro + endpoints internos do Brain-Message
+- [CHECKPOINT_brain_message_status_entrega.md](CHECKPOINT_brain_message_status_entrega.md): CHECKPOINT — Estado da mensagem (enviado / entregue / lido / falhou), parte 1: secretarIA
+- [CHECKPOINT_calendario_direto.md](CHECKPOINT_calendario_direto.md): Calendário direto com os horários de cada dia (2026-12-04)
+- [CHECKPOINT_calendario_outra_data.md](CHECKPOINT_calendario_outra_data.md): "Outra data": calendário de dias livres (2026-11-04)
+- [CHECKPOINT_clinic_contact_email.md](CHECKPOINT_clinic_contact_email.md): CHECKPOINT — e-mail operacional da clínica (`Tenant.contact_email`)
+- [CHECKPOINT_clinic_context.md](CHECKPOINT_clinic_context.md): CHECKPOINT — Contexto da clínica que a LLM enxerga (TASK-025, parte backend)
+- [CHECKPOINT_coexistence.md](CHECKPOINT_coexistence.md): CHECKPOINT — WhatsApp Coexistence onboarding (Tasks 4 + 5)
+- [CHECKPOINT_console_staff_messages.md](CHECKPOINT_console_staff_messages.md): CHECKPOINT — mensagens do console de staff (hub/conversations)
+- [CHECKPOINT_context_sources.md](CHECKPOINT_context_sources.md): CHECKPOINT — Contexto da clínica por fontes (TASK-026)
+- [CHECKPOINT_contexto_ajustes_finais.md](CHECKPOINT_contexto_ajustes_finais.md): CHECKPOINT — Ajustes finais da tela /contexto (TASK-090) — lado secretarIA
+- [CHECKPOINT_convenio_catalogo.md](CHECKPOINT_convenio_catalogo.md): CHECKPOINT — Catálogo canônico de convênios + aceitação por profissional + convênio primeiro no fluxo
+- [CHECKPOINT_convenio_paginado_antecedencia.md](CHECKPOINT_convenio_paginado_antecedencia.md): CHECKPOINT — convênios sem corte e antecedência mínima por médico (2026-10-27)
+- [CHECKPOINT_conversas_meus_pacientes.md](CHECKPOINT_conversas_meus_pacientes.md): CHECKPOINT — "Meus pacientes" no console (TASK-046 R8, parte A)
+- [CHECKPOINT_day_picker_entry_buttons.md](CHECKPOINT_day_picker_entry_buttons.md): CHECKPOINT — Seletor de dia/horário reaproveitável + entrada determinística
+- [CHECKPOINT_digitando_backend.md](CHECKPOINT_digitando_backend.md): Digitando — backend universal (TASK-033)
+- [CHECKPOINT_edicao_ia_nao_perde_rascunho.md](CHECKPOINT_edicao_ia_nao_perde_rascunho.md): TASK-041 — edição pela IA sem perder a consulta
+- [CHECKPOINT_email_alteracao_consulta.md](CHECKPOINT_email_alteracao_consulta.md): E-mail fixo ao médico após confirmar Alterar Dados
+- [CHECKPOINT_equipe_primeiro_acesso.md](CHECKPOINT_equipe_primeiro_acesso.md): TASK-054 — Boas-vindas cifradas e profissionais
+- [CHECKPOINT_fix32_retry_idempotencia.md](CHECKPOINT_fix32_retry_idempotencia.md): CHECKPOINT — FIX 32: a chave de idempotência devolvida para um retry inexistente
+- [CHECKPOINT_flow_simulation.md](CHECKPOINT_flow_simulation.md): CHECKPOINT — Simulação do fluxo "Agendar" (TASK-027)
+- [CHECKPOINT_flows_unconditional.md](CHECKPOINT_flows_unconditional.md): CHECKPOINT — Fluxos determinísticos incondicionais (fim do gate `initial_flows.enabled`)
+- [CHECKPOINT_gicovate_feedback_2026-11-09.md](CHECKPOINT_gicovate_feedback_2026-11-09.md): CHECKPOINT — Instituto Gicovate, feedback de 2026-11-09
+- [CHECKPOINT_google_calendar_modes.md](CHECKPOINT_google_calendar_modes.md): CHECKPOINT — Google Calendar integration modes (per_professional / shared_account)
+- [CHECKPOINT_greeting_frame_lgpd.md](CHECKPOINT_greeting_frame_lgpd.md): CHECKPOINT — Moldura de saudação + aviso de LGPD (2026-08-31)
+- [CHECKPOINT_historico_consultas.md](CHECKPOINT_historico_consultas.md): CHECKPOINT — histórico de consultas da paciente para o painel do console (TASK-110, secretarIA)
+- [CHECKPOINT_horario_em_aberto.md](CHECKPOINT_horario_em_aberto.md): CHECKPOINT — TASK-101 "horário em aberto" (servidor)
+- [CHECKPOINT_ia_atende_como_pessoa.md](CHECKPOINT_ia_atende_como_pessoa.md): CHECKPOINT — A IA atende como pessoa; humano por último (TASK-038)
+- [CHECKPOINT_ia_captura_datas.md](CHECKPOINT_ia_captura_datas.md): TASK-030 — captura completa e datas em linguagem natural
+- [CHECKPOINT_ia_confirmacao_expressa.md](CHECKPOINT_ia_confirmacao_expressa.md): CHECKPOINT — confirmação expressa, retomada do rascunho e gerenciamento v2 (TASK-030 P3)
+- [CHECKPOINT_ia_get_availability.md](CHECKPOINT_ia_get_availability.md): CHECKPOINT — IA entra em qualquer etapa: `get_availability`, ferramentas de agenda cegas e o conjunto v2 (TASK
+- [CHECKPOINT_ia_p2a_rascunho_resolvedor.md](CHECKPOINT_ia_p2a_rascunho_resolvedor.md): TASK-030 — IA entra em qualquer etapa: P2a
+- [CHECKPOINT_inbound_tap_display_vs_routing.md](CHECKPOINT_inbound_tap_display_vs_routing.md): CHECKPOINT — toque em lista: título pra exibir, id pra rotear (2026-09-11)
+- [CHECKPOINT_integracao_090_091_093.md](CHECKPOINT_integracao_090_091_093.md): CHECKPOINT — junção TASK-090 + TASK-091 + TASK-093 (secretarIA)
+- [CHECKPOINT_interactive_bubbles.md](CHECKPOINT_interactive_bubbles.md): CHECKPOINT — botões e listas como dado: `messages.interactive` (2026-09-11)
+- [CHECKPOINT_intervalo_profissional.md](CHECKPOINT_intervalo_profissional.md): Checkpoint: intervalo entre consultas do profissional (TASK-088 §B)
+- [CHECKPOINT_lembretes_r1.md](CHECKPOINT_lembretes_r1.md): Lembretes R1 — Fundação (TASK-032)
+- [CHECKPOINT_lembretes_r2.md](CHECKPOINT_lembretes_r2.md): CHECKPOINT — Lembretes R2: motor de lembretes (TASK-032)
+- [CHECKPOINT_lembretes_r3.md](CHECKPOINT_lembretes_r3.md): CHECKPOINT — Lembretes R3: abertura do chat e caminho do Cancelar (TASK-032)
+- [CHECKPOINT_lembretes_r4.md](CHECKPOINT_lembretes_r4.md): CHECKPOINT — Lembretes R4: avisos, liberar horário e mensagem (TASK-032)
+- [CHECKPOINT_lembretes_r6.md](CHECKPOINT_lembretes_r6.md): TASK-032 R6 — lembrete com Alterar Dados
+- [CHECKPOINT_lembretes_r7.md](CHECKPOINT_lembretes_r7.md): CHECKPOINT — Lembretes R7: ações da clínica na agenda avisam o paciente (TASK-044)
+- [CHECKPOINT_lembretes_r9.md](CHECKPOINT_lembretes_r9.md): CHECKPOINT — Lembretes R9: lembrete extra "N dias antes, às HH:MM" (TASK-048)
+- [CHECKPOINT_listas_paginadas.md](CHECKPOINT_listas_paginadas.md): CHECKPOINT — Listas longas: Portal com rolagem + busca, WhatsApp com páginas (TASK-082)
+- [CHECKPOINT_llm_observabilidade_rede_de_seguranca.md](CHECKPOINT_llm_observabilidade_rede_de_seguranca.md): CHECKPOINT — observabilidade da LLM e "paciente nunca sem resposta" (2026-10-01)
+- [CHECKPOINT_menu_rename_waba_lgpd.md](CHECKPOINT_menu_rename_waba_lgpd.md): CHECKPOINT — `/menu` rename + WABA fail-closed + LGPD logging
+- [CHECKPOINT_mvp_portal.md](CHECKPOINT_mvp_portal.md): Checkpoint — MVP da secretarIA no Portal
+- [CHECKPOINT_nova_consulta_e_revisao.md](CHECKPOINT_nova_consulta_e_revisao.md): CHECKPOINT — "Nova consulta" da clínica e oferta de revisão (TASK-112)
+- [CHECKPOINT_onboarding_multiprofessional.md](CHECKPOINT_onboarding_multiprofessional.md): CHECKPOINT — Onboarding & multi-professional configuration
+- [CHECKPOINT_ordem_listas_paciente.md](CHECKPOINT_ordem_listas_paciente.md): CHECKPOINT — Ordem dos serviços na conversa do paciente (TASK-081)
+- [CHECKPOINT_out_of_mvp_main_sync.md](CHECKPOINT_out_of_mvp_main_sync.md): Atualização de feature/out-of-mvp — TASK-066
+- [CHECKPOINT_outro_pergunta_fixa.md](CHECKPOINT_outro_pergunta_fixa.md): CHECKPOINT — "Outro" responde a pergunta fixa; testes reais dos outros pontos de entrada da IA (TASK-037)
+- [CHECKPOINT_patient_calendar_link.md](CHECKPOINT_patient_calendar_link.md): CHECKPOINT — Link de agenda pro paciente + gatilho opcional da LLM pro fluxo guiado
+- [CHECKPOINT_patient_channel_identity.md](CHECKPOINT_patient_channel_identity.md): Identidade de paciente por canal — migração aditiva
+- [CHECKPOINT_pix_before_timing.md](CHECKPOINT_pix_before_timing.md): CHECKPOINT — Sinal Pix ANTES de confirmar: hold, promoção por pagamento, itens de atenção (TASK-017, fase F2 d
+- [CHECKPOINT_portal_conta_ativa_abre_clinica.md](CHECKPOINT_portal_conta_ativa_abre_clinica.md): CHECKPOINT — conta ativa do Portal abre clínica nova: sem e-mail/código; nome vem da conta ou é perguntado uma
+- [CHECKPOINT_portal_interactive_tap.md](CHECKPOINT_portal_interactive_tap.md): CHECKPOINT — toque real no Portal do paciente (canal Brain-Message) (2026-09-12)
+- [CHECKPOINT_portal_mensagens_recentes.md](CHECKPOINT_portal_mensagens_recentes.md): CHECKPOINT — Portal: a conversa mostra as mensagens MAIS RECENTES (TASK-028)
+- [CHECKPOINT_portal_open_e_card_do_codigo.md](CHECKPOINT_portal_open_e_card_do_codigo.md): CHECKPOINT — Portal: a automação fala primeiro, o aviso do código vira card, e o PreCheck sai pelo Portal
+- [CHECKPOINT_portal_primeira_mensagem.md](CHECKPOINT_portal_primeira_mensagem.md): CHECKPOINT — Portal: a primeira mensagem chega ao ENTRAR, escolhida pelo contexto (TASK-035)
+- [CHECKPOINT_post_consult_config.md](CHECKPOINT_post_consult_config.md): CHECKPOINT — Post-consult tenant config fields
+- [CHECKPOINT_primeira_mensagem_lembrete.md](CHECKPOINT_primeira_mensagem_lembrete.md): Primeira mensagem de quem tem consulta — mesmo lembrete, mesmos fluxos
+- [CHECKPOINT_professional_booking_email.md](CHECKPOINT_professional_booking_email.md): CHECKPOINT — E-mail ao profissional quando uma consulta é marcada
+- [CHECKPOINT_professional_config_gap_alert.md](CHECKPOINT_professional_config_gap_alert.md): CHECKPOINT — alerta de profissional com configuração incompleta (FEAT 41 + FIX 34)
+- [CHECKPOINT_remediation_lembretes_r6.md](CHECKPOINT_remediation_lembretes_r6.md): CHECKPOINT — remediação lembretes R6 (e-mail ao médico + entrada pelo link)
+- [CHECKPOINT_retencao_visitas_portal.md](CHECKPOINT_retencao_visitas_portal.md): Retenção de visitas vazias + espera de código de conta conhecida — TASK-042 (lado secretarIA)
+- [CHECKPOINT_secretaria_booking_code_gate.md](CHECKPOINT_secretaria_booking_code_gate.md): CHECKPOINT — o código de 6 dígitos vira portão antes da consulta existir
+- [CHECKPOINT_secretaria_email_otp_inline.md](CHECKPOINT_secretaria_email_otp_inline.md): CHECKPOINT — e-mail + OTP inline no Brain-Message
+- [CHECKPOINT_service_catalog.md](CHECKPOINT_service_catalog.md): CHECKPOINT — Catálogo canônico de serviços da clínica (FEAT 35)
+- [CHECKPOINT_service_days.md](CHECKPOINT_service_days.md): CHECKPOINT — Dias da semana por serviço + dia da semana nas listas do paciente (TASK-087)
+- [CHECKPOINT_subagendas_convite.md](CHECKPOINT_subagendas_convite.md): Subagendas no convite e em “também atende” — TASK-054
+- [CHECKPOINT_task052_liberar_sinal_pago.md](CHECKPOINT_task052_liberar_sinal_pago.md): CHECKPOINT — Liberar horário com sinal pago: manter, remarcar ou cancelar (TASK-052)
+- [CHECKPOINT_task072_contexto_ia.md](CHECKPOINT_task072_contexto_ia.md): TASK-072 (contexto da IA) - nome/e-mail, perguntas em duas partes, recursos ligados/desligados
+- [CHECKPOINT_task073_mascara_respostas.md](CHECKPOINT_task073_mascara_respostas.md): CHECKPOINT — TASK-073: respostas sigilosas mascaradas + e-mail no contexto da paciente
+- [CHECKPOINT_task094_ia_convenio_endereco.md](CHECKPOINT_task094_ia_convenio_endereco.md): CHECKPOINT — TASK-094: IA, endereço por unidade, convênios aceitos e regra de pagamento literal
+- [CHECKPOINT_voltar_mensagem_recorrente.md](CHECKPOINT_voltar_mensagem_recorrente.md): CHECKPOINT — "voltar" envia a mensagem para paciente recorrente (TASK-076)
+- [REFERENCIA_PAGAMENTO_CONVENIOS_2025_2026.md](REFERENCIA_PAGAMENTO_CONVENIOS_2025_2026.md): Referência — como convênios de saúde pagam a consulta no Brasil (2025/2026)
+- [TESTES_POSDEPLOY_lembretes_r6_2026-10-08.md](TESTES_POSDEPLOY_lembretes_r6_2026-10-08.md): TASK-032 — verificação após deploy, 08/10/2026
+- [TESTES_REAIS_captura_datas_2026-10-07.md](TESTES_REAIS_captura_datas_2026-10-07.md): TASK-030 — prova real da captura e das datas após deploy
+- [TESTES_REAIS_ia_p2a_2026-10-06.md](TESTES_REAIS_ia_p2a_2026-10-06.md): TASK-030 P2a — testes após deploy
+- [TESTES_REAIS_lembretes_r1_2026-10-05.md](TESTES_REAIS_lembretes_r1_2026-10-05.md): Testes reais R1 — 2026-10-05
+- [TESTES_REAIS_llm_agendamento_2026-10-06.md](TESTES_REAIS_llm_agendamento_2026-10-06.md): TASK-030 — LLM real até a criação de uma consulta
+- [TESTES_REAIS_p3_posdeploy_2026-10-06.md](TESTES_REAIS_p3_posdeploy_2026-10-06.md): TASK-030 — reteste do P3 publicado
+- [TESTES_REAIS_p4_posdeploy_2026-10-07.md](TESTES_REAIS_p4_posdeploy_2026-10-07.md): TASK-030 — reteste após deploy do P4, 2026-10-07
+- [TESTES_REAIS_task037_038_2026-10-07.md](TESTES_REAIS_task037_038_2026-10-07.md): TASK-037/038 — testes reais após deploy (2026-10-07)
+- [dossie-secretaria-2026-10-28/Memoria_de_calculo_e_fontes.md](dossie-secretaria-2026-10-28/Memoria_de_calculo_e_fontes.md): SecretarIA — memória de cálculo e fontes
